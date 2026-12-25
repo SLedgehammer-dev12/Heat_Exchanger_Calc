@@ -99,9 +99,7 @@ CHEDL_NAME_MAP = {
     "Air": "air",
     "CO2": "CO2",
     "INCOMP::T66": None,
-    "INCOMP::T55": None,
     "INCOMP::TVP1": None,
-    "INCOMP::DowA": None,
     "INCOMP::DowJ": None,
     "INCOMP::DowQ": None,
     "INCOMP::PNF": None,
@@ -171,6 +169,7 @@ def _fin_efficiency(
     D_o: float,
     pitch: float | None = None,
     pitch_parallel: float | None = None,
+    staggered: bool = False,
 ) -> float:
     """Fin efficiency for annular, rectangular or continuous plate fins.
 
@@ -181,12 +180,17 @@ def _fin_efficiency(
     """
     if fin_type == "plate" and pitch is not None and pitch_parallel is not None:
         r_o = D_o / 2.0
-        x_m = pitch / 2.0
-        x_l = pitch_parallel / 2.0
+        # Schmidt: X_M kısa, X_L uzun kenar (β ≥ 1); şaşırtmalı dizilişte hücre altıgendir
+        if staggered:
+            x_m, x_l = pitch / 2.0, np.hypot(pitch / 2.0, pitch_parallel) / 2.0
+            x_m, x_l = min(x_m, pitch_parallel), max(x_m, x_l)
+            coefficient, offset = 1.27, 0.3
+        else:
+            x_m, x_l = sorted((pitch / 2.0, pitch_parallel / 2.0))
+            coefficient, offset = 1.28, 0.2
         beta = x_l / x_m
-        if x_m > 0 and beta > 0.2:
-            psi = x_m / r_o
-            r_eq = 1.28 * psi * np.sqrt(beta - 0.2) * r_o
+        if x_m > 0 and beta > offset:
+            r_eq = coefficient * x_m * np.sqrt(beta - offset)
             fin_height = max(r_eq - r_o, 1e-9)
             fin_type = "annular"
     if fin_type == "annular":
@@ -224,6 +228,19 @@ def _fin_efficiency(
     return np.tanh(m_fin * fin_height) / (m_fin * fin_height)
 
 
+def _bundle_diameter(D_shell: float) -> float:
+    """Sabit aynalı demetin dış teğet çapı D_otl [m]; gövde-demet çapsal boşluğu 12 mm + 0.005·D_s."""
+    return D_shell - (0.012 + 0.005 * D_shell)
+
+
+def _bell_crossflow_area(D_shell: float, D_o: float, pitch: float, baffle_spacing: float, layout: str = "30") -> float:
+    """Gövde ekseninde en dar çapraz akış alanı S_m [m²] (Taborek)."""
+    D_otl = _bundle_diameter(D_shell)
+    pitch_eff = pitch * {"45": 0.707, "60": 0.866}.get(str(layout), 1.0)
+    gap = D_shell - D_otl + max(0.0, D_otl - D_o) / pitch_eff * (pitch - D_o)
+    return baffle_spacing * gap
+
+
 def _bell_delaware_shell_h(
     Nu_ideal: float,
     k_shell: float,
@@ -234,69 +251,43 @@ def _bell_delaware_shell_h(
     L: float,
     baffle_spacing: float,
     Re_shell: float = 5000.0,
+    pitch: float | None = None,
+    layout: str = "30",
 ) -> tuple[float, dict[str, float]]:
-    """Bell-Delaware (University of Delaware) gövde tarafı h_o modeli.
+    """Bell-Delaware gövde tarafı film katsayısı: h_o = h_id · J_c · J_l · J_b · J_s · J_r.
 
-    h_o = h_id · J_c · J_l · J_b · J_s · J_r
-
-    ht kütüphanesinin analitik Bell-Delaware fonksiyonları (spline interpolasyonu)
-    ile TEMA geometrik toleransları üzerinden hesaplanır:
-      J_c — ht.baffle_correction_Bell (deflektör kesimi etkisi)
-      J_l — ht.baffle_leakage_Bell (gövde/boru deflektör sızıntıları)
-      J_b — ht.bundle_bypassing_Bell (boru demeti bypass'ı)
-      J_s — ht.unequal_baffle_spacing_Bell (giriş/çıkış deflektör aralığı)
-      J_r — ht.laminar_correction_Bell (laminer sıcaklık gradyanı)
-    Döndürür: (h_o, {"J_c":..,"J_l":..,"J_b":..,"J_s":..,"J_r":..})
+    Geometri alanları Taborek bağıntılarıyla, J katsayıları ht kütüphanesindeki Bell eğrileriyle bulunur.
+    Boşluklar TEMA ortalamalarıdır; gerçek imalat boşlukları girilmez.
     """
     h_id = Nu_ideal * k_shell / max(D_o, 1e-9)
     bc = max(0.05, min(0.45, baffle_cut))
+    pitch = pitch or 1.25 * D_o
+    D_otl = _bundle_diameter(D_shell)
+    D_ctl = max(D_otl - D_o, 1e-6)
 
-    try:
-        # J_c: Deflektör penceresi dışındaki çapraz akış tüp kesri Fc ~ 1 - 2*bc
-        Fc = max(0.1, min(0.9, 1.0 - 2.0 * bc))
-        J_c = float(ht.baffle_correction_Bell(crossflow_tube_fraction=Fc))
+    # Penceredeki boru kesri F_w ve kesme uçları arasındaki kesir F_c
+    theta_ctl = 2.0 * np.arccos(min(1.0, D_shell / D_ctl * (1.0 - 2.0 * bc)))
+    F_w = (theta_ctl - np.sin(theta_ctl)) / (2.0 * np.pi)
+    J_c = 0.55 + 0.72 * (1.0 - 2.0 * F_w)
 
-        # J_s: Deflektör aralığı düzeltmesi
-        N_b = max(1, int(L / max(baffle_spacing, 1e-9) - 1))
-        J_s = float(ht.unequal_baffle_spacing_Bell(baffles=N_b, baffle_spacing=baffle_spacing))
+    N_b = max(1, int(L / max(baffle_spacing, 1e-9) - 1))
+    J_s = float(ht.unequal_baffle_spacing_Bell(baffles=N_b, baffle_spacing=baffle_spacing))
 
-        # J_b: Demet bypass düzeltmesi (F_bp: bypass alan kesri ~0.15, N_ss=0, N_c: çapraz akış sıra sayısı)
-        N_c = max(1, int(np.sqrt(max(1, tube_count)) * (1.0 - 2.0 * bc)))
-        J_b = float(ht.bundle_bypassing_Bell(bypass_area_fraction=0.15, seal_strips=0, crossflow_rows=N_c))
+    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout)
+    row_pitch = pitch * {"30": 0.866, "45": 0.707, "60": 0.5}.get(str(layout), 1.0)
+    N_c = max(1, int(D_shell * (1.0 - 2.0 * bc) / row_pitch))
+    bypass = min(0.7, baffle_spacing * (D_shell - D_otl) / S_m)
+    J_b = float(ht.bundle_bypassing_Bell(bypass_area_fraction=bypass, seal_strips=0, crossflow_rows=N_c))
 
-        # J_l: Deflektör sızıntıları (S_sb: gövde-deflektör, S_tb: boru-deflektör, S_m: çapraz akış alanı)
-        c_sb = float(ht.shell_clearance(DShell=D_shell))
-        S_sb = np.pi * D_shell * c_sb * (1.0 - bc / 2.0)
-        c_tb = 0.0008  # TEMA standart 0.8 mm boru-delik radyal boşluğu
-        S_tb = tube_count * (1.0 - bc) * (np.pi / 4.0) * ((D_o + c_tb) ** 2 - D_o**2)
-        S_m = max(
-            0.05 * D_shell * max(1e-4, baffle_spacing),
-            baffle_spacing * (D_shell - D_o * np.sqrt(tube_count) * 0.8),
-        )
-        J_l = float(ht.baffle_leakage_Bell(Ssb=max(1e-6, S_sb), Stb=max(1e-6, S_tb), Sm=max(1e-6, S_m)))
+    # Sızıntı alanları: gövde-şaşırtma (çapsal 3.1 mm + 0.004·D_s) ve boru-delik (çapsal 0.8 mm)
+    theta_ds = 2.0 * np.arccos(1.0 - 2.0 * bc)
+    S_sb = np.pi * D_shell * (0.0031 + 0.004 * D_shell) / 2.0 * (1.0 - theta_ds / (2.0 * np.pi))
+    S_tb = np.pi / 4.0 * ((D_o + 0.0008) ** 2 - D_o**2) * tube_count * (1.0 - F_w)
+    J_l = float(ht.baffle_leakage_Bell(Ssb=S_sb, Stb=S_tb, Sm=S_m))
 
-        # J_r: Laminer akış düzeltmesi
-        if Re_shell < 100:
-            J_r = float(ht.laminar_correction_Bell(Re=max(1.0, Re_shell), total_row_passes=max(1, N_c * N_b)))
-        else:
-            J_r = 1.0
-
-    except Exception:
-        # Güvenli fallback
-        J_c = max(0.6, min(1.0, 0.55 + 0.72 * (1.0 - 2.0 * bc)))
-        N_b = max(1, int(L / max(baffle_spacing, 1e-9) - 1))
-        J_l = max(0.6, min(1.0, 1.0 - 0.12 * np.log1p(N_b)))
-        tube_rows = max(1, int(np.sqrt(tube_count)))
-        J_b = max(0.7, min(1.0, 1.0 - 0.02 * tube_rows))
-        J_s = 1.0
-        J_r = 1.0
-
-    # Katsayıları sınırla (fiziksel mühendislik aralığı: 0.5 <= J <= 1.0)
-    J_c = max(0.5, min(1.0, J_c))
-    J_l = max(0.5, min(1.0, J_l))
-    J_b = max(0.5, min(1.0, J_b))
-    J_s = max(0.5, min(1.0, J_s))
-    J_r = max(0.5, min(1.0, J_r))
+    J_r = 1.0
+    if Re_shell < 100:
+        J_r = float(ht.laminar_correction_Bell(Re=max(1.0, Re_shell), total_row_passes=N_c * (N_b + 1)))
 
     h_o = h_id * J_c * J_l * J_b * J_s * J_r
     return float(h_o), {"J_c": J_c, "J_l": J_l, "J_b": J_b, "J_s": J_s, "J_r": J_r}
@@ -460,7 +451,7 @@ class Fluid:
         return float(self.cp)
 
 
-# shortcut: kaynama tarafında ısı akısına bağlı bağıntı yerine temsili değer; akı bilinince Cooper/Chen'e geçilmeli
+# Yalnızca doyma özellikleri bilinmeyen (elle girilen) akışkanda kullanılır
 BOILING_H_REPRESENTATIVE = 3000.0  # W/m²K
 
 
@@ -480,12 +471,40 @@ def _saturated_properties(fluid: Fluid, T_c: float | None) -> dict[str, float] |
                 ("cp_l", "C", 0),
                 ("rho_v", "D", 1),
                 ("p_sat", "P", 0),
+                ("sigma", "I", 0),
             )
         }
         props["p_crit"] = float(CP.PropsSI("Pcrit", name))
+        props["mw"] = float(CP.PropsSI("M", name)) * 1000.0
         return props
     except ValueError:
         return None
+
+
+def _flow_boiling_h(flux: float, m_tube: float, D_i: float, sat: dict[str, float]) -> float:
+    """Boru içi akışlı kaynama (Liu-Winterton, x = 0.5): h(ΔT_e)·ΔT_e = akı koşulu ikiye bölmeyle çözülür."""
+
+    def h_at(excess: float) -> float:
+        return ht.boiling_flow.Liu_Winterton(
+            m=m_tube,
+            x=0.5,
+            D=D_i,
+            rhol=sat["rho_l"],
+            rhog=sat["rho_v"],
+            mul=sat["mu_l"],
+            kl=sat["k_l"],
+            Cpl=sat["cp_l"],
+            MW=sat["mw"],
+            P=sat["p_sat"],
+            Pc=sat["p_crit"],
+            Te=excess,
+        )
+
+    lo, hi = 1e-4, 500.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (lo, mid) if h_at(mid) * mid > flux else (mid, hi)
+    return float(h_at(hi))
 
 
 class FinTubeHeatExchanger:
@@ -1675,6 +1694,7 @@ class FinTubeHeatExchanger:
 
         # İki-fazlı mod (kondenser/evaporatör): iç tarafta faz değişimi kontrolü
         is_two_phase_in = bool(geom.get("is_two_phase_tube", False)) or (fluid_in.h_fg and not fluid_in.single_phase)
+        boiling_sat = None
         sat_in = _saturated_properties(fluid_in, fluid_in.calc_temp_c) if is_two_phase_in else None
         h_tp_in = float(geom.get("h_two_phase_tube", 0.0) or geom.get("h_tp_tube", 0.0) or 0.0)
         if is_two_phase_in:
@@ -1684,8 +1704,10 @@ class FinTubeHeatExchanger:
                     f"İç taraf iki-fazlı mod: h_i = {h_i:.0f} W/m²K (kullanıcı tanımlı taşınım katsayısı) uygulandı."
                 )
             elif not hot_is_tube:
-                h_i = BOILING_H_REPRESENTATIVE
-                warnings.append(f"Boru içi kaynama: h_i = {h_i:.0f} W/m²K temsili değeri uygulandı.")
+                h_i = BOILING_H_REPRESENTATIVE  # doyma özellikleri varsa aşağıda ısı akısıyla güncellenir
+                boiling_sat = sat_in
+                if sat_in is None:
+                    warnings.append(f"Boru içi kaynama: h_i = {h_i:.0f} W/m²K temsili değeri uygulandı.")
             else:
                 h_calc = None
                 if HT_AVAILABLE and sat_in:
@@ -1856,7 +1878,8 @@ class FinTubeHeatExchanger:
             if USE_BELL_DELAWARE and geom.get("h_o_method", "bell_delaware") != "kern":
                 try:
                     # Ideal tube-bank crossflow Nusselt correlation based on tube OD (Zukauskas)
-                    Re_cross = (G_s * D_o) / fluid_out.mu
+                    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout_angle)
+                    Re_cross = (m_out / S_m) * D_o / fluid_out.mu
                     if Re_cross < 100:
                         Nu_id = 0.9 * (Re_cross**0.4) * (Pr_o**0.36)
                     elif Re_cross < 1000:
@@ -1876,6 +1899,8 @@ class FinTubeHeatExchanger:
                         L,
                         baffle_spacing,
                         Re_shell=Re_cross,
+                        pitch=pitch,
+                        layout=layout_angle,
                     )
                     h_o = h_o_bd
                     bd_j_factors = j_factors
@@ -1959,9 +1984,9 @@ class FinTubeHeatExchanger:
                 )
             elif is_boiling_shell:
                 h_o = BOILING_H_REPRESENTATIVE
-                warnings.append(
-                    f"Gövde tarafı havuz kaynaması (Kettle/Evaporatör): h_o = {h_o:.0f} W/m²K temsili değeri uygulandı."
-                )
+                boiling_sat = _saturated_properties(fluid_out, fluid_out.calc_temp_c)
+                if boiling_sat is None:
+                    warnings.append(f"Gövde tarafı havuz kaynaması: h_o = {h_o:.0f} W/m²K temsili değeri uygulandı.")
             else:
                 h_calc = None
                 h_fg_val = getattr(fluid_out, "h_fg", None)
@@ -2039,18 +2064,6 @@ class FinTubeHeatExchanger:
             fin_dens = geom["fin_density"]
             fin_type = geom.get("fin_type", "annular")
             N_fins_per_tube = fin_dens * L
-            # Film katsayısı kanat bağıntısından sonra değişmiş olabilir (faz değişimi, çeper düzeltmesi)
-            eta_fin = _fin_efficiency(
-                fin_type,
-                h_o,
-                geom["k_fin"],
-                fin_t,
-                fin_h,
-                D_o,
-                pitch=pitch,
-                pitch_parallel=geom.get("pitch_parallel", pitch),
-            )
-
             if fin_type == "plate" and geom.get("pitch") and geom.get("pitch_parallel"):
                 p_t = geom["pitch"]
                 p_l = geom["pitch_parallel"]
@@ -2065,13 +2078,8 @@ class FinTubeHeatExchanger:
             fraction_bare = max(0.0, 1.0 - fin_dens * fin_t)
             A_bare_total = A_o * fraction_bare
             A_total_out = A_bare_total + A_fin_total
-
-            # Genel yüzey verimi (Overall surface efficiency): eta_o * A_total = A_bare + eta_fin * A_fin
-            eta_o = (A_bare_total + eta_fin * A_fin_total) / max(A_total_out, 1e-12)
-            eta_o = max(0.01, min(1.0, float(eta_o)))
         else:
             A_total_out = A_o
-            eta_o = 1.0
             A_bare_total = A_o
             A_fin_total = 0.0
 
@@ -2101,7 +2109,7 @@ class FinTubeHeatExchanger:
                 fin_info = API661_FIN_TYPES[matched_key]
                 limit_t = fin_info["max_temp_c"]
                 r_c = fin_info["contact_resistance"]
-                R_contact_total = r_c / max(A_total_out, 1e-12)
+                R_contact_total = r_c / max(A_o, 1e-12)  # temas, kanat yüzeyinde değil boru dış yüzeyindedir
 
                 T_eval = fluid_in.calc_temp_c if hot_is_tube else fluid_out.calc_temp_c
                 if T_eval is not None and T_eval > limit_t:
@@ -2112,12 +2120,72 @@ class FinTubeHeatExchanger:
                         "mekanik gevşeme ve ısıl temas kaybı riski!",
                     )
 
-        R_i = 1.0 / (h_i * A_i)
-        R_o = 1.0 / (h_o * A_total_out * eta_o) + R_contact_total
-        R_f_i_total = R_f_i / A_i if R_f_i > 0 else 0.0
-        R_f_o_total = R_f_o / A_total_out if R_f_o > 0 else 0.0
+        def outer_efficiency(h_film: float) -> tuple[float, float]:
+            """(kanat verimi, yüzey verimi): son film katsayısıyla, η_o·A = A_çıplak + η_f·A_kanat."""
+            if A_fin_total <= 0.0:
+                return 1.0, 1.0
+            eta = _fin_efficiency(
+                geom.get("fin_type", "annular"),
+                h_film,
+                geom["k_fin"],
+                geom["fin_thickness"],
+                geom["fin_height"],
+                D_o,
+                pitch=pitch,
+                pitch_parallel=geom.get("pitch_parallel", pitch),
+                staggered=geom.get("tube_arrangement", "staggered") == "staggered",
+            )
+            return eta, max(0.01, min(1.0, float((A_bare_total + eta * A_fin_total) / A_total_out)))
 
-        U_A_total = 1.0 / (R_i + R_f_i_total + R_wall + R_f_o_total + R_o)
+        def overall_ua(h_in: float, h_out: float) -> float:
+            _, eta = outer_efficiency(h_out)
+            # Dış kirlenme de kanat üzerindedir, bu yüzden yüzey verimiyle birlikte alınır
+            r_out = (1.0 / h_out + max(0.0, R_f_o)) / (A_total_out * eta) + R_contact_total
+            return 1.0 / (1.0 / (h_in * A_i) + max(0.0, R_f_i) / A_i + R_wall + r_out)
+
+        # Kaynama katsayısı ısı akısına, akı da U'ya bağlıdır: birlikte çözülür
+        dt_boiling = (self.hot_fluid.calc_temp_c or 0.0) - (self.cold_fluid.calc_temp_c or 0.0)
+        if boiling_sat and dt_boiling > 0:
+            inside = not hot_is_tube
+            C_hot = m_hot * self.hot_fluid.cp
+            flux = 0.0
+            for _ in range(100):
+                ua = overall_ua(h_i, h_o)
+                duty = min(C_hot * (1.0 - np.exp(-ua / C_hot)) * dt_boiling, m_cold * self.cold_fluid.h_fg)
+                flux = duty / (A_i if inside else A_total_out)
+                if inside:
+                    h_new = _flow_boiling_h(flux, m_in / n_tubes_per_pass, D_i, boiling_sat)
+                else:
+                    h_new = ht.boiling_nucleic.Cooper(
+                        P=boiling_sat["p_sat"], Pc=boiling_sat["p_crit"], MW=boiling_sat["mw"], q=flux
+                    )
+                h_old = h_i if inside else h_o
+                h_mix = 0.5 * (h_old + h_new)
+                h_i, h_o = (h_mix, h_o) if inside else (h_i, h_mix)
+                if abs(h_new - h_old) < 1e-4 * h_old:
+                    break
+            if inside:
+                warnings.append(
+                    f"Boru içi kaynama: Liu-Winterton ile h_i = {h_i:.0f} W/m²K (akı {flux / 1000:.1f} kW/m²)."
+                )
+            else:
+                warnings.append(
+                    f"Gövde tarafı havuz kaynaması: Cooper ile h_o = {h_o:.0f} W/m²K (akı {flux / 1000:.1f} kW/m²)."
+                )
+                critical = ht.boiling_nucleic.Zuber(
+                    sigma=boiling_sat["sigma"],
+                    Hvap=self.cold_fluid.h_fg,
+                    rhol=boiling_sat["rho_l"],
+                    rhog=boiling_sat["rho_v"],
+                )
+                if flux > critical:
+                    warnings.append(
+                        f"Isı akısı kritik değeri aşıyor ({flux / 1000:.0f} > {critical / 1000:.0f} kW/m²): film kaynaması "
+                        "oluşabilir, h_o gerçekte çok daha düşük olur."
+                    )
+
+        eta_fin, eta_o = outer_efficiency(h_o)
+        U_A_total = overall_ua(h_i, h_o)
 
         self.U = U_A_total / A_total_out
         self.A = A_total_out
@@ -2306,8 +2374,8 @@ class FinTubeHeatExchanger:
             "R_wall": R_wall,
             "R_f_i": R_f_i,
             "R_f_o": R_f_o,
-            "R_f_i_total": R_f_i_total,
-            "R_f_o_total": R_f_o_total,
+            "R_f_i_total": R_f_i / A_i,
+            "R_f_o_total": R_f_o / (A_total_out * eta_o),
             "eta_fin": eta_fin,
             "eta_o": eta_o,
             "delta_p_tube": delta_p_tube,

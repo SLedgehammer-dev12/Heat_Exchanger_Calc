@@ -27,11 +27,11 @@ class TestPhase2Correlations(unittest.TestCase):
             Re_shell=8000.0,
         )
         self.assertGreater(h_o, 0.0)
-        # J faktörleri fiziksel aralıkta (0.5 - 1.0) olmalı
+        # J faktörleri fiziksel aralıkta (0.5 - 1.15) olmalı; J_c pencerede az boru varken 1'i aşar
         for name in ("J_c", "J_l", "J_b", "J_s", "J_r"):
             self.assertIn(name, j_factors)
             self.assertGreaterEqual(j_factors[name], 0.5)
-            self.assertLessEqual(j_factors[name], 1.0)
+            self.assertLessEqual(j_factors[name], 1.15 if name == "J_c" else 1.0)
 
     def test_api661_fin_temperature_warning_and_contact_resistance(self):
         """Proses sıcaklığı L-Fin limitini (130 °C) aştığında uyarı üretilmeli ve temas direnci eklenmelidir."""

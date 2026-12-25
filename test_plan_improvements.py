@@ -433,7 +433,7 @@ class TestBellDelaware(unittest.TestCase):
         self.assertGreater(h_o, 0)
         for key in ("J_c", "J_l", "J_b", "J_s", "J_r"):
             self.assertGreaterEqual(j[key], 0.5)
-            self.assertLessEqual(j[key], 1.0)
+            self.assertLessEqual(j[key], 1.15 if key == "J_c" else 1.0)
 
     def test_shell_uses_bell_delaware(self):
         from heat_exchanger import USE_BELL_DELAWARE

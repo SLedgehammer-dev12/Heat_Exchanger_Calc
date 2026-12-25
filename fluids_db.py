@@ -5,6 +5,8 @@ import logging
 import math
 import os
 
+import numpy as np
+
 from exceptions import FluidPropertyError, MissingDependencyError
 
 # Kapsamlı Akışkan Veritabanı
@@ -36,9 +38,7 @@ FLUID_OPTIONS: dict = {
     },
     "Isı Transfer Yağları (Thermal Oils)": {
         "Therminol 66": {"name": "INCOMP::T66", "is_coolprop": True},
-        "Therminol 55": {"name": "INCOMP::T55", "is_coolprop": True},
         "Therminol VP-1": {"name": "INCOMP::TVP1", "is_coolprop": True},
-        "Dowtherm A": {"name": "INCOMP::DowA", "is_coolprop": True},
         "Dowtherm J": {"name": "INCOMP::DowJ", "is_coolprop": True},
         "Dowtherm Q": {"name": "INCOMP::DowQ", "is_coolprop": True},
         "Paratherm NF": {"name": "INCOMP::PNF", "is_coolprop": True},
@@ -100,6 +100,7 @@ def load_external_fluids():
                     "k_a": oil.get("k_a"),
                     "k_b": oil.get("k_b", 0.0),
                     "coolprop_name": oil.get("coolprop_name"),
+                    "property_table": oil.get("property_table"),
                     "t_min_c": oil.get("t_min_c", 0.0),
                     "t_max_c": oil.get("t_max_c", 300.0),
                 }
@@ -128,7 +129,7 @@ def get_fluid_data(selected_name):
 
 
 def _oil_reference_properties(coolprop_name: str, T_c: float) -> dict[str, float]:
-    """Üretici verisine uydurulmuş CoolProp bağıntısından yağın μ, ρ ve k değerleri (sınır dışında sınır değeri)."""
+    """Üretici verisine uydurulmuş CoolProp bağıntısından yağın cp, μ, ρ ve k değerleri (sınır dışında sınır değeri)."""
     try:
         import CoolProp.CoolProp as CP
     except ImportError:
@@ -139,11 +140,26 @@ def _oil_reference_properties(coolprop_name: str, T_c: float) -> dict[str, float
         # 2 MPa: sıvı fazda kalması için; sıkıştırılamaz bağıntıda basıncın özelliklere etkisi yok
         return {
             key: CP.PropsSI(out, "T", t_k, "P", 2e6, coolprop_name)
-            for key, out in (("mu", "V"), ("density", "D"), ("k_cond", "L"))
+            for key, out in (("mu", "V"), ("density", "D"), ("k_cond", "L"), ("cp", "C"))
         }
     except ValueError as exc:
         logger.warning(f"{coolprop_name} özellikleri okunamadı: {exc}")
         return {}
+
+
+def _oil_table_properties(table: list[list[float]], T_c: float) -> dict[str, float]:
+    """Üretici tablosundan [T °C, ρ, cp, k, μ mPa·s] yağ özellikleri (tablo dışında uç değer)."""
+    t, rho, cp, k, mu = (np.array(column, dtype=float) for column in zip(*table, strict=True))
+    T = min(max(T_c, t[0]), t[-1])
+    # ln μ, 1/T'ye karşı eğridir: dört noktalı özet tabloda doğrusal ara değer %60'a varan hata verir, kübik %7'nin altında
+    x, x_t = 1000.0 / (t + 273.15), 1000.0 / (T + 273.15)
+    ln_mu = np.polyval(np.polyfit(x, np.log(mu), 3), x_t) if len(t) == 4 else np.interp(-x_t, -x, np.log(mu))
+    return {
+        "density": float(np.interp(T, t, rho)),
+        "cp": float(np.interp(T, t, cp)),
+        "k_cond": float(np.interp(T, t, k)),
+        "mu": float(np.exp(ln_mu)) / 1000.0,
+    }
 
 
 def materialize_fluid_data(fluid_data, T_c=None):
@@ -182,7 +198,10 @@ def materialize_fluid_data(fluid_data, T_c=None):
         cp_c = data.get("cp_c", 0.0)
         data["cp"] = cp_a + cp_b * T_c + cp_c * T_c * T_c
 
-        reference = _oil_reference_properties(data["coolprop_name"], T_c) if data.get("coolprop_name") else {}
+        if data.get("property_table"):
+            reference = _oil_table_properties(data["property_table"], T_c)
+        else:
+            reference = _oil_reference_properties(data["coolprop_name"], T_c) if data.get("coolprop_name") else {}
         data.update(reference)
 
         # Dynamic viscosity: Andrade exponential correlation (mu = exp(A + B/T)) or linear fallback
@@ -201,8 +220,8 @@ def materialize_fluid_data(fluid_data, T_c=None):
                 "mu", max(0.001, 0.035 - 0.0001 * max(0.0, T_c))
             )
             warnings.append(
-                f"{data.get('name', 'Akışkan')}: viskozite verisi yok, temsili değer kullanıldı "
-                f"({data['mu'] * 1000:.2f} mPa·s). Film katsayısı ve basınç kaybı için üretici değerini kullanın."
+                f"{data.get('name', 'Akışkan')}: üretici verisi yok, viskozite temsili "
+                f"({data['mu'] * 1000:.2f} mPa·s). Özgül ısı da yaklaşık olup benzer yağlarda %10-30 düşük çıkmıştır; üretici değerini kullanın."
             )
 
         if data.get("k_a") is not None:

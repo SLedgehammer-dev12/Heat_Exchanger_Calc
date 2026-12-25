@@ -64,8 +64,14 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
 
     .main-grid {
       display: grid;
-      grid-template-columns: 1fr 390px;
+      grid-template-columns: minmax(0, 1fr) 390px;
       gap: 16px;
+    }
+    .schematic-scroll { overflow-x: auto; }
+    /* Dar pencerede etiketler okunabilsin diye ayar paneli şemanın altına iner */
+    @media (max-width: 1500px) {
+      .main-grid { grid-template-columns: minmax(0, 1fr); }
+      #schematic_svg { min-width: 960px; }
     }
     .schematic-box {
       background: #ffffff;
@@ -846,6 +852,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         </div>
       </div>
 
+      <div class="schematic-scroll" tabindex="0" role="region" aria-label="P&amp;ID şeması">
       <svg id="schematic_svg" viewBox="0 0 1520 620" style="width: 100%; height: auto;">
         <defs>
           <linearGradient id="gradBoiler1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fee2e2"/><stop offset="100%" stop-color="#fecaca"/></linearGradient>
@@ -1094,7 +1101,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           <line x1="940" y1="120" x2="940" y2="185" stroke="#c2410c" opacity="0.25" stroke-width="2.2"/>
           <line x1="970" y1="90" x2="970" y2="155" stroke="#c2410c" opacity="0.25" stroke-width="2.2"/>
           <text x="935" y="112" text-anchor="middle" font-size="12" font-weight="700" fill="#9a3412">♨️ AŞIRI KIZDIRICI</text>
-          <text x="935" y="125" text-anchor="middle" font-size="9" font-weight="600" fill="#c2410c">TEMA Shell &amp; Tube (1. Kademe)</text>
+          <text x="935" y="125" text-anchor="middle" font-size="8.4" font-weight="600" fill="#c2410c">TEMA Shell &amp; Tube (1. Kademe)</text>
           <rect x="890" y="158" width="90" height="20" rx="4" fill="#ffffff" fill-opacity="0.95" stroke="#ea580c" stroke-width="1.2"/>
           <text id="lbl_sh_q" x="935" y="172" text-anchor="middle" font-size="11" font-weight="700" fill="#ea580c">Q = 620 kW</text>
         </g>
@@ -1255,6 +1262,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         <g id="b_fg5_out" class="whru5-element" transform="translate(487, 320)"><rect width="106" height="20" rx="4" fill="#ffffff" stroke="#475569" stroke-width="1.2" filter="url(#shadow)"/><text id="txt_fg5_out" x="53" y="14" text-anchor="middle" font-size="10" font-weight="700" fill="#475569">B5 Çıkış: 168 °C</text></g>
 
       </svg>
+      </div>
       <!-- 3D Digital Twin Container Placeholder -->
       __CONTAINER_3D_PLACEHOLDER__
     </div>
@@ -3804,6 +3812,14 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     };
+
+    // Panel şemanın altındayken seçilen ekipmanın ayarları görünür alana gelsin
+    document.getElementById('schematic_svg').addEventListener('click', (e) => {
+      const panel = document.querySelector('.inspector-box');
+      if (e.target.closest('.equipment-node') && panel.getBoundingClientRect().top > innerHeight * 0.7) {
+        panel.scrollIntoView({ block: 'start' });
+      }
+    });
 
     window.selectNode = selectEquipment;
     window.setCondenserType = setCondenserType;

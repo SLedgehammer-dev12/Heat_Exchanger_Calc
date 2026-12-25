@@ -6,7 +6,13 @@ import numpy as np
 import pytest
 
 from fluids_db import get_fluid_data, get_mixture_fluid_data, materialize_fluid_data
-from heat_exchanger import FinTubeHeatExchanger, Fluid
+from heat_exchanger import (
+    FinTubeHeatExchanger,
+    Fluid,
+    _bell_crossflow_area,
+    _bell_delaware_shell_h,
+    _fin_efficiency,
+)
 from mechanical import external_pressure_thickness, mechanical_design_report, tema_fiv_analysis
 from orc_system_model import solve_orc_system
 from reporting import _add_mapping
@@ -75,7 +81,7 @@ def test_thermal_oil_uses_reference_viscosity_and_density(oil, temp_c, mu_mpas, 
 
 def test_oil_without_viscosity_data_says_so():
     data = materialize_fluid_data(get_fluid_data("Kunlun L-QB300"), 200.0)
-    assert any("viskozite verisi yok" in w for w in data["warnings"])
+    assert any("viskozite temsili" in w for w in data["warnings"])
 
 
 @pytest.mark.parametrize(("pressure", "ok"), [(10e5, True), (150e5, False)])
@@ -216,3 +222,70 @@ def test_report_mapping_accepts_numpy_values():
     lines = []
     _add_mapping(lines, {"a": np.float64(1.5), "sifir": np.float64(0.0), "bos": "", "yok": None}, skip_empty=True)
     assert lines == ["- a: 1.5", "- sifir: 0.0"]
+
+
+@pytest.mark.parametrize("hot_is_tube", [True, False])
+def test_boiling_film_is_consistent_with_its_heat_flux(hot_is_tube):
+    import ht
+
+    films = []
+    for T_hot in (120.0, 160.0):
+        hot = Fluid("Water", is_coolprop=True, calc_temp_c=T_hot)
+        cold = Fluid("Water", is_coolprop=True, calc_temp_c=99.0)
+        hx = FinTubeHeatExchanger(hot, cold, U=1.0, A=1.0, flow_type="counter", exchanger_type="shell_and_tube")
+        hx.set_phase_change("evaporator", 2.257e6, T_hot, 100.0)
+        geom = {"D_o": 0.01905, "D_i": 0.01483, "L": 4.0, "N_tubes": 120, "k_wall": 45.0, "D_shell": 0.4}
+        res = hx.calculate_geometric_U(geom | {"pitch": 0.0238, "baffle_spacing": 0.2}, 10.0, 5.0, hot_is_tube)
+        C_hot = 10.0 * hot.cp
+        duty = C_hot * (1.0 - math.exp(-res["U"] * res["A_total"] / C_hot)) * (T_hot - 99.0)
+        if hot_is_tube:  # Cooper havuz kaynaması, 1 atm doymuş su
+            q = duty / res["A_total"]
+            assert res["h_o"] == pytest.approx(
+                ht.boiling_nucleic.Cooper(P=97758, Pc=22.064e6, MW=18.015, q=q), rel=0.02
+            )
+        films.append(res["h_o"] if hot_is_tube else res["h_i"])
+    assert films[1] > films[0]
+
+
+def test_bell_delaware_geometry():
+    # Ds=0.4, otl=0.386, B=0.2, Pt=23.8 mm: S_m = 0.2·(0.014 + 0.36695/0.0238·0.00475)
+    assert _bell_crossflow_area(0.4, 0.01905, 0.0238, 0.2) == pytest.approx(0.01745, rel=0.001)
+    factors = [
+        _bell_delaware_shell_h(100.0, 0.6, 0.01905, 0.4, cut, 120, 4.0, 0.2, pitch=0.0238)[1]["J_c"]
+        for cut in (0.15, 0.25, 0.45)
+    ]
+    assert factors[1] == pytest.approx(1.02, abs=0.02)
+    assert factors[0] > factors[1] > factors[2]
+
+
+def test_schmidt_equivalent_radius_depends_on_arrangement():
+    args = (100.0, 200.0, 0.0004, 0.0159, 0.0254)
+    inline = _fin_efficiency("plate", *args, pitch=0.0635, pitch_parallel=0.055)
+    assert inline == pytest.approx(_fin_efficiency("plate", *args, pitch=0.055, pitch_parallel=0.0635))
+    assert _fin_efficiency("plate", *args, pitch=0.0635, pitch_parallel=0.055, staggered=True) > inline
+
+
+def test_fin_contact_resistance_acts_on_the_tube_surface():
+    hot = Fluid("h", cp=4180.0, density=970.0, mu=3e-4, k_cond=0.66)
+    air = Fluid("a", cp=1006.0, density=1.16, mu=1.9e-5, k_cond=0.026)
+    hx = FinTubeHeatExchanger(hot, air, U=1.0, A=1.0, flow_type="cross_unmixed", exchanger_type="finned_tube")
+    geom = {"D_o": 0.0254, "D_i": 0.0211, "L": 3.0, "N_tubes": 60, "k_wall": 45.0, "is_finned": True}
+    geom |= {"fin_height": 0.0159, "fin_thickness": 0.0004, "fin_density": 400.0, "k_fin": 200.0, "pitch": 0.0635}
+    ua = [
+        (lambda r: r["U"] * r["A_total"])(hx.calculate_geometric_U(geom | extra, 10.0, 15.0, True))
+        for extra in ({}, {"fin_attachment": "L-Fin"})
+    ]
+    assert 1.0 / ua[1] - 1.0 / ua[0] == pytest.approx(7e-5 / (math.pi * 0.0254 * 3.0 * 60), rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("oil", "T", "rho", "cp", "k", "mu"),
+    [
+        ("Therminol 55", 50.0, 852, 2010, 0.1249, 11.1e-3),
+        ("Therminol XP", 55.0, 856, 1980, 0.1129, 11.5e-3),
+        ("Therminol 59", 93.33, 921, 1922, 0.1156, 1.446e-3),
+    ],
+)
+def test_oils_follow_the_manufacturer_table(oil, T, rho, cp, k, mu):
+    data = materialize_fluid_data(get_fluid_data(oil), T)
+    assert [data["density"], data["cp"], data["k_cond"], data["mu"]] == pytest.approx([rho, cp, k, mu], rel=0.02)
