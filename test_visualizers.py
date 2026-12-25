@@ -1,6 +1,8 @@
 """Unit tests for visualizer components, Excel export, TEMA FIV and API 661 extensions."""
 
 import io
+import json
+import math
 import unittest
 
 import openpyxl
@@ -15,7 +17,7 @@ from mechanical import (
 )
 from orc_schematic_component import get_orc_schematic_html
 from reporting import export_calculation_excel
-from tubesheet_component import generate_tubesheet_svg
+from tubesheet_component import generate_tubesheet_svg, tube_layout
 
 
 class TestVisualizersAndDeliverables(unittest.TestCase):
@@ -36,6 +38,36 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         html_custom = get_exchanger_3d_html(custom_geom)
         self.assertIn("25.4", html_custom)
         self.assertIn("400", html_custom)
+
+    def test_3d_model_follows_inputs(self):
+        def geom(**changes):
+            base = {"D_o_mm": 19.05, "D_i_mm": 14.83, "L_m": 4.88, "N_tubes": 200, "D_shell_mm": 438.0}
+            base.update(pitch_mm=23.81, baffle_spacing_mm=200.0, tube_passes=2, **changes)
+            page = get_exchanger_3d_html(base)
+            return json.loads(page.split("const G = ", 1)[1].split(";\n", 1)[0])
+
+        g = geom()
+        self.assertEqual(len(g["tubes"]), 200)
+        self.assertEqual(g["n_baffles"], 23)
+        self.assertEqual(geom(N_tubes=50)["N_tubes"], 50)
+        crowded = geom(D_shell_mm=100.0)
+        self.assertEqual(len(crowded["tubes"]), crowded["capacity"])
+        self.assertLess(crowded["capacity"], 200)
+        self.assertTrue(geom(D_shell_mm=10.0)["error"])
+        bank = geom(exchanger_type="finned_tube", is_finned=True, fin_h_mm=5.0)
+        self.assertEqual((len(bank["tubes"]), bank["passes"], bank["n_baffles"]), (200, 1, 0))
+
+    def test_tube_layout_is_physical(self):
+        for passes in (1, 2, 3, 4, 6, 8):
+            for angle in ("30", "45", "60", "90"):
+                layout = tube_layout(500.0, 19.05, 23.81, angle, 120, passes)
+                pts = layout["tubes"]
+                counts = [sum(t[2] == p for t in pts) for p in range(1, passes + 1)]
+                self.assertEqual(sum(counts), 120)
+                self.assertLessEqual(max(counts) - min(counts), 1)
+                self.assertTrue(all(math.hypot(x, y) + 19.05 / 2 <= layout["r_otl"] + 1e-6 for x, y, _ in pts))
+                gap = min(math.dist(a[:2], b[:2]) for i, a in enumerate(pts) for b in pts[:i])
+                self.assertGreaterEqual(gap, 23.81 - 1e-6)
 
     def test_orc_schematic_html_generation(self):
         html = get_orc_schematic_html()
@@ -613,8 +645,8 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         """Verify acid dew point warning and smooth balanced Cr in ORC model."""
         from orc_system_model import solve_orc_system
 
-        # Low flue temperature triggers acid dew point warning
-        res = solve_orc_system({"T_flue_in": 140.0, "m_flue": 10.0})
+        # Low flue temperature triggers acid dew point warning (P_evap low enough for the ORC to accept the heat)
+        res = solve_orc_system({"T_flue_in": 180.0, "m_flue": 6.0, "P_evap_bar": 2.0})
         self.assertTrue(res["boiler"]["acid_dew_point_warning"])
 
 

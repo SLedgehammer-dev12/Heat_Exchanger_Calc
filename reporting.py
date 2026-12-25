@@ -21,7 +21,8 @@ def _section(lines, title):
 
 def _add_mapping(lines, data, skip_empty=False):
     for key, value in data.items():
-        if skip_empty and value in (None, "", [], {}):
+        # `value in (...)` NumPy sayılarında hata verir; 0 değeri rapora yazılmalıdır
+        if skip_empty and (value is None or (isinstance(value, (str, list, dict)) and not value)):
             continue
         lines.append(f"- {key}: {value}")
 
@@ -987,8 +988,10 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     fin_dens = geometry.get("fin_density") or 400
     p_tube_des = float(geometry.get("design_pressure_tube_bar") or (geometry.get("design_pressure", 10.0e5) / 1e5))
     p_shell_des = float(geometry.get("design_pressure_shell_bar") or (geometry.get("design_pressure", 10.0e5) / 1e5))
-    p_tube_test = p_tube_des * 1.3
-    p_shell_test = p_shell_des * 1.3
+    test_stress = float(geometry.get("test_stress") or 0.0)
+    stress_ratio = max(1.0, test_stress / float(geometry.get("design_stress") or 118e6)) if test_stress else 1.0
+    p_tube_test = p_tube_des * 1.3 * stress_ratio
+    p_shell_test = p_shell_des * 1.3 * stress_ratio
 
     mech_rows = [
         [
@@ -1041,7 +1044,7 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
             p("Korozyon Payı (CA)"),
             p("mm"),
             p("Boru: 0.0 mm (TEMA RCB-1.511)"),
-            p("Gövde: 3.0 mm (ASME UG-25)"),
+            p(f"Gövde: {float(geometry.get('corrosion_allowance', 0.003)) * 1000:.1f} mm (ASME UG-25)"),
         ],
     ]
 
@@ -1072,7 +1075,13 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     if all_warns:
         notes.extend(all_warns[:2])
     notes.append("İmalat ve kaynaklar ASME Section IX ve TEMA RCB standartlarına uygun olarak gerçekleştirilecektir.")
-    notes.append("Boru et kalınlığı kontrolü ASME Section VIII Div. 1 UG-27 kuralına göre doğrulanmıştır.")
+    tube_wall = next((r for r in mechanical_design_report(geometry) if r["label"].startswith("Boru min. et")), None)
+    if tube_wall is None:
+        notes.append("Boru et kalınlığı kontrol edilmemiştir (tasarım basıncı girilmedi).")
+    elif tube_wall["ok"]:
+        notes.append("Boru et kalınlığı ASME Section VIII Div. 1 UG-27 ön kontrolünü karşılamaktadır.")
+    else:
+        notes.append(f"DİKKAT: Boru et kalınlığı YETERSİZ — gereken {tube_wall['value']}.")
 
     notes_p = [p(f"<b>Not {i + 1}:</b> {n}") for i, n in enumerate(notes)]
     t_notes = Table([[item] for item in notes_p], colWidths=[190 * mm])

@@ -232,7 +232,8 @@ class HeatExchangerRegressionTests(unittest.TestCase):
         data = materialize_fluid_data(get_fluid_data("Therminol 66"), T_c=100.0)
 
         self.assertFalse(data["is_coolprop"])
-        self.assertAlmostEqual(data["cp"], 1500.0 + 3.2 * 100.0)
+        # Therminol 66 üretici tablosu, 100 °C: 1.84 kJ/kgK
+        self.assertAlmostEqual(data["cp"], 1840.0, delta=20.0)
 
     def test_chedl_mixture_properties_are_available(self):
         comps = {"Nitrogen": 76.0, "Oxygen": 11.0, "Water": 6.0, "CarbonDioxide": 7.0}

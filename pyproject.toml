@@ -28,7 +28,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-desktop = ["PyQt5>=5.15", "PyInstaller>=6.12"]
+# 5.15.12 kendi Qt platform eklentisini bulamıyor, uygulama açılışta çöküyor
+desktop = ["PyQt5>=5.15,!=5.15.12", "PyInstaller>=6.12"]
 web = ["streamlit>=1.56"]
 dev = [
     "pytest>=7",

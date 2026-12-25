@@ -46,9 +46,9 @@ def get_orc_3d_plant_container_html() -> str:
           <button type="button" class="btn-3d-cam" onclick="window.reset3DCamera && window.reset3DCamera()" title="Kamerayı Varsayılana Sıfırla">🔄 Sıfırla</button>
           <button type="button" id="btn_3d_theme" class="btn-3d-cam" onclick="window.toggle3DTheme && window.toggle3DTheme()" title="Koyu / Açık 3D Tema">🌙 Koyu Tema</button>
           <span style="color:#475569; margin:0 2px;">|</span>
-          <button type="button" class="btn-3d-cam" onclick="window.change3DBoilerCount && window.change3DBoilerCount(-1)" title="Atık Isı Baca Kazanı Eksilt">➖</button>
+          <button type="button" class="btn-3d-cam" onclick="window.change3DBoilerCount && window.change3DBoilerCount(-1)" title="Atık Isı Baca Kazanı Eksilt" aria-label="Kazan eksilt">−</button>
           <span id="lbl_3d_whru_count" style="display:inline-flex; align-items:center; font-size:11.5px; font-weight:700; color:#f8fafc; padding:0 4px;">🏭 WHRU: 2 Kazan</span>
-          <button type="button" class="btn-3d-cam" onclick="window.change3DBoilerCount && window.change3DBoilerCount(1)" title="Atık Isı Baca Kazanı Ekle">➕</button>
+          <button type="button" class="btn-3d-cam" onclick="window.change3DBoilerCount && window.change3DBoilerCount(1)" title="Atık Isı Baca Kazanı Ekle" aria-label="Kazan ekle">+</button>
           <span style="color:#475569; margin:0 2px;">|</span>
           <button type="button" id="btn_3d_cond_air" class="btn-3d-cam" style="border-color:#38bdf8;" onclick="window.set3DCondenserType && window.set3DCondenserType('air')" title="Hava Soğutmalı Kondenser (A-Frame ACC)">💨 ACC (Hava)</button>
           <button type="button" id="btn_3d_cond_water" class="btn-3d-cam" onclick="window.set3DCondenserType && window.set3DCondenserType('water')" title="Su Soğutmalı Yüzey Kondenseri & Soğutma Kulesi">💧 Kule (Su)</button>
@@ -59,11 +59,11 @@ def get_orc_3d_plant_container_html() -> str:
 
         <!-- Legend Overlay in 3D Viewport -->
         <div style="position: absolute; bottom: 12px; left: 12px; z-index: 20; background: rgba(15, 23, 42, 0.88); backdrop-filter: blur(6px); padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(51, 65, 85, 0.6); display: flex; gap: 12px; font-size: 11px; font-weight: 600; color: #e2e8f0; pointer-events: none; flex-wrap: wrap;">
-          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 6px #ef4444;"></span> Sıcak Yağ İletim (295°C)</span>
-          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #eab308; box-shadow: 0 0 6px #eab308;"></span> Dönüş Yağ (205°C)</span>
-          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #c084fc; box-shadow: 0 0 6px #c084fc;"></span> Kızgın Buhar (225°C)</span>
-          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #06b6d4; box-shadow: 0 0 6px #06b6d4;"></span> Sıvı Siklopentan (38°C)</span>
-          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #3b82f6; box-shadow: 0 0 6px #3b82f6;"></span> Soğutma Suyu (25°C)</span>
+          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 6px #ef4444;"></span> <span id="leg3d_oil_hot">Sıcak Yağ İletim</span></span>
+          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #eab308; box-shadow: 0 0 6px #eab308;"></span> <span id="leg3d_oil_ret">Dönüş Yağ</span></span>
+          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #c084fc; box-shadow: 0 0 6px #c084fc;"></span> <span id="leg3d_cp_vap">Kızgın Buhar</span></span>
+          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #06b6d4; box-shadow: 0 0 6px #06b6d4;"></span> <span id="leg3d_cp_liq">Sıvı Siklopentan</span></span>
+          <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #3b82f6; box-shadow: 0 0 6px #3b82f6;"></span> <span id="leg3d_coolant">Soğutma Suyu</span></span>
           <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #64748b;"></span> Flanş, Dirsek & Gantry</span>
         </div>
 
@@ -144,7 +144,7 @@ def get_orc_3d_plant_js() -> str:
     renderer3D.shadowMap.type = THREE.PCFSoftShadowMap;
     if (typeof THREE.ACESFilmicToneMapping !== "undefined") {
       renderer3D.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer3D.toneMappingExposure = 1.25;
+      renderer3D.toneMappingExposure = 0.62; // the light rig sums to ~5, higher values clip to white
     }
     container.innerHTML = "";
     container.appendChild(renderer3D.domElement);
@@ -237,6 +237,7 @@ def get_orc_3d_plant_js() -> str:
     }
 
     is3DInitialized = true;
+    window.set3DCameraPreset("iso");
     if (window.current3DTheme === "dark") window.set3DTheme("dark");
     start3DAnimation();
   }
@@ -1973,6 +1974,15 @@ def get_orc_3d_plant_js() -> str:
     if (accParticles) accParticles.forEach(p => { p.system.visible = isAir; });
     if (waterParticles) waterParticles.forEach(p => { p.system.visible = !isAir; });
 
+    // Legend shows the live stream temperatures
+    const sh = calcResult.superheater || {}, evap = calcResult.boiler || {}, cond = calcResult.condenser || {};
+    [["oil_hot", "Sıcak yağ", sh.T_oil_in], ["oil_ret", "Dönüş yağı", evap.T_oil_out], ["cp_vap", "Kızgın buhar", sh.T_cp_out],
+     ["cp_liq", "ORC sıvısı", (calcResult.pump_cp || {}).T_liq_C], ["coolant", isAir ? "Soğutma havası" : "Soğutma suyu", cond.T_coolant_in_C]
+    ].forEach(([key, name, t]) => {
+      const el = document.getElementById("leg3d_" + key);
+      if (el) el.textContent = Number.isFinite(t) ? `${name} (${t.toFixed(0)} °C)` : name;
+    });
+
     const btn3DAir = document.getElementById("btn_3d_cond_air");
     const btn3DWater = document.getElementById("btn_3d_cond_water");
     if (btn3DAir) btn3DAir.style.borderColor = isAir ? "#38bdf8" : "rgba(71, 85, 105, 0.8)";
@@ -2003,8 +2013,10 @@ def get_orc_3d_plant_js() -> str:
   window.set3DCameraPreset = function(preset) {
     if (!camera3D || !controls3D) return;
     if (preset === "iso") {
-      camera3D.position.set(0, 52, 90);
-      controls3D.target.set(0, 10, 0);
+      // Step back on narrow panels so the turbine and the boilers both stay in frame
+      const k = Math.max(1, 1.75 / camera3D.aspect);
+      camera3D.position.set(0, 10 + 42 * k, 8 + 82 * k);
+      controls3D.target.set(0, 4, 8);
     } else if (preset === "top") {
       camera3D.position.set(0, 130, 2);
       controls3D.target.set(0, 0, 0);

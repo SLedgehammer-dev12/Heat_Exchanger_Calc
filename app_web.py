@@ -2079,6 +2079,13 @@ with tab_geom:
                 step=5.0,
                 help="ASME Sec II Part D allowable stress (örn. SA-516 Gr 70 ~118 MPa @ 150°C)",
             )
+            S_test_mpa = st.number_input(
+                "Test Sıcaklığında İzin Verilen Gerilme (MPa)",
+                min_value=0.0,
+                value=float(get_val("S_test_mpa") or 0.0),
+                step=5.0,
+                help="UG-99(b) hidrotest basıncı S_test/S oranıyla çarpılır (örn. SA-516 Gr 70 oda sıcaklığında 138 MPa). 0 bırakılırsa oran 1 alınır.",
+            )
             tema_classes = ["R (Petrol & Ağır Sanayi)", "C (Genel Ticari Proses)", "B (Kimyasal Proses)"]
             tema_class_str = st.selectbox(
                 "TEMA Sınıfı",
@@ -2095,6 +2102,7 @@ with tab_geom:
 
         geom_dict["design_pressure"] = P_design_bar * 1e5
         geom_dict["design_stress"] = S_stress_mpa * 1e6
+        geom_dict["test_stress"] = S_test_mpa * 1e6
         geom_dict["corrosion_allowance"] = CA_mm / 1000.0
         geom_dict["joint_efficiency"] = float(joint_eff_str.split()[0])
         geom_dict["tema_class"] = tema_class_str.split()[0]
@@ -2102,6 +2110,7 @@ with tab_geom:
             {
                 "P_design_bar": P_design_bar,
                 "S_stress_mpa": S_stress_mpa,
+                "S_test_mpa": S_test_mpa,
                 "CA_mm": CA_mm,
                 "joint_eff_str": joint_eff_str,
                 "tema_class_str": tema_class_str,
@@ -2128,8 +2137,19 @@ with tab_geom:
                 N_tubes=int(N_tubes),
                 tube_passes=int(tube_passes),
                 shell_passes=int(shell_passes),
+                baffle_cut=geom_dict.get("baffle_cut"),
             )
             st.markdown(ts_svg, unsafe_allow_html=True)
+
+    if u_calc_mode != U_MODE_OPTIONS[0]:
+        with st.expander("🔬 3D Eşanjör Modeli (girilen geometriyle)", expanded=False):
+            from exchanger_3d_component import get_exchanger_3d_html
+
+            geom_3d = {**current_data, "exchanger_type": exch_type_internal, "hot_is_tube": hot_is_tube}
+            # Shell inputs are hidden for crossflow; use the same values as the 2D tubesheet, not the model's defaults
+            geom_3d.update(D_shell_mm=D_shell_mm, tube_passes=int(tube_passes), tube_layout_angle=layout_angle)
+            geom_3d["pitch_mm"] = geom_dict.get("pitch", D_o_mm * 1.25 / 1000.0) * 1000.0
+            _st_components.html(get_exchanger_3d_html(geom_3d), height=620)
 
 with tab_orc:
     st.markdown("### 🏭 Tümleşik ORC & Kızgın Yağ Döngüsü Canlı P&ID ve 3D Dijital İkiz Simülatörü")
@@ -2354,6 +2374,11 @@ if not hata_var and run_calc:
         hx.pump_efficiency = float(pump_eff)
         hx.fan_efficiency = float(fan_eff)
 
+        is_condenser = "Kondenser" in calc_purpose
+        is_evaporator = "Evaporatör" in calc_purpose
+        if (is_condenser or is_evaporator) and h_fg > 0:
+            hx.set_phase_change("condenser" if is_condenser else "evaporator", h_fg, T_hot_in, T_cold_in)
+
         geo_res = None
         if u_calc_mode == U_MODE_OPTIONS[1]:
             if geom_dict["D_i"] >= geom_dict["D_o"]:
@@ -2376,14 +2401,11 @@ if not hata_var and run_calc:
             hx.A = Area
 
         try:
-            is_condenser = "Kondenser" in calc_purpose
-            is_evaporator = "Evaporatör" in calc_purpose
             if is_condenser or is_evaporator:
                 if h_fg <= 0:
                     st.error("❌ İki-fazlı hesap için gizli ısı (h_fg) girilmelidir.")
                     st.stop()
                 if is_condenser:
-                    hx.hot_fluid.h_fg = h_fg
                     if enable_multizone:
                         res_custom = hx.solve_multizone_condenser(
                             m_hot,
@@ -2404,7 +2426,6 @@ if not hata_var and run_calc:
                             glide=glide_c,
                         )
                 else:
-                    hx.cold_fluid.h_fg = h_fg
                     res_custom = hx.solve_evaporator(
                         m_hot,
                         m_cold,
@@ -2476,17 +2497,20 @@ if not hata_var and run_calc:
                 Area = hx.A
 
             pychemengg_warning = None
-            try:
-                crosscheck_results.append(hx.solve_segmented(m_hot, m_cold, T_hot_in, T_cold_in, n_segments=10))
-            except Exception as exc:
-                root_logger.warning("Segmentli çözücü cross-check hatası: %s", exc)
+            if not (
+                is_condenser or is_evaporator
+            ):  # bu iki çözücü tek fazlıdır, faz değişiminde karşılaştırma yanıltır
+                try:
+                    crosscheck_results.append(hx.solve_segmented(m_hot, m_cold, T_hot_in, T_cold_in, n_segments=10))
+                except Exception as exc:
+                    root_logger.warning("Segmentli çözücü cross-check hatası: %s", exc)
 
-            try:
-                crosscheck_results.append(hx.solve_pychemengg_ntu(m_hot, m_cold, T_hot_in, T_cold_in))
-            except ImportError as exc:
-                pychemengg_warning = str(exc)
-            except Exception as exc:
-                pychemengg_warning = f"PyChemEngg doğrulaması çalışmadı: {exc}"
+                try:
+                    crosscheck_results.append(hx.solve_pychemengg_ntu(m_hot, m_cold, T_hot_in, T_cold_in))
+                except ImportError as exc:
+                    pychemengg_warning = str(exc)
+                except Exception as exc:
+                    pychemengg_warning = f"PyChemEngg doğrulaması çalışmadı: {exc}"
         except Exception as exc:
             root_logger.exception("Calculation engine failed.")
             st.error(f"Hesaplama motoru hatası: {exc}")
