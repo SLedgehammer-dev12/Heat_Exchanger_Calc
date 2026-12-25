@@ -2145,13 +2145,14 @@ class FinTubeHeatExchanger:
 
         # Kaynama katsayısı ısı akısına, akı da U'ya bağlıdır: birlikte çözülür
         dt_boiling = (self.hot_fluid.calc_temp_c or 0.0) - (self.cold_fluid.calc_temp_c or 0.0)
-        if boiling_sat and dt_boiling > 0:
+        h_fg_cold = self.cold_fluid.h_fg
+        if boiling_sat and h_fg_cold and dt_boiling > 0:
             inside = not hot_is_tube
             C_hot = m_hot * self.hot_fluid.cp
             flux = 0.0
             for _ in range(100):
                 ua = overall_ua(h_i, h_o)
-                duty = min(C_hot * (1.0 - np.exp(-ua / C_hot)) * dt_boiling, m_cold * self.cold_fluid.h_fg)
+                duty = min(C_hot * (1.0 - np.exp(-ua / C_hot)) * dt_boiling, m_cold * h_fg_cold)
                 flux = duty / (A_i if inside else A_total_out)
                 if inside:
                     h_new = _flow_boiling_h(flux, m_in / n_tubes_per_pass, D_i, boiling_sat)
@@ -2174,7 +2175,7 @@ class FinTubeHeatExchanger:
                 )
                 critical = ht.boiling_nucleic.Zuber(
                     sigma=boiling_sat["sigma"],
-                    Hvap=self.cold_fluid.h_fg,
+                    Hvap=h_fg_cold,
                     rhol=boiling_sat["rho_l"],
                     rhog=boiling_sat["rho_v"],
                 )
