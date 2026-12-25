@@ -16,6 +16,8 @@ from typing import Any
 
 from exceptions import InvalidInputError
 
+THERMINOL66_MAX_BULK_C = 345.0  # Eastman üst sınırı, yığın sıcaklığı
+
 
 def therminol66_cp(temp_c: float) -> float:
     """Specific heat of Therminol 66 [J/kg.K] as function of T [°C]."""
@@ -349,7 +351,68 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         t_c_out = t_c_in + q / c_cold
         return q, t_h_out, t_c_out
 
-    for _ in range(30):
+    def _solve_orc_exchangers(m_vap: float, t_oil_sh_in: float, c_oil_active: float) -> tuple[bool, dict[str, float]]:
+        """Kızdırıcı → evaporatör → ön ısıtıcı; `served` verilen buhar debisi tam ısıtılabiliyorsa True."""
+        # 3. Superheater (Series stage 1)
+        c_cp_vap_flow = m_vap * cp_cp_vap
+        c_min_sh = min(c_oil_active, c_cp_vap_flow)
+        c_max_sh = max(c_oil_active, c_cp_vap_flow)
+        cr_sh = c_min_sh / c_max_sh if c_max_sh > 0 else 1.0
+        ntu_sh = ua_sh / c_min_sh
+        eps_sh = (
+            (1.0 - math.exp(-ntu_sh * (1.0 - cr_sh))) / (1.0 - cr_sh * math.exp(-ntu_sh * (1.0 - cr_sh)))
+            if cr_sh < 1.0
+            else ntu_sh / (1.0 + ntu_sh)
+        )
+        eps_sh = max(0.0, min(0.88, eps_sh))
+
+        q_sh_max = c_min_sh * max(0.0, t_oil_sh_in - t_sat)
+        q_sh = max(0.0, eps_sh * q_sh_max)
+        t_cp_sup = t_sat + q_sh / c_cp_vap_flow
+        t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_active
+
+        # 4. Evaporator (Series stage 2a - Pool Boiling)
+        q_evap_dem = m_vap * h_fg
+        ntu_evap = ua_evap / c_oil_active
+        eps_evap = max(0.0, min(0.95, 1.0 - math.exp(-ntu_evap)))
+        q_evap_max = c_oil_active * max(0.0, t_oil_sh_out - t_sat)
+        q_evap = min(q_evap_dem, eps_evap * q_evap_max)
+        t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_active
+
+        # 5. Pinch Point Evaluation (Between Evaporator Exit Oil and Tsat)
+        delta_t_pinch = t_oil_evap_out - t_sat
+
+        # 6. Liquid Preheater (Series stage 2b - Sensible Liquid Counterflow)
+        q_pre_dem = m_vap * max(0.0, h_l - h_in)
+        c_cp_l = m_vap * cp_cp_liq
+        c_min_pre = min(c_oil_active, c_cp_l)
+        c_max_pre = max(c_oil_active, c_cp_l)
+        cr_pre = c_min_pre / c_max_pre if c_max_pre > 0 else 1.0
+        ntu_pre = ua_pre / c_min_pre
+        eps_pre = (
+            (1.0 - math.exp(-ntu_pre * (1.0 - cr_pre))) / (1.0 - cr_pre * math.exp(-ntu_pre * (1.0 - cr_pre)))
+            if cr_pre < 1.0
+            else ntu_pre / (1.0 + ntu_pre)
+        )
+        eps_pre = max(0.0, min(0.92, eps_pre))
+
+        q_pre_max = c_min_pre * max(0.0, t_oil_evap_out - t_cp_in)
+        q_pre = min(q_pre_dem, eps_pre * q_pre_max)
+        t_oil_ph_out = t_oil_evap_out - q_pre / c_oil_active
+
+        served = q_evap >= q_evap_dem - 1e-6 and q_pre >= q_pre_dem - 1e-6
+        return served, {
+            "q_sh": q_sh,
+            "q_evap": q_evap,
+            "q_pre": q_pre,
+            "t_cp_sup": t_cp_sup,
+            "t_oil_sh_out": t_oil_sh_out,
+            "t_oil_evap_out": t_oil_evap_out,
+            "t_oil_ph_out": t_oil_ph_out,
+            "delta_t_pinch": delta_t_pinch,
+        }
+
+    for _ in range(200):
         cp_oil_avg = therminol66_cp((t_oil_supply + t_oil_ret_mixed) / 2.0)
 
         # 1. Multi-WHRU Boiler Train (1 to 5 units in parallel)
@@ -402,54 +465,26 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
 
             q_pipe_loss = m_oil_active * cp_oil_avg * delta_t_loss  # Watts
 
-            # 3. Superheater (Series stage 1)
-            c_cp_vap_flow = m_cp * cp_cp_vap
-            c_min_sh = min(c_oil_active, c_cp_vap_flow)
-            c_max_sh = max(c_oil_active, c_cp_vap_flow)
-            cr_sh = c_min_sh / c_max_sh if c_max_sh > 0 else 1.0
-            ntu_sh = ua_sh / c_min_sh
-            eps_sh = (
-                (1.0 - math.exp(-ntu_sh * (1.0 - cr_sh))) / (1.0 - cr_sh * math.exp(-ntu_sh * (1.0 - cr_sh)))
-                if cr_sh < 1.0
-                else ntu_sh / (1.0 + ntu_sh)
-            )
-            eps_sh = max(0.0, min(0.88, eps_sh))
-
-            q_sh_max = c_min_sh * max(0.0, t_oil_sh_in - t_sat)
-            q_sh = max(0.0, eps_sh * q_sh_max)
-            t_cp_sup = t_sat + q_sh / c_cp_vap_flow
-            t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_active
-
-            # 4. Evaporator (Series stage 2a - Pool Boiling)
-            q_evap_dem = m_cp * h_fg
-            ntu_evap = ua_evap / c_oil_active
-            eps_evap = max(0.0, min(0.95, 1.0 - math.exp(-ntu_evap)))
-            q_evap_max = c_oil_active * max(0.0, t_oil_sh_out - t_sat)
-            q_evap = min(q_evap_dem, eps_evap * q_evap_max)
-            t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_active
-
-            # 5. Pinch Point Evaluation (Between Evaporator Exit Oil and Tsat)
-            delta_t_pinch = t_oil_evap_out - t_sat
-
-            # 6. Liquid Preheater (Series stage 2b - Sensible Liquid Counterflow)
-            q_pre_dem = m_cp * max(0.0, h_l - h_in)
-            cp_cp_liq = max(1800.0, (h_l - h_in) / max(1.0, t_sat - t_cp_in))
-            c_cp_l = m_cp * cp_cp_liq
-            c_min_pre = min(c_oil_active, c_cp_l)
-            c_max_pre = max(c_oil_active, c_cp_l)
-            cr_pre = c_min_pre / c_max_pre if c_max_pre > 0 else 1.0
-            ntu_pre = ua_pre / c_min_pre
-            eps_pre = (
-                (1.0 - math.exp(-ntu_pre * (1.0 - cr_pre))) / (1.0 - cr_pre * math.exp(-ntu_pre * (1.0 - cr_pre)))
-                if cr_pre < 1.0
-                else ntu_pre / (1.0 + ntu_pre)
-            )
-            eps_pre = max(0.0, min(0.92, eps_pre))
-
-            q_pre_max = c_min_pre * max(0.0, t_oil_evap_out - t_cp_in)
-            q_pre = min(q_pre_dem, eps_pre * q_pre_max)
-            t_oil_ph_out = t_oil_evap_out - q_pre / c_oil_active
-
+            # 3-6. Working-fluid flow: the largest flow (<= design m_cp) the oil can fully preheat and evaporate.
+            # Every ORC component uses this single flow, so exchanger duty and turbine flow cannot disagree.
+            m_vap = m_cp
+            served, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_active)
+            if not served:
+                lo, hi = 0.0, m_cp
+                for _bisect in range(40):
+                    mid = 0.5 * (lo + hi)
+                    if _solve_orc_exchangers(mid, t_oil_sh_in, c_oil_active)[0]:
+                        lo = mid
+                    else:
+                        hi = mid
+                m_vap = max(lo, 1e-9)
+                _, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_active)
+            q_sh, q_evap, q_pre = orc_hx["q_sh"], orc_hx["q_evap"], orc_hx["q_pre"]
+            t_cp_sup = orc_hx["t_cp_sup"]
+            t_oil_sh_out = orc_hx["t_oil_sh_out"]
+            t_oil_evap_out = orc_hx["t_oil_evap_out"]
+            t_oil_ph_out = orc_hx["t_oil_ph_out"]
+            delta_t_pinch = orc_hx["delta_t_pinch"]
             q_orc_total = q_sh + q_evap + q_pre
 
             # 7. Mixer: Combine bypass oil (at T_oil_supply) with active return oil (at T_oil_ph_out)
@@ -467,8 +502,9 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         converged = False
 
     # First Law check: In closed steady loop without external heat source,
-    # Q_orc cannot exceed Q_boiler * (1.0 - bypass) - Q_pipe_loss
-    q_max_avail_orc = max(0.0, q_boiler * (1.0 - bypass) - q_pipe_loss)
+    # Q_orc cannot exceed Q_boiler - Q_pipe_loss. Bypassed oil keeps its heat and returns it to the boiler inlet,
+    # so the bypass ratio must not be subtracted again here.
+    q_max_avail_orc = max(0.0, q_boiler - q_pipe_loss)
     if q_orc_total > q_max_avail_orc:
         scale_orc = q_max_avail_orc / max(1.0, q_orc_total)
         q_sh *= scale_orc
@@ -679,7 +715,8 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "m_oil_kg_s": round(m_oil, 2),
             "n_boilers": n_boilers,
             "dual_whru": enable_dual_whru,
-            "acid_dew_point_warning": bool(t_flue_out < 135.0),
+            "oil_temp_warning": bool(max(b["t_o_out"] for b in boilers_cfg if b["m_oil"] > 0) > THERMINOL66_MAX_BULK_C),
+            "acid_dew_point_warning": bool(min(b["t_f_out"] for b in boilers_cfg) < 135.0),
             "dp_parallel_bar": round(dp_parallel, 2),
             "dp_balance_diff_bar": round(dp_balance_diff, 2),
         },
@@ -777,6 +814,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "T_sup_C": round(t_cp_sup, 1),
             "m_cp_kg_s": round(m_cp, 2),
             "m_cp_actual_kg_s": round(m_cp_actual, 2),
+            "flow_limited": bool(m_cp_actual < 0.995 * m_cp),
             "Q_total_kW": round(q_orc_total / 1000.0, 2),
             "Q_cond_kW": round(q_cond_kw, 2),
             "subcooling_K": round(subcooling_k, 1),

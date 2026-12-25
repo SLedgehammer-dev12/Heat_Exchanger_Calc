@@ -400,12 +400,15 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             t_tube = asme_wall_thickness(
                 design_pressure, R_tube_o, design_stress, joint_eff, CA=0.0, use_outer_radius=True
             )
+            t_actual = (D_o - float(geom.get("D_i", 0.0) or 0.0)) / 2.0 if geom.get("D_i") else None
+            tube_ok = t_actual is None or t_actual >= t_tube
             rows.append(
                 {
                     "label": "Boru min. et kalınlığı (ASME UG-27, CA=0)",
-                    "value": f"{t_tube * 1000:.2f} mm",
-                    "status": "ok",
-                    "ok": True,
+                    "value": f"{t_tube * 1000:.2f} mm"
+                    + (f" (mevcut {t_actual * 1000:.2f} mm)" if t_actual is not None else ""),
+                    "status": "ok" if tube_ok else "YETERSİZ: boru et kalınlığı tasarım basıncını karşılamıyor",
+                    "ok": tube_ok,
                 }
             )
         except MechanicalDesignError as exc:
@@ -423,7 +426,7 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             fiv = tema_fiv_analysis(
                 D_o=D_o,
                 t_wall=t_wall,
-                L_b=L_b,
+                L_b=2.0 * L_b,  # pencere boruları her iki şaşırtmadan yalnızca birinde mesnetlidir
                 pitch=pitch,
                 v_cross=v_cross,
                 rho_shell=rho_shell,
@@ -438,7 +441,7 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             fei_ok = not fiv["fluidelastic_risk"]
             rows.append(
                 {
-                    "label": "TEMA Doğal Frekans (fn) / Girdap Frekansı (fv)",
+                    "label": "TEMA Doğal Frekans (fn, 2B açıklık) / Girdap Frekansı (fv)",
                     "value": f"{fn:.1f} Hz / {fv:.1f} Hz",
                     "status": "OK" if v_ok else "UYARI: Rezonans Riski (0.8 < fv/fn < 1.2)",
                     "ok": v_ok,

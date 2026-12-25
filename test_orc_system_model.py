@@ -126,8 +126,10 @@ class TestOrcSystemModel(unittest.TestCase):
                 "UA_ph_kW_K": 80.0,
             }
         )
-        self.assertLess(res_pinched["orc"]["delta_T_pinch_C"], 5.0)
-        self.assertTrue(res_pinched["orc"]["pinch_warning"])
+        # The pinch is respected by evaporating less vapour than the design flow, and this is reported
+        self.assertGreater(res_pinched["orc"]["delta_T_pinch_C"], 0.0)
+        self.assertTrue(res_pinched["orc"]["flow_limited"])
+        self.assertLess(res_pinched["orc"]["m_cp_actual_kg_s"], res_pinched["orc"]["m_cp_kg_s"])
 
     def test_orc_condenser_and_npsh(self):
         res = solve_orc_system()

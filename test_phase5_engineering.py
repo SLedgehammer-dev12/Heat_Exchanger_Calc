@@ -601,7 +601,7 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
         self.assertAlmostEqual(geom_finned["pitch"], 0.050, places=4)  # 2.0 * Do
         self.assertEqual(geom_finned["tema_class"], "R")
         self.assertEqual(geom_finned["design_pressure"], 10e5)
-        self.assertEqual(geom_finned["CA"], 0.003)
+        self.assertEqual(geom_finned["corrosion_allowance"], 0.003)
 
         # Bare tube mode
         desktop.chk_finned.setChecked(False)

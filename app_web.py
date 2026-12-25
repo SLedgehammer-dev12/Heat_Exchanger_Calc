@@ -2128,8 +2128,19 @@ with tab_geom:
                 N_tubes=int(N_tubes),
                 tube_passes=int(tube_passes),
                 shell_passes=int(shell_passes),
+                baffle_cut=geom_dict.get("baffle_cut"),
             )
             st.markdown(ts_svg, unsafe_allow_html=True)
+
+    if u_calc_mode != U_MODE_OPTIONS[0]:
+        with st.expander("🔬 3D Eşanjör Modeli (girilen geometriyle)", expanded=False):
+            from exchanger_3d_component import get_exchanger_3d_html
+
+            geom_3d = {**current_data, "exchanger_type": exch_type_internal, "hot_is_tube": hot_is_tube}
+            # Shell inputs are hidden for crossflow; use the same values as the 2D tubesheet, not the model's defaults
+            geom_3d.update(D_shell_mm=D_shell_mm, tube_passes=int(tube_passes), tube_layout_angle=layout_angle)
+            geom_3d["pitch_mm"] = geom_dict.get("pitch", D_o_mm * 1.25 / 1000.0) * 1000.0
+            _st_components.html(get_exchanger_3d_html(geom_3d), height=620)
 
 with tab_orc:
     st.markdown("### 🏭 Tümleşik ORC & Kızgın Yağ Döngüsü Canlı P&ID ve 3D Dijital İkiz Simülatörü")

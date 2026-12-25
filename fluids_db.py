@@ -99,6 +99,7 @@ def load_external_fluids():
                     "mu_b": oil.get("mu_b", 0.0),
                     "k_a": oil.get("k_a"),
                     "k_b": oil.get("k_b", 0.0),
+                    "coolprop_name": oil.get("coolprop_name"),
                     "t_min_c": oil.get("t_min_c", 0.0),
                     "t_max_c": oil.get("t_max_c", 300.0),
                 }
@@ -124,6 +125,25 @@ def get_fluid_data(selected_name):
         if selected_name in fluids:
             return fluids[selected_name]
     return None
+
+
+def _oil_reference_properties(coolprop_name: str, T_c: float) -> dict[str, float]:
+    """Üretici verisine uydurulmuş CoolProp bağıntısından yağın μ, ρ ve k değerleri (sınır dışında sınır değeri)."""
+    try:
+        import CoolProp.CoolProp as CP
+    except ImportError:
+        return {}
+    try:
+        t_min, t_max = (CP.PropsSI(limit, "T", 0, "P", 0, coolprop_name) for limit in ("T_MIN", "T_MAX"))
+        t_k = min(max(T_c + 273.15, t_min + 0.01), t_max - 0.01)
+        # 2 MPa: sıvı fazda kalması için; sıkıştırılamaz bağıntıda basıncın özelliklere etkisi yok
+        return {
+            key: CP.PropsSI(out, "T", t_k, "P", 2e6, coolprop_name)
+            for key, out in (("mu", "V"), ("density", "D"), ("k_cond", "L"))
+        }
+    except ValueError as exc:
+        logger.warning(f"{coolprop_name} özellikleri okunamadı: {exc}")
+        return {}
 
 
 def materialize_fluid_data(fluid_data, T_c=None):
@@ -162,8 +182,13 @@ def materialize_fluid_data(fluid_data, T_c=None):
         cp_c = data.get("cp_c", 0.0)
         data["cp"] = cp_a + cp_b * T_c + cp_c * T_c * T_c
 
+        reference = _oil_reference_properties(data["coolprop_name"], T_c) if data.get("coolprop_name") else {}
+        data.update(reference)
+
         # Dynamic viscosity: Andrade exponential correlation (mu = exp(A + B/T)) or linear fallback
-        if data.get("mu_andrade_a") is not None and data.get("mu_andrade_b") is not None:
+        if reference:
+            pass
+        elif data.get("mu_andrade_a") is not None and data.get("mu_andrade_b") is not None:
             t_k = max(1.0, T_c + 273.15)
             data["mu"] = max(1e-6, float(math.exp(data["mu_andrade_a"] + data["mu_andrade_b"] / t_k)))
         elif data.get("mu_a") is not None:
@@ -171,7 +196,14 @@ def materialize_fluid_data(fluid_data, T_c=None):
             mu_b = data.get("mu_b", 0.0)
             data["mu"] = max(1e-6, mu_a + mu_b * T_c)
         elif data.get("mu") is None:
-            data["mu"] = max(0.001, 0.035 - 0.0001 * max(0.0, T_c))
+            # shortcut: üretici verisi olmayan yağda Therminol 66 viskozitesi temsili alınır; mu_a/mu_b girilince kalkar
+            data["mu"] = _oil_reference_properties("INCOMP::T66", T_c).get(
+                "mu", max(0.001, 0.035 - 0.0001 * max(0.0, T_c))
+            )
+            warnings.append(
+                f"{data.get('name', 'Akışkan')}: viskozite verisi yok, temsili değer kullanıldı "
+                f"({data['mu'] * 1000:.2f} mPa·s). Film katsayısı ve basınç kaybı için üretici değerini kullanın."
+            )
 
         if data.get("k_a") is not None:
             k_a = data["k_a"]

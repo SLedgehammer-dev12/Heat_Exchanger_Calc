@@ -1041,7 +1041,7 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
             p("Korozyon Payı (CA)"),
             p("mm"),
             p("Boru: 0.0 mm (TEMA RCB-1.511)"),
-            p("Gövde: 3.0 mm (ASME UG-25)"),
+            p(f"Gövde: {float(geometry.get('corrosion_allowance', 0.003)) * 1000:.1f} mm (ASME UG-25)"),
         ],
     ]
 
@@ -1072,7 +1072,13 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     if all_warns:
         notes.extend(all_warns[:2])
     notes.append("İmalat ve kaynaklar ASME Section IX ve TEMA RCB standartlarına uygun olarak gerçekleştirilecektir.")
-    notes.append("Boru et kalınlığı kontrolü ASME Section VIII Div. 1 UG-27 kuralına göre doğrulanmıştır.")
+    tube_wall = next((r for r in mechanical_design_report(geometry) if r["label"].startswith("Boru min. et")), None)
+    if tube_wall is None:
+        notes.append("Boru et kalınlığı kontrol edilmemiştir (tasarım basıncı girilmedi).")
+    elif tube_wall["ok"]:
+        notes.append("Boru et kalınlığı ASME Section VIII Div. 1 UG-27 ön kontrolünü karşılamaktadır.")
+    else:
+        notes.append(f"DİKKAT: Boru et kalınlığı YETERSİZ — gereken {tube_wall['value']}.")
 
     notes_p = [p(f"<b>Not {i + 1}:</b> {n}") for i, n in enumerate(notes)]
     t_notes = Table([[item] for item in notes_p], colWidths=[190 * mm])

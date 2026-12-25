@@ -481,7 +481,8 @@ class FinTubeHeatExchanger:
             raise InvalidExchangerTypeError(f"Desteklenmeyen eşanjör tipi: {exchanger_type}")
         self.exchanger_type = exchanger_type
         self.shell_passes: int = 1
-        self.tube_passes: int = 2
+        # Boru geçişi varsayılanı yalnızca gövde-boruda 2'dir; diğer tiplerde girilmedikçe tek geçiş
+        self.tube_passes: int = 2 if exchanger_type == EXCHANGER_TYPE_SHELL else 1
         self.baffle_cut: float = 0.25
         self.hot_is_tube: bool = False
         # Ayarlanabilir hidrolik verimler (Faz F1) — UI'dan değiştirilebilir
@@ -506,7 +507,7 @@ class FinTubeHeatExchanger:
         warnings: list[str] | None = None,
         strict: bool = False,
     ) -> float:
-        E = EXCHANGER_F_METHOD.get(self.exchanger_type, "bowman")
+        E = "crossflow" if "cross" in self.flow_type else EXCHANGER_F_METHOD.get(self.exchanger_type, "bowman")
         if E == "unity":
             return 1.0
         elif E == "bowman":
@@ -561,7 +562,7 @@ class FinTubeHeatExchanger:
                 return 1.0 - np.exp((1.0 / Cr) * (ntu**0.22) * (np.exp(-Cr * ntu**0.78) - 1.0)) - epsilon
 
             try:
-                NTU_actual = opt.brentq(_f_eps, 1e-6, 20.0)
+                NTU_actual = opt.brentq(_f_eps, 1e-6, 1e4)
             except (ValueError, RuntimeError):
                 NTU_actual = -np.log(1.0 - epsilon) / Cr if Cr > 0 else -np.log(1.0 - epsilon)
         elif self.flow_type == "cross_mixed_unmixed":
@@ -569,37 +570,45 @@ class FinTubeHeatExchanger:
             hot_is_tube = getattr(self, "hot_is_tube", False)
             c_mixed = C_c if hot_is_tube else C_h
             c_unmixed = C_h if hot_is_tube else C_c
+            # Kapalı form ters çözüm. arg <= 0: ε bu düzenin NTU→∞ sınırını aşıyor, görev imkansız.
             if c_mixed >= c_unmixed:
-
-                def _f_eps_mix(ntu):
-                    return (1.0 / Cr) * (1.0 - np.exp(-Cr * (1.0 - np.exp(-ntu)))) - epsilon
-
+                arg = 1.0 + np.log(max(1e-300, 1.0 - Cr * epsilon)) / Cr
+                NTU_actual = -np.log(arg) if arg > 0 else np.inf
             else:
-
-                def _f_eps_mix(ntu):
-                    return 1.0 - np.exp(-(1.0 / Cr) * (1.0 - np.exp(-Cr * ntu))) - epsilon
-
-            try:
-                NTU_actual = opt.brentq(_f_eps_mix, 1e-6, 20.0)
-            except (ValueError, RuntimeError):
-                NTU_actual = -np.log(1.0 - epsilon) / Cr if Cr > 0 else -np.log(1.0 - epsilon)
+                arg = 1.0 + Cr * np.log(1.0 - epsilon)
+                NTU_actual = -np.log(arg) / Cr if arg > 0 else np.inf
         else:
             NTU_actual = -np.log(1.0 - epsilon) / Cr if Cr > 0 else -np.log(1.0 - epsilon)
 
-        if Cr < 1e-12:
-            NTU_counter = NTU_actual
-        elif abs(Cr - 1.0) < 1e-9:
-            NTU_counter = epsilon / (1.0 - epsilon)
-        else:
-            NTU_counter = (
-                (1.0 / (Cr - 1.0)) * np.log((epsilon - 1.0) / (Cr * epsilon - 1.0)) if Cr * epsilon < 1.0 else 10.0
-            )
+        NTU_counter = NTU_actual if Cr < 1e-12 else self._counterflow_ntu(epsilon, Cr)
 
         F = NTU_counter / max(NTU_actual, 1e-12)
         F = max(0.01, min(1.0, F))
         if F < 0.5 and warnings is not None:
             _append_unique(warnings, f"Çapraz akış F-faktörü = {F:.3f} < 0.5 — geometri uygun değil.")
         return float(F)
+
+    def _is_multipass_shell(self) -> bool:
+        return self.exchanger_type == "shell_and_tube" and self.flow_type == "counter" and self.tube_passes > 1
+
+    def _multipass_effectiveness(self, NTU: float, Cr: float) -> float:
+        """TEMA E gövde, N seri gövde / 2N boru geçişi için kesin ε-NTU bağıntısı (Kays & London)."""
+        n = max(1, int(self.shell_passes))
+        root = np.sqrt(1.0 + Cr * Cr)
+        e1 = 2.0 / (1.0 + Cr + root / np.tanh(min(NTU / n * root, 200.0) / 2.0))
+        if n == 1:
+            return float(e1)
+        if abs(Cr - 1.0) < 1e-5:
+            return float(n * e1 / (1.0 + (n - 1) * e1))
+        ratio = ((1.0 - e1 * Cr) / (1.0 - e1)) ** n
+        return float((ratio - 1.0) / (ratio - Cr))
+
+    @staticmethod
+    def _counterflow_ntu(epsilon: float, Cr: float) -> float:
+        """Verilen ε için saf ters akış NTU değeri."""
+        if abs(Cr - 1.0) < 1e-9:
+            return epsilon / (1.0 - epsilon)
+        return float(np.log((1.0 - Cr * epsilon) / (1.0 - epsilon)) / (1.0 - Cr))
 
     def _capacity_rates(self, m_hot: float, m_cold: float, T_hot_in: float, T_cold_in: float) -> tuple[float, float]:
         m_hot = _require_positive("Sıcak akışkan debisi", m_hot)
@@ -685,6 +694,8 @@ class FinTubeHeatExchanger:
         elif source == "custom":
             if self.flow_type == "parallel":
                 epsilon = (1.0 - np.exp(-min(NTU * (1.0 + C_r), 100.0))) / (1.0 + C_r)
+            elif self._is_multipass_shell():
+                epsilon = self._multipass_effectiveness(NTU, C_r)
             elif self.flow_type == "counter":
                 if abs(C_r - 1.0) < 1e-5:
                     epsilon = NTU / (1.0 + NTU)
@@ -710,10 +721,15 @@ class FinTubeHeatExchanger:
         elif source == "ht":
             try:
                 ht_subtype = self._map_ht_flow_type(C_h, C_c)
-                epsilon = float(ht.hx.effectiveness_from_NTU(NTU=NTU, Cr=C_r, subtype=ht_subtype))
+                n_shell = None
+                if self._is_multipass_shell():
+                    ht_subtype, n_shell = "S&T", max(1, int(self.shell_passes))
+                epsilon = float(ht.hx.effectiveness_from_NTU(NTU=NTU, Cr=C_r, subtype=ht_subtype, n_shell_tube=n_shell))
             except Exception:
                 if self.flow_type == "parallel":
                     epsilon = (1.0 - np.exp(-min(NTU * (1.0 + C_r), 100.0))) / (1.0 + C_r)
+                elif self._is_multipass_shell():
+                    epsilon = self._multipass_effectiveness(NTU, C_r)
                 elif abs(C_r - 1.0) < 1e-5:
                     epsilon = NTU / (1.0 + NTU)
                 else:
@@ -776,7 +792,11 @@ class FinTubeHeatExchanger:
         if self.flow_type == "parallel":
             epsilon = solver.doublepipe_parallelflow()
         elif self.flow_type == "counter":
-            epsilon = solver.doublepipe_counterflow()
+            if self._is_multipass_shell():
+                epsilon = self._multipass_effectiveness(NTU, C_r)
+                warnings.append("PyChemEngg çok geçişli gövde-boruyu karşılamıyor; kendi 1-2N bağıntımız kullanıldı.")
+            else:
+                epsilon = solver.doublepipe_counterflow()
         elif self.flow_type == "cross_unmixed":
             epsilon = solver.crossflow_bothfluids_unmixed()
             warnings.append("PyChemEngg çapraz akış both-unmixed bağıntısı da yaklaşık NTU korelasyonudur.")
@@ -833,7 +853,7 @@ class FinTubeHeatExchanger:
             except ValueError:
                 return 1e6
 
-            F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_o, T_c_o, C_h, C_c, warnings=warnings)
+            F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_o, T_c_o, C_h, C_c)
 
             Q_lmtd = self.U * self.A * LMTD * F
             return Q - Q_lmtd
@@ -842,7 +862,9 @@ class FinTubeHeatExchanger:
         warnings = []
         status = "ok"
         try:
-            q_found = opt.brentq(lmtd_residual, 1.0, Q_max * 0.9999)
+            q_top = Q_max * 0.9999
+            # Çok büyük U·A: kök ε > 0.9999 bölgesinde, üst sınır sonuçtur
+            q_found = q_top if lmtd_residual(q_top) < 0 else opt.brentq(lmtd_residual, min(1.0, q_top * 1e-6), q_top)
         except ValueError as exc:
             q_found = 0.0
             status = "failed"
@@ -850,6 +872,8 @@ class FinTubeHeatExchanger:
 
         T_hot_out = T_hot_in - (q_found / C_h)
         T_cold_out = T_cold_in + (q_found / C_c)
+        if q_found > 0:
+            self._calc_lmtd_F(T_hot_in, T_cold_in, T_hot_out, T_cold_out, C_h, C_c, warnings=warnings)
         C_min = min(C_h, C_c)
         C_max = max(C_h, C_c)
         q_max = C_min * (T_hot_in - T_cold_in)
@@ -902,7 +926,7 @@ class FinTubeHeatExchanger:
 
             LMTD = dt1 if abs(dt1 - dt2) < 1e-06 else (dt1 - dt2) / np.log(dt1 / dt2)
 
-            F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_out, T_c_out, C_h, C_c, warnings=warnings)
+            F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_out, T_c_out, C_h, C_c)
 
             Q_lmtd = self.U * self.A * LMTD * F
             return Q - Q_lmtd
@@ -913,6 +937,7 @@ class FinTubeHeatExchanger:
             Q_found = eps_found * Q_max
             T_h_out = T_hot_in - Q_found / C_h
             T_c_out = T_cold_in + Q_found / C_c
+            self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_out, T_c_out, C_h, C_c, warnings=warnings)
 
             phase_warnings_clmtd = self._check_phase_change(T_hot_in, T_cold_in, T_h_out, T_c_out)
             for pw in phase_warnings_clmtd:
@@ -1192,6 +1217,11 @@ class FinTubeHeatExchanger:
 
         n_segments = max(2, int(n_segments))
         dA = self.A / n_segments
+        if self.flow_type != "parallel" and (self.flow_type != "counter" or self._is_multipass_shell()):
+            # Segmentler ters akış olarak yürür; çok geçiş ve çapraz akış F = NTU_ters / NTU ile alana yansıtılır
+            ntu_total = self.U * self.A / C_min
+            eps_total = min(self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in)["epsilon"], 0.9999)
+            dA *= min(1.0, self._counterflow_ntu(eps_total, Cr) / ntu_total)
 
         warnings: list[str] = []
         phase_warns = self._check_phase_change(T_hot_in, T_cold_in)
@@ -1255,7 +1285,8 @@ class FinTubeHeatExchanger:
                     u_local = _local_u(T_h, T_c)
                     dntu_i = (u_local * dA) / c_min_i if c_min_i > 0 else 0.0
                     eps_i = self._segment_effectiveness(dntu_i, cr_i)
-                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c)
+                    # T_c segmentin soğuk ÇIKIŞI; giriş T_c - dQ/C_c olduğundan kapalı formda çözülür
+                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c) / max(1e-9, 1.0 - eps_i * c_min_i / c_c_i)
                     T_h -= dQ / c_h_i
                     T_c -= dQ / c_c_i
                 return T_c - T_cold_in
@@ -1293,7 +1324,8 @@ class FinTubeHeatExchanger:
                     u_local = _local_u(T_h, T_c)
                     dntu_i = (u_local * dA) / c_min_i if c_min_i > 0 else 0.0
                     eps_i = self._segment_effectiveness(dntu_i, cr_i)
-                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c)
+                    # T_c segmentin soğuk ÇIKIŞI; giriş T_c - dQ/C_c olduğundan kapalı formda çözülür
+                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c) / max(1e-9, 1.0 - eps_i * c_min_i / c_c_i)
                     Q_total += dQ
                     T_h -= dQ / c_h_i
                     T_c -= dQ / c_c_i
@@ -1357,22 +1389,12 @@ class FinTubeHeatExchanger:
             return float(min(1.0, max(0.0, 1.0 - np.exp(-min(NTU, 100.0)))))
         if self.flow_type == "parallel":
             e = (1.0 - np.exp(-min(NTU * (1.0 + Cr), 100.0))) / (1.0 + Cr)
-        elif self.flow_type == "counter":
-            if abs(Cr - 1.0) < 1e-5:
-                e = NTU / (1.0 + NTU)
-            else:
-                exp_val = np.exp(-np.clip(NTU * (1.0 - Cr), -100.0, 100.0))
-                denom = 1.0 - Cr * exp_val
-                e = NTU / (1.0 + NTU) if abs(denom) < 1e-12 else (1.0 - exp_val) / denom
-        elif self.flow_type == "cross_unmixed":
-            inner_exp = np.exp(-np.clip(Cr * (NTU**0.78), 0.0, 100.0)) - 1.0
-            outer_arg = (1.0 / Cr) * (NTU**0.22) * inner_exp
-            e = 1.0 - np.exp(np.clip(outer_arg, -100.0, 0.0))
-        elif self.flow_type == "cross_mixed_unmixed":
-            inner = 1.0 - np.exp(-min(NTU, 100.0))
-            e = (1.0 / Cr) * (1.0 - np.exp(-np.clip(Cr * inner, 0.0, 100.0)))
+        elif abs(Cr - 1.0) < 1e-5:
+            e = NTU / (1.0 + NTU)
         else:
-            e = 1.0 - np.exp(-min(NTU, 100.0))
+            exp_val = np.exp(-np.clip(NTU * (1.0 - Cr), -100.0, 100.0))
+            denom = 1.0 - Cr * exp_val
+            e = NTU / (1.0 + NTU) if abs(denom) < 1e-12 else (1.0 - exp_val) / denom
         if not _is_finite(e):
             e = 1.0 - np.exp(-min(max(NTU, 0.0), 100.0))
         return max(0.0, min(1.0, float(e)))
@@ -1529,7 +1551,8 @@ class FinTubeHeatExchanger:
         R_f_i = float(geom.get("R_f_i", 0.0) or 0.0)
         R_f_o = float(geom.get("R_f_o", 0.0) or 0.0)
         self.shell_passes = int(geom.get("shell_passes", self.shell_passes) or 1)
-        self.tube_passes = int(geom.get("tube_passes", self.tube_passes) or 2)
+        if self.exchanger_type != EXCHANGER_TYPE_DOUBLE:  # çift borulu eşanjörde çok geçiş tanımsız
+            self.tube_passes = int(geom.get("tube_passes", self.tube_passes) or self.tube_passes)
         self.baffle_cut = float(geom.get("baffle_cut", self.baffle_cut) or 0.25)
         self.hot_is_tube = bool(hot_is_tube)
         v_out = 0.0
@@ -2047,18 +2070,23 @@ class FinTubeHeatExchanger:
 
         try:
             if self.exchanger_type == EXCHANGER_TYPE_FINNED:
-                N_tube_rows = max(1, int(np.sqrt(N)))
-                if FLUIDS_AVAILABLE:
-                    f_o = fluids.friction_factor(Re=max(Re_o, 1), eD=TUBE_WALL_ROUGHNESS / D_o)
-                else:
-                    f_o = (0.79 * np.log(max(Re_o, 2300)) - 1.64) ** -2 if Re_o >= 2300 else 64.0 / max(Re_o, 1)
+                rows_in = geom.get("N_rows") or geom.get("N_L") or geom.get("N_longitudinal")
+                N_tube_rows = max(1, int(rows_in or np.sqrt(N)))
                 v_max = v_out  # already based on minimum free area
                 if geom.get("is_finned", False):
                     s = (1.0 / geom["fin_density"]) - geom["fin_thickness"]
                     f_briggs = 37.86 * (max(Re_o, 1100) ** -0.316) * (geom.get("pitch", D_o * 2.0) / D_o) ** -0.927
                     delta_p_shell = f_briggs * N_tube_rows * fluid_out.density * v_max**2 / 2.0
                 else:
-                    delta_p_shell = 2.0 * f_o * N_tube_rows * fluid_out.density * v_max**2 / 2.0
+                    # Çıplak demet: Jakob (1938) sürtünme bağıntısı, ΔP = 4·f·N·ρv²/2
+                    st_d = max(geom.get("pitch", D_o * 2.0) / D_o, 1.05)
+                    sl_d = max(geom.get("pitch_parallel", geom.get("pitch", D_o * 2.0)) / D_o, 1.05)
+                    if geom.get("tube_arrangement", "staggered") == "inline":
+                        f_jakob = 0.044 + 0.08 * sl_d / (st_d - 1.0) ** (0.43 + 1.13 / sl_d)
+                    else:
+                        f_jakob = 0.25 + 0.1175 / (st_d - 1.0) ** 1.08
+                    f_jakob *= max(Re_o, 1000.0) ** (-0.15 if geom.get("tube_arrangement") == "inline" else -0.16)
+                    delta_p_shell = 4.0 * f_jakob * N_tube_rows * fluid_out.density * v_max**2 / 2.0
             elif self.exchanger_type == EXCHANGER_TYPE_SHELL:
                 N_b = max(1, int(L / baffle_spacing - 1))
                 f_kern = np.exp(0.576 - 0.19 * np.log(max(Re_o, 1.0)))
@@ -2099,10 +2127,11 @@ class FinTubeHeatExchanger:
                         f"({0.2 * D_shell * 1000:.0f} - {1.0 * D_shell * 1000:.0f} mm [0.2-1.0 D_shell] aralığında olmalıdır).",
                     )
                 max_span = MAX_UNSUPPORTED_SPAN_FACTOR * D_o
-                if baffle_spacing > max_span:
+                span = 2.0 * baffle_spacing  # pencere borularında mesnetsiz açıklık
+                if span > max_span:
                     _append_unique(
                         warnings,
-                        f"TEMA desteklenmeyen boru boyu: baffle aralığı = {baffle_spacing * 1000:.0f} mm > "
+                        f"TEMA desteklenmeyen boru boyu: 2 × baffle aralığı = {span * 1000:.0f} mm > "
                         f"{max_span * 1000:.0f} mm (limit). Titreşim riski — baffle aralığını düşürün.",
                     )
             elif self.exchanger_type == EXCHANGER_TYPE_DOUBLE:

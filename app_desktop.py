@@ -1175,6 +1175,14 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "baffle_cut": self.spin_baffle_cut.value(),
                 "tube_material": self.combo_tube_mat.currentText(),
                 "is_finned": self.chk_finned.isChecked(),
+                # Same assumed pitch as the calculation
+                "pitch_mm": self.spin_do.value() * (2.0 if self.chk_finned.isChecked() else 1.25),
+                "fin_h_mm": self.spin_fin_h.value(),
+                "fin_density": self.spin_fin_dens.value(),
+                "tube_layout_angle": self.combo_layout_angle.currentText(),
+                "tube_passes": self.spin_tube_passes.value(),
+                "hot_is_tube": self.combo_hot_tube.currentText() == "Sıcak Akışkan",
+                "exchanger_type": EXCHANGER_LABEL_TO_INTERNAL.get(self.combo_exchanger.currentText(), "finned_tube"),
             }
             html_content = get_exchanger_3d_html(geom)
             temp_path = os.path.join(tempfile.gettempdir(), "exchanger_3d_teardown.html")
@@ -1759,15 +1767,16 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "baffle_spacing": self.spin_baffle_spacing.value() / 1000.0,
                 "baffle_cut": self.spin_baffle_cut.value(),
                 "shell_passes": self.spin_shell_passes.value(),
-                "tube_passes": self.spin_tube_passes.value(),
+                # Alan yalnızca gövde-boruda görünür; gizliyken varsayılan 2 hesaba girmemeli
+                "tube_passes": self.spin_tube_passes.value() if not self.spin_tube_passes.isHidden() else 1,
                 "tema_designation": self.combo_tema.currentText(),
                 "D_shell": self.spin_d_shell.value() / 1000.0,
                 "R_f_i": self.spin_rf_i.value(),
                 "R_f_o": self.spin_rf_o.value(),
                 "design_pressure": 10e5,
                 "design_stress": 118e6,
-                "CA": 0.003,
-                "joint_eff": 0.85,
+                "corrosion_allowance": 0.003,
+                "joint_efficiency": 0.85,
                 "tema_class": "R",
             },
         }

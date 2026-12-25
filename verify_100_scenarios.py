@@ -156,9 +156,9 @@ def run_scenario_matrix():
         bypass = s["params"].get("bypass_ratio", 0.0)
 
         # 1. First Law Verification: Q_boiler >= Q_ORC
-        # (With bypass: Q_ORC <= Q_boiler * (1 - bypass))
-        max_allowed_q_orc = q_boiler * (1.0 - bypass) + 0.01  # 0.01 kW float margin
-        first_law_ok = (q_orc <= max_allowed_q_orc) and (q_boiler >= q_orc - 0.01)
+        # Kararlı halde baypas edilen yağ ısısını döngüde tutar: Q_ORC = Q_boiler - Q_pipe_loss (%0.1 yakınsama payı)
+        q_expected = q_boiler - res["superheater"]["Q_pipe_loss_kW"] if bypass < 0.99 else 0.0
+        first_law_ok = abs(q_orc - q_expected) <= 0.001 * max(q_boiler, 1.0) + 0.02
 
         if not first_law_ok:
             first_law_violations += 1
