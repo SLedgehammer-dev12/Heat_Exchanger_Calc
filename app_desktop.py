@@ -245,6 +245,14 @@ def compute_desktop_calculation(snapshot):
     hx.pump_efficiency = snapshot.get("pump_efficiency", 0.70)
     hx.fan_efficiency = snapshot.get("fan_efficiency", 0.60)
 
+    is_condenser = "Kondenser" in snapshot["purpose"]
+    is_evaporator = "Evaporatör" in snapshot["purpose"]
+    h_fg = snapshot.get("h_fg") or 0.0
+    if is_condenser or is_evaporator:
+        if h_fg <= 0:
+            raise InvalidInputError("İki-fazlı hesap için gizli ısı (h_fg) girilmelidir.")
+        hx.set_phase_change("condenser" if is_condenser else "evaporator", h_fg, T_hot, T_cold)
+
     geo_res = None
     geom = {}
     if "Geometrik" in snapshot["u_mode"]:
@@ -261,17 +269,10 @@ def compute_desktop_calculation(snapshot):
         hx.A = snapshot["A"]
 
     # Faz D1: İki-fazlı (Kondenser / Evaporatör) modu — Cr=0, h_fg bazlı
-    is_condenser = "Kondenser" in snapshot["purpose"]
-    is_evaporator = "Evaporatör" in snapshot["purpose"]
     if is_condenser or is_evaporator:
-        h_fg = snapshot.get("h_fg") or 0.0
-        if h_fg <= 0:
-            raise InvalidInputError("İki-fazlı hesap için gizli ısı (h_fg) girilmelidir.")
         if is_condenser:
-            hx.hot_fluid.h_fg = h_fg
             res_main_2p = hx.solve_condenser(m_hot, m_cold, T_sat=T_hot, T_cold_in=T_cold, h_fg=h_fg)
         else:
-            hx.cold_fluid.h_fg = h_fg
             res_main_2p = hx.solve_evaporator(m_hot, m_cold, T_hot_in=T_hot, T_sat=T_cold, h_fg=h_fg)
         crosscheck_results = [res_main_2p]
         res_custom, res_custom_lmtd, res_ht, res_lmtd = res_main_2p, {}, {}, {}
@@ -325,18 +326,19 @@ def compute_desktop_calculation(snapshot):
         res_custom, res_custom_lmtd, res_ht, res_lmtd = crosscheck_results
         geo_res = holder["geo_res"]
 
-    try:
-        crosscheck_results.append(hx.solve_segmented(m_hot, m_cold, T_hot, T_cold, n_segments=10))
-    except Exception as exc:
-        logger.warning("Segmentli çözücü cross-check hatası: %s", exc)
-
     pychemengg_warning = None
-    try:
-        crosscheck_results.append(hx.solve_pychemengg_ntu(m_hot, m_cold, T_hot, T_cold))
-    except ImportError as exc:
-        pychemengg_warning = str(exc)
-    except Exception as exc:
-        pychemengg_warning = f"PyChemEngg doğrulaması çalışmadı: {exc}"
+    if not (is_condenser or is_evaporator):  # bu iki çözücü tek fazlıdır, faz değişiminde karşılaştırma yanıltır
+        try:
+            crosscheck_results.append(hx.solve_segmented(m_hot, m_cold, T_hot, T_cold, n_segments=10))
+        except Exception as exc:
+            logger.warning("Segmentli çözücü cross-check hatası: %s", exc)
+
+        try:
+            crosscheck_results.append(hx.solve_pychemengg_ntu(m_hot, m_cold, T_hot, T_cold))
+        except ImportError as exc:
+            pychemengg_warning = str(exc)
+        except Exception as exc:
+            pychemengg_warning = f"PyChemEngg doğrulaması çalışmadı: {exc}"
 
     method = snapshot["method"]
     res_main = res_custom
@@ -928,6 +930,28 @@ class HeatExchangerDesktopApp(QMainWindow):
             self.combo_fouling_preset.addItem(label)
         self.combo_fouling_preset.currentIndexChanged.connect(self.on_fouling_preset_changed)
 
+        self.spin_design_p = QDoubleSpinBox()
+        self.spin_design_p.setRange(0.1, 1000)
+        self.spin_design_p.setValue(10.0)
+        self.spin_design_p.setSuffix(" bar")
+        self.spin_design_s = QDoubleSpinBox()
+        self.spin_design_s.setRange(10, 1000)
+        self.spin_design_s.setValue(118.0)
+        self.spin_design_s.setSuffix(" MPa")
+        self.spin_test_s = QDoubleSpinBox()
+        self.spin_test_s.setRange(0, 1000)
+        self.spin_test_s.setValue(0.0)
+        self.spin_test_s.setSuffix(" MPa")
+        self.spin_test_s.setSpecialValueText("Girilmedi")
+        self.spin_ca = QDoubleSpinBox()
+        self.spin_ca.setRange(0, 20)
+        self.spin_ca.setValue(3.0)
+        self.spin_ca.setSuffix(" mm")
+        self.combo_joint_eff = QComboBox()
+        self.combo_joint_eff.addItems(["0.85", "1.00", "0.70"])
+        self.combo_tema_class = QComboBox()
+        self.combo_tema_class.addItems(["R", "C", "B"])
+
         form_geo.addRow("Dış Çap (Do):", self.spin_do)
         form_geo.addRow("İç Çap (Di):", self.spin_di)
         form_geo.addRow("Boru Preseti (BWG):", self.combo_bwg_preset)
@@ -945,6 +969,12 @@ class HeatExchangerDesktopApp(QMainWindow):
         form_geo.addRow("Fouling Preseti (TEMA):", self.combo_fouling_preset)
         form_geo.addRow("Boru Malzemesi:", self.combo_tube_mat)
         form_geo.addRow("İç Boruda:", self.combo_hot_tube)
+        form_geo.addRow("Tasarım Basıncı:", self.spin_design_p)
+        form_geo.addRow("İzin Verilen Gerilme (S):", self.spin_design_s)
+        form_geo.addRow("Test Sıcaklığında Gerilme:", self.spin_test_s)
+        form_geo.addRow("Korozyon Payı (CA):", self.spin_ca)
+        form_geo.addRow("Kaynak Verimi (E):", self.combo_joint_eff)
+        form_geo.addRow("TEMA Sınıfı:", self.combo_tema_class)
         form_geo.addRow("Kanatçık?:", self.chk_finned)
         form_geo.addRow(" Fin Yüksekliği:", self.spin_fin_h)
         form_geo.addRow(" Fin Kalınlığı:", self.spin_fin_t)
@@ -1604,6 +1634,12 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "shell_passes": self.spin_shell_passes.value(),
                 "tube_passes": self.spin_tube_passes.value(),
                 "tema_designation": self.combo_tema.currentText(),
+                "design_p_bar": self.spin_design_p.value(),
+                "design_s_mpa": self.spin_design_s.value(),
+                "test_s_mpa": self.spin_test_s.value(),
+                "ca_mm": self.spin_ca.value(),
+                "joint_eff": self.combo_joint_eff.currentText(),
+                "tema_class": self.combo_tema_class.currentText(),
             }
             with open(fileName, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
@@ -1675,6 +1711,12 @@ class HeatExchangerDesktopApp(QMainWindow):
                 self.spin_shell_passes.setValue(data.get("shell_passes", 1))
                 self.spin_tube_passes.setValue(data.get("tube_passes", 2))
                 self.combo_tema.setCurrentText(data.get("tema_designation", "—"))
+                self.spin_design_p.setValue(data.get("design_p_bar", 10.0))
+                self.spin_design_s.setValue(data.get("design_s_mpa", 118.0))
+                self.spin_test_s.setValue(data.get("test_s_mpa", 0.0))
+                self.spin_ca.setValue(data.get("ca_mm", 3.0))
+                self.combo_joint_eff.setCurrentText(data.get("joint_eff", "0.85"))
+                self.combo_tema_class.setCurrentText(data.get("tema_class", "R"))
                 self.toggle_finned(self.chk_finned.isChecked())
                 self.toggle_hot_fluid(self.combo_hot.currentText())
                 self.toggle_cold_fluid(self.combo_cold.currentText())
@@ -1773,11 +1815,12 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "D_shell": self.spin_d_shell.value() / 1000.0,
                 "R_f_i": self.spin_rf_i.value(),
                 "R_f_o": self.spin_rf_o.value(),
-                "design_pressure": 10e5,
-                "design_stress": 118e6,
-                "corrosion_allowance": 0.003,
-                "joint_efficiency": 0.85,
-                "tema_class": "R",
+                "design_pressure": self.spin_design_p.value() * 1e5,
+                "design_stress": self.spin_design_s.value() * 1e6,
+                "test_stress": self.spin_test_s.value() * 1e6,
+                "corrosion_allowance": self.spin_ca.value() / 1000.0,
+                "joint_efficiency": float(self.combo_joint_eff.currentText()),
+                "tema_class": self.combo_tema_class.currentText(),
             },
         }
 

@@ -138,14 +138,45 @@ def tema_min_shell_thickness(D_shell: float, tema_class: str = "R") -> float:
     """TEMA Tablo RCB-3.13 standardına göre karbon çelik gövde mutlak minimum et kalınlığı [m]."""
     d_mm = D_shell * 1000.0
     is_r = tema_class.upper().startswith("R")
+    # B ve C sütunu lisanslı tabloyla teyit edilmedi; emin olunana kadar kalın (güvenli) değer kullanılır
     if d_mm <= 305.0:
         return 0.0048  # Schedule standard pipe
     elif d_mm <= 737.0:
-        return 0.0095 if is_r else 0.00635
+        return 0.0095 if is_r else 0.0079
     elif d_mm <= 965.0:
-        return 0.0111 if is_r else 0.0079
+        return 0.0111 if is_r else 0.0095
+    elif d_mm <= 1524.0:
+        return 0.0127 if is_r else 0.0111
     else:
-        return 0.0127 if is_r else 0.0095
+        return 0.0127
+
+
+def external_pressure_thickness(
+    P_ext: float, D_i: float, L: float, S: float, CA: float = 0.0, E: float = 2.0e11
+) -> float:
+    """Dış basınç (vakum) altındaki silindirik gövdenin en küçük et kalınlığı [m], UG-28 ön kontrolü.
+
+    UG-28 malzeme grafiği yerine onun elastik kısmını veren Windenburg-Trilling denklemi (3 kat güvenlik) kullanılır.
+    Grafiğin akma kısmı B ≤ 0.75·S sınırıyla temsil edilir. *L*: rijitleştirici halkalar arası desteksiz boy [m].
+    """
+    if P_ext <= 0 or D_i <= 0 or L <= 0 or S <= 0:
+        raise MechanicalDesignError("Dış basınç girdileri pozitif olmalıdır.")
+
+    def allowable(t: float) -> float:
+        d_o = D_i + 2.0 * (t + CA)
+        ratio = t / d_o
+        length = L / d_o - 0.45 * ratio**0.5
+        short = 2.42 * E / (1.0 - 0.3**2) ** 0.75 * ratio**2.5 / length if length > 0 else float("inf")
+        elastic = max(short, 2.0 * E / (1.0 - 0.3**2) * ratio**3) / 3.0
+        return min(elastic, 4.0 * (0.75 * S) * ratio / 3.0)
+
+    lo, hi = 0.0, D_i / 2.0
+    if allowable(hi) < P_ext:
+        raise MechanicalDesignError("Dış basınç bu gövde için çok yüksek.")
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (lo, mid) if allowable(mid) >= P_ext else (mid, hi)
+    return hi + CA
 
 
 def hydrostatic_test_pressure(
@@ -323,7 +354,8 @@ def mechanical_design_report(geom: dict) -> list[dict]:
     if R_shell > 0:
         try:
             t_shell = asme_wall_thickness(design_pressure, R_shell, design_stress, joint_eff, ca)
-            p_hydro = hydrostatic_test_pressure(design_pressure)
+            test_stress = float(geom.get("test_stress", 0.0) or 0.0)
+            p_hydro = hydrostatic_test_pressure(design_pressure, test_stress or design_stress, design_stress)
             t_tema_shell = tema_min_shell_thickness(R_shell * 2.0, geom.get("tema_class", "R"))
             rows.append(
                 {
@@ -343,12 +375,25 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             )
             rows.append(
                 {
-                    "label": "Hidrostatik test basıncı (1.3×MAWP)",
-                    "value": f"{p_hydro / 1e6:.2f} MPa",
+                    "label": "Hidrostatik test basıncı (1.3×MAWP×S_test/S)",
+                    "value": f"{p_hydro / 1e6:.2f} MPa"
+                    + ("" if test_stress else " (test gerilmesi girilmedi, oran 1 alındı)"),
                     "status": "ok",
                     "ok": True,
                 }
             )
+
+            shell_length = float(geom.get("L", 0.0) or 0.0)
+            if shell_length > 0:
+                t_vacuum = external_pressure_thickness(101325.0, R_shell * 2.0, shell_length, design_stress, ca)
+                rows.append(
+                    {
+                        "label": "Tam vakum için gövde min. et kalınlığı (UG-28 ön kontrol)",
+                        "value": f"{t_vacuum * 1000:.2f} mm (halkasız, L={shell_length:.2f} m)",
+                        "status": "ok",
+                        "ok": True,
+                    }
+                )
 
             if D_o > 0 and pitch > D_o:
                 t_ts = tema_tubesheet_thickness(

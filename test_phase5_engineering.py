@@ -226,8 +226,8 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
         """Sequential condenser must not allocate subcooling duty if condensation is incomplete."""
         hot = Fluid("steam", cp=2000.0, density=1.0, mu=1e-5, k_cond=0.03)
         cold = Fluid("water", cp=4180.0, density=1000.0, mu=0.001, k_cond=0.6)
-        # Small area so capacity is limited
-        hx = FinTubeHeatExchanger(hot, cold, U=200.0, A=2.0, flow_type="counter", exchanger_type="shell_and_tube")
+        # Enough area to desuperheat (about 2.6 m2 at this U), not enough to condense everything
+        hx = FinTubeHeatExchanger(hot, cold, U=200.0, A=5.0, flow_type="counter", exchanger_type="shell_and_tube")
         res = hx.solve_multizone_condenser(
             m_hot=0.5,
             m_cold=2.0,

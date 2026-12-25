@@ -460,6 +460,34 @@ class Fluid:
         return float(self.cp)
 
 
+# shortcut: kaynama tarafında ısı akısına bağlı bağıntı yerine temsili değer; akı bilinince Cooper/Chen'e geçilmeli
+BOILING_H_REPRESENTATIVE = 3000.0  # W/m²K
+
+
+def _saturated_properties(fluid: Fluid, T_c: float | None) -> dict[str, float] | None:
+    """Saf akışkanın T_c sıcaklığındaki doyma özellikleri; bulunamazsa None."""
+    if T_c is None or not COOLPROP_AVAILABLE or not (fluid.is_iapws or fluid.is_coolprop) or "::" in fluid.name:
+        return None
+    name = "Water" if fluid.is_iapws else fluid.name
+    try:
+        T_K = T_c + 273.15
+        props = {
+            key: float(CP.PropsSI(out, "T", T_K, "Q", quality, name))
+            for key, out, quality in (
+                ("rho_l", "D", 0),
+                ("mu_l", "V", 0),
+                ("k_l", "L", 0),
+                ("cp_l", "C", 0),
+                ("rho_v", "D", 1),
+                ("p_sat", "P", 0),
+            )
+        }
+        props["p_crit"] = float(CP.PropsSI("Pcrit", name))
+        return props
+    except ValueError:
+        return None
+
+
 class FinTubeHeatExchanger:
     def __init__(
         self,
@@ -966,6 +994,15 @@ class FinTubeHeatExchanger:
             result.setdefault("warnings", []).append(f"Custom LMTD çözücü yakınsamadı; NTU sonucuna düşüldü: {exc}")
             return result
 
+    def set_phase_change(self, mode: str, h_fg: float, T_hot: float, T_cold: float) -> None:
+        """Faz değiştiren tarafı işaretler ("condenser" veya "evaporator"); U hesabından önce çağrılmalıdır."""
+        fluid = self.hot_fluid if mode == "condenser" else self.cold_fluid
+        fluid.h_fg = h_fg
+        fluid.single_phase = False
+        for side, temperature in ((self.hot_fluid, T_hot), (self.cold_fluid, T_cold)):
+            if side.calc_temp_c is None:
+                side.calc_temp_c = temperature
+
     def solve_condenser(
         self,
         m_hot: float,
@@ -1083,14 +1120,38 @@ class FinTubeHeatExchanger:
                 "warnings": warnings,
             }
 
-        # Thermodynamic Driving Force & Second Law Pinch Guard:
-        # Clamps condensation capacity using (T_sat - T_cold_in) to prevent overestimating
-        # isothermal condensation driving force when inlet vapor is superheated.
-        eps = 1.0 - np.exp(-(self.U * self.A) / C_c)
-        Q_cap_nominal = eps * C_c * (T_hot_in - T_cold_in)
-        Q_cap_cond_limit = Q_desup + eps * C_c * max(0.0, T_sat - T_cold_in)
-        Q_capacity = min(Q_cap_nominal, Q_cap_cond_limit)
-        Q_actual = min(Q_total_demand, Q_capacity)
+        def required_area(q_total: float) -> float:
+            """q_total için ters akışta üç bölgenin toplam alanı; sıcaklık farkı kapanırsa sonsuz."""
+            area = 0.0
+            t_cold = T_cold_in + q_total / C_c
+            q_left = q_total
+            t_hot = max(T_hot_in, T_sat)
+            for q_zone, t_hot_end in (
+                (Q_desup, T_sat),
+                (Q_cond, T_sat),
+                (Q_sub, min(T_sub_target, T_sat)),
+            ):
+                q = min(q_left, q_zone)
+                if q <= 0:
+                    continue
+                t_hot_next = t_hot + (t_hot_end - t_hot) * q / q_zone
+                t_cold_next = t_cold - q / C_c
+                dt_1, dt_2 = t_hot - t_cold, t_hot_next - t_cold_next
+                if min(dt_1, dt_2) <= 1e-9:
+                    return float("inf")
+                lmtd = dt_1 if abs(dt_1 - dt_2) < 1e-9 else (dt_1 - dt_2) / np.log(dt_1 / dt_2)
+                area += q / (self.U * lmtd)
+                t_hot, t_cold, q_left = t_hot_next, t_cold_next, q_left - q
+            return area
+
+        # Bölgeler aynı yüzeyi paylaşır: toplam alanı mevcut alana eşit olan ısı yükü aranır
+        Q_actual = Q_total_demand
+        if required_area(Q_total_demand) > self.A:
+            lo, hi = 0.0, Q_total_demand
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                lo, hi = (mid, hi) if required_area(mid) <= self.A else (lo, mid)
+            Q_actual = lo
 
         T_cold_out = T_cold_in + Q_actual / C_c
 
@@ -1613,9 +1674,8 @@ class FinTubeHeatExchanger:
         h_i = (Nu_i * fluid_in.k_cond) / D_i
 
         # İki-fazlı mod (kondenser/evaporatör): iç tarafta faz değişimi kontrolü
-        is_two_phase_in = bool(geom.get("is_two_phase_tube", False)) or (
-            hot_is_tube and getattr(self.hot_fluid, "h_fg", None) and not self.hot_fluid.single_phase
-        )
+        is_two_phase_in = bool(geom.get("is_two_phase_tube", False)) or (fluid_in.h_fg and not fluid_in.single_phase)
+        sat_in = _saturated_properties(fluid_in, fluid_in.calc_temp_c) if is_two_phase_in else None
         h_tp_in = float(geom.get("h_two_phase_tube", 0.0) or geom.get("h_tp_tube", 0.0) or 0.0)
         if is_two_phase_in:
             if h_tp_in > 0:
@@ -1623,31 +1683,34 @@ class FinTubeHeatExchanger:
                 warnings.append(
                     f"İç taraf iki-fazlı mod: h_i = {h_i:.0f} W/m²K (kullanıcı tanımlı taşınım katsayısı) uygulandı."
                 )
+            elif not hot_is_tube:
+                h_i = BOILING_H_REPRESENTATIVE
+                warnings.append(f"Boru içi kaynama: h_i = {h_i:.0f} W/m²K temsili değeri uygulandı.")
             else:
                 h_calc = None
-                if HT_AVAILABLE and getattr(fluid_in, "h_fg", None):
+                if HT_AVAILABLE and sat_in:
                     try:
-                        p_crit = getattr(fluid_in, "p_crit", 22.06e6)
                         h_calc = ht.condensation.Shah(
                             m=m_in / max(1.0, float(N) / float(n_passes)),
                             x=0.5,
                             D=D_i,
-                            rhol=fluid_in.density,
-                            mul=fluid_in.mu,
-                            kl=fluid_in.k_cond,
-                            Cpl=fluid_in.cp,
-                            P=fluid_in.pressure,
-                            Pc=p_crit,
+                            rhol=sat_in["rho_l"],
+                            mul=sat_in["mu_l"],
+                            kl=sat_in["k_l"],
+                            Cpl=sat_in["cp_l"],
+                            P=sat_in["p_sat"],
+                            Pc=sat_in["p_crit"],
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        warnings.append(f"Shah yoğuşma bağıntısı uygulanamadı: {exc}")
                 if h_calc and h_calc > 0:
                     h_i = float(h_calc)
                     warnings.append(f"İç taraf iki-fazlı mod: Shah korelasyonu ile h_i = {h_i:.0f} W/m²K hesaplandı.")
                 else:
                     h_i = 4500.0
                     warnings.append(
-                        f"İç taraf iki-fazlı mod: h_i = {h_i:.0f} W/m²K (faz değişimi taşınım katsayısı) uygulandı."
+                        f"İç taraf iki-fazlı mod: h_i = {h_i:.0f} W/m²K temsili değeri uygulandı "
+                        "(akışkanın doyma özellikleri bilinmiyor)."
                     )
 
         # --- DUVAR İLETİM DİRENCİ (R_wall) ---
@@ -1895,22 +1958,31 @@ class FinTubeHeatExchanger:
                     f"Dış taraf iki-fazlı mod: h_o = {h_o:.0f} W/m²K (kullanıcı tanımlı taşınım katsayısı) uygulandı."
                 )
             elif is_boiling_shell:
-                h_o = 3000.0  # Tipik Kettle reboiler havuz kaynaması (nucleate pool boiling) h_o
-                warnings.append(f"Gövde tarafı havuz kaynaması (Kettle/Evaporatör): h_o = {h_o:.0f} W/m²K uygulandı.")
+                h_o = BOILING_H_REPRESENTATIVE
+                warnings.append(
+                    f"Gövde tarafı havuz kaynaması (Kettle/Evaporatör): h_o = {h_o:.0f} W/m²K temsili değeri uygulandı."
+                )
             else:
                 h_calc = None
                 h_fg_val = getattr(fluid_out, "h_fg", None)
-                if h_fg_val and fluid_out.density and fluid_out.mu and fluid_out.k_cond:
+                sat_out = _saturated_properties(fluid_out, fluid_out.calc_temp_c)
+                if sat_out is None and fluid_out.density > 200.0:  # elle girilen özellikler sıvı fazınkiyse kullanılır
+                    sat_out = {
+                        "rho_l": fluid_out.density,
+                        "mu_l": fluid_out.mu,
+                        "k_l": fluid_out.k_cond,
+                        "rho_v": max(1.0, fluid_out.density * 0.01),
+                    }
+                if h_fg_val and sat_out:
                     try:
                         delta_t_sat = max(
                             1.0,
                             abs(float(fluid_out.calc_temp_c or 50.0) - float(fluid_in.calc_temp_c or 20.0)) / 2.0,
                         )
                         n_rows = max(1.0, np.sqrt(N))
-                        rho_l = fluid_out.density
-                        rho_v = max(1.0, rho_l * 0.01)
-                        num = 9.81 * rho_l * (rho_l - rho_v) * (fluid_out.k_cond**3) * h_fg_val
-                        den = fluid_out.mu * (n_rows ** (2.0 / 3.0)) * D_o * delta_t_sat
+                        rho_l, rho_v = sat_out["rho_l"], sat_out["rho_v"]
+                        num = 9.81 * rho_l * (rho_l - rho_v) * (sat_out["k_l"] ** 3) * h_fg_val
+                        den = sat_out["mu_l"] * (n_rows ** (2.0 / 3.0)) * D_o * delta_t_sat
                         if den > 0 and num > 0:
                             h_calc = 0.729 * ((num / den) ** 0.25)
                     except Exception:
@@ -1923,7 +1995,8 @@ class FinTubeHeatExchanger:
                 else:
                     h_o = 3500.0
                     warnings.append(
-                        f"Dış taraf iki-fazlı mod: h_o = {h_o:.0f} W/m²K (varsayılan taşınım katsayısı) uygulandı."
+                        f"Dış taraf iki-fazlı mod: h_o = {h_o:.0f} W/m²K temsili değeri uygulandı "
+                        "(akışkanın sıvı faz özellikleri bilinmiyor)."
                     )
 
         # --- Sieder-Tate çeper viskozite düzeltmesi (Faz B1) ---
@@ -1943,8 +2016,9 @@ class FinTubeHeatExchanger:
                     T_w = (h_i * T_in_ref + h_o * T_out_ref) / max(h_i + h_o, 1e-12)
                     mu_w_in = fluid_in.viscosity_at(T_w)
                     mu_w_out = fluid_out.viscosity_at(T_w)
-                    corr_in = (fluid_in.mu / mu_w_in) ** 0.14 if (mu_w_in and fluid_in.mu) else 1.0
-                    corr_out = (fluid_out.mu / mu_w_out) ** 0.14 if (mu_w_out and fluid_out.mu) else 1.0
+                    # Tek fazlı akış düzeltmesidir: faz değişimi ve elle girilen film katsayısı olduğu gibi kalır
+                    corr_in = (fluid_in.mu / mu_w_in) ** 0.14 if (mu_w_in and not is_two_phase_in) else 1.0
+                    corr_out = (fluid_out.mu / mu_w_out) ** 0.14 if (mu_w_out and not is_two_phase_out) else 1.0
                     corr_in = min(2.0, max(0.5, corr_in))
                     corr_out = min(2.0, max(0.5, corr_out))
                     h_i = h_i_base * corr_in
@@ -1965,6 +2039,17 @@ class FinTubeHeatExchanger:
             fin_dens = geom["fin_density"]
             fin_type = geom.get("fin_type", "annular")
             N_fins_per_tube = fin_dens * L
+            # Film katsayısı kanat bağıntısından sonra değişmiş olabilir (faz değişimi, çeper düzeltmesi)
+            eta_fin = _fin_efficiency(
+                fin_type,
+                h_o,
+                geom["k_fin"],
+                fin_t,
+                fin_h,
+                D_o,
+                pitch=pitch,
+                pitch_parallel=geom.get("pitch_parallel", pitch),
+            )
 
             if fin_type == "plate" and geom.get("pitch") and geom.get("pitch_parallel"):
                 p_t = geom["pitch"]

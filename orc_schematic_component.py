@@ -836,6 +836,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         </div>
         <div style="display: flex; align-items: center; gap: 8px;">
           <div id="badge_oil_temp" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
+          <div id="badge_condenser" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
           <div id="badge_hydraulics" class="badge-hydraulics">
             ⚖️ Hidrolik: Dengeli (ΔP = 0.35 bar)
           </div>
@@ -2382,6 +2383,12 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       const q_cond = Math.max(0.0, q_orc_total + w_cp_pump_kw * (state.feed_pump_eff || 0.70) * 1000.0 - w_turb_mech_kw * 1000.0);
       let w_cond_parasitic_kw = 0.0;
       const isAirCond = (state.condenser_type === 'air');
+      // Second law: the coolant may approach the condensing temperature to 3 K at best (mirrors orc_system_model.py)
+      const tCool = isAirCond ? (state.T_air_in ?? 30.0) : (state.T_cw_in ?? 25.0);
+      const dtCoolDesign = isAirCond ? 12.0 : 8.0;
+      const dtCoolMax = orcFluidTsat(p_cond_actual, state.orc_fluid_sel) - 3.0 - tCool;
+      const condInfeasible = dtCoolMax < 1.0;
+      const dtCool = Math.max(1.0, Math.min(dtCoolMax, dtCoolDesign));
       const svgCondAcc = document.getElementById('svg_cond_acc');
       const svgCondWater = document.getElementById('svg_cond_water');
       if (svgCondAcc) svgCondAcc.style.display = isAirCond ? '' : 'none';
@@ -2392,18 +2399,18 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       if (btnCondWater) btnCondWater.classList.toggle('active', !isAirCond);
 
       if (isAirCond) {
-        w_cond_parasitic_kw = (q_cond / 1000.0) * (0.015 / (state.acc_fan_eff || 0.65));
+        w_cond_parasitic_kw = (q_cond / 1000.0) * (0.015 / (state.acc_fan_eff || 0.65)) * (dtCoolDesign / dtCool);
         const condTitle = document.getElementById('lbl_cond_title');
         if (condTitle) condTitle.textContent = '💨 KONDENSER (ACC)';
       } else {
-        w_cond_parasitic_kw = (q_cond / 1000.0) * (0.004 / (state.cw_pump_eff || 0.75));
+        w_cond_parasitic_kw = (q_cond / 1000.0) * (0.004 / (state.cw_pump_eff || 0.75)) * (dtCoolDesign / dtCool);
         const condTitle = document.getElementById('lbl_cond_title');
         if (condTitle) condTitle.textContent = '❄️ KONDENSER (SU)';
       }
 
       // Net ORC Power cannot exceed Turbine Power minus parasitic loads, and can never exceed Boiler Heat Duty
       let w_net_kw = Math.max(0.0, w_turb_kw - w_pump_kw - w_cp_pump_kw - w_cond_parasitic_kw);
-      if (q_boiler > 0) {
+      if (q_boiler > 0 && !condInfeasible) {
         w_net_kw = Math.min(w_net_kw, (q_boiler / 1000.0) * eta_carnot);
       } else {
         w_net_kw = 0.0;
@@ -2506,8 +2513,11 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       setBadge('txt_cp_sup_fluid', `${t_cp_sup.toFixed(1)} °C · ${state.P_evap_bar.toFixed(1)} bar`, `Kızgın buhar · ${kgs(m_cp_actual)}`);
       setBadge('txt_cp_exh_fluid', `${t_cp_exh.toFixed(1)} °C · ${p_cond_actual.toFixed(1)} bar`, `Türbin egzozu · ${kgs(m_cp_actual)}`);
       setBadge('txt_cp_liq_fluid', `${t_cp_liq_in.toFixed(1)} °C · ${state.P_evap_bar.toFixed(1)} bar`, `Sıvı besleme · ${kgs(m_cp_actual)}`);
-      const tCool = isAirCond ? (state.T_air_in ?? 30.0) : (state.T_cw_in ?? 25.0);
-      const dtCool = isAirCond ? 12.0 : 8.0;
+      const condEl = document.getElementById('badge_condenser');
+      if (condEl) {
+        condEl.style.display = condInfeasible ? '' : 'none';
+        condEl.textContent = condInfeasible ? `⚠️ Kondenser çalışamaz: yoğuşma ${t_c_sat.toFixed(0)} °C, soğutucu girişi ${tCool.toFixed(0)} °C` : '';
+      }
       const mCool = q_cond / ((isAirCond ? 1005.0 : 4184.0) * dtCool);
       setBadge('txt_cw_fluid', `${tCool.toFixed(0)} → ${(tCool + dtCool).toFixed(0)} °C`,
         `${isAirCond ? 'Hava' : 'Su'} ${kgs(mCool)} · ${isAirCond ? 'fan' : 'pompa'} ${w_cond_parasitic_kw.toFixed(0)} kW`);

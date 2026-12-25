@@ -16,6 +16,7 @@ from typing import Any
 
 from exceptions import InvalidInputError
 
+CONDENSER_MIN_APPROACH_K = 3.0
 THERMINOL66_MAX_BULK_C = 345.0  # Eastman üst sınırı, yığın sıcaklığı
 
 
@@ -593,10 +594,20 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     t_cond_sat_c = cyclopentane_tsat(p_cond_bar)
     subcooling_k = max(0.0, t_cond_sat_c - t_cp_in)
 
+    # İkinci yasa: soğutucu, yoğuşma sıcaklığına en az 3 K yaklaşabilir; besleme sıvısı da soğutucudan soğuk olamaz
+    t_coolant_in = float(p.get("T_air_in", 30.0)) if is_acc else float(p.get("T_cw_in", 25.0))
+    dt_coolant_max = t_cond_sat_c - CONDENSER_MIN_APPROACH_K - t_coolant_in
+    condenser_infeasible = bool(dt_coolant_max < 1.0 or t_cp_in <= t_coolant_in)
+    if condenser_infeasible:
+        condenser_warning = (
+            f"Kondenser bu koşulda çalışamaz: yoğuşma {t_cond_sat_c:.1f} °C, besleme sıvısı {t_cp_in:.1f} °C, "
+            f"soğutucu girişi {t_coolant_in:.1f} °C. Kondenser basıncını yükseltin veya soğutucuyu soğutun."
+        )
+
     if is_acc:
         condenser_type = "air"
-        t_air_in = float(p.get("T_air_in", 30.0))
-        dt_air = max(6.0, min(22.0, (t_cond_sat_c - t_air_in) * 0.60))
+        t_air_in = t_coolant_in
+        dt_air = max(1.0, min(dt_coolant_max, max(6.0, min(22.0, (t_cond_sat_c - t_air_in) * 0.60))))
         t_air_out = t_air_in + dt_air
         cp_air = 1006.0
         rho_air = 1.15
@@ -613,8 +624,8 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         t_cw_out = 25.0
     else:
         condenser_type = "water"
-        t_cw_in = float(p.get("T_cw_in", 25.0))
-        dt_cw = float(p.get("dT_cw", 8.0))
+        t_cw_in = t_coolant_in
+        dt_cw = max(1.0, min(dt_coolant_max, float(p.get("dT_cw", 8.0))))
         t_cw_out = t_cw_in + dt_cw
         m_cw_kg_s = (q_cond_kw * 1000.0) / (4184.0 * dt_cw) if q_cond_kw > 0 else 0.0
         w_cw_pump_kw = ((m_cw_kg_s / 1000.0) * 1.8e5 / 0.75) / 1000.0 if q_cond_kw > 0 else 0.0
@@ -645,7 +656,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
 
     # Net power may be negative: report it (and block) instead of hiding a parasitic-dominated plant at 0 kW.
     w_net_kw = w_turb_kw - w_pump_kw - w_cp_pump_kw - w_cond_parasitic_kw
-    net_power_blocked = bool(w_net_kw <= 0.0)
+    net_power_blocked = bool(w_net_kw <= 0.0 or condenser_infeasible)
     thermo_fallback = props_exp["engine"] != "CoolProp Helmholtz EOS"
     eta_orc_thermal = (w_turb_kw / (q_orc_total / 1000.0)) if q_orc_total > 10.0 else 0.0
     overall_eff_pct = (w_net_kw / (q_boiler / 1000.0) * 100.0) if q_boiler > 0 else 0.0
@@ -765,6 +776,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             if condenser_type == "air"
             else "Su Soğutmalı Kondenser (Gövde-Boru)",
             "warning": condenser_warning,
+            "infeasible": condenser_infeasible,
             "Q_kW": round(q_cond_kw, 2),
             "P_cond_bar": round(p_cond_bar, 2),
             "T_sat_C": round(t_cond_sat_c, 1),

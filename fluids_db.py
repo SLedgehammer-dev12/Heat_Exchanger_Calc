@@ -313,10 +313,14 @@ def get_mixture_fluid_data(components, comp_type="mole", T_c=200.0, P_pa=101325.
             w_i_list = []
 
             for name in comp_names:
-                cp_i = CP.PropsSI("C", "T", T_k, "P", P_pa, name)
-                rho_i = CP.PropsSI("D", "T", T_k, "P", P_pa, name)
-                mu_i = CP.PropsSI("V", "T", T_k, "P", P_pa, name)
-                k_i = CP.PropsSI("L", "T", T_k, "P", P_pa, name)
+                # Karışımdaki su kendi kısmi basıncında gazdır; toplam basınçta 100 °C altında sıvı özelliği gelirdi
+                p_i = P_pa
+                if T_k < CP.PropsSI("Tcrit", name):
+                    p_i = min(P_pa, max(P_pa * mole_fracs[name], 1.0), 0.99 * CP.PropsSI("P", "T", T_k, "Q", 1, name))
+                cp_i = CP.PropsSI("C", "T", T_k, "P", p_i, name)
+                rho_i = CP.PropsSI("D", "T", T_k, "P", p_i, name) * P_pa / p_i
+                mu_i = CP.PropsSI("V", "T", T_k, "P", p_i, name)
+                k_i = CP.PropsSI("L", "T", T_k, "P", p_i, name)
 
                 cp_i_list.append(cp_i)
                 rho_i_list.append(rho_i)

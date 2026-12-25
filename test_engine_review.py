@@ -1,11 +1,15 @@
 """2026-12 motor incelemesinde bulunan hataların regresyon testleri."""
 
+import math
+
+import numpy as np
 import pytest
 
-from fluids_db import get_fluid_data, materialize_fluid_data
+from fluids_db import get_fluid_data, get_mixture_fluid_data, materialize_fluid_data
 from heat_exchanger import FinTubeHeatExchanger, Fluid
-from mechanical import mechanical_design_report, tema_fiv_analysis
+from mechanical import external_pressure_thickness, mechanical_design_report, tema_fiv_analysis
 from orc_system_model import solve_orc_system
+from reporting import _add_mapping
 
 
 def _hx(ntu, flow, kind, cr=1.0, **attrs):
@@ -126,3 +130,89 @@ def test_double_pipe_ignores_tube_passes():
 def test_air_side_pressure_drop_uses_given_rows():
     two, eight = (_geo("finned_tube", "cross_unmixed", N_rows=n)["delta_p_shell"] for n in (2, 8))
     assert eight == pytest.approx(4 * two, rel=0.05)
+
+
+def _steam_condenser(**geom):
+    steam = Fluid("Water", is_coolprop=True, calc_temp_c=60.0)
+    water = Fluid("Water", is_coolprop=True, calc_temp_c=25.0)
+    hx = FinTubeHeatExchanger(steam, water, U=1.0, A=1.0, flow_type="counter", exchanger_type="shell_and_tube")
+    hx.set_phase_change("condenser", 2.358e6, 60.0, 25.0)
+    base = {"D_o": 0.01905, "D_i": 0.0148, "L": 3.0, "N_tubes": 100, "k_wall": 45.0, "D_shell": 0.4}
+    return hx.calculate_geometric_U(base | {"pitch": 0.0238, "baffle_spacing": 0.3} | geom, 0.5, 20.0, False)
+
+
+def test_condensing_film_uses_saturated_liquid_and_keeps_user_value():
+    # Nusselt yatay demet, 60 °C doymuş su: 0.729·[g·ρl·Δρ·k³·h_fg/(μ·N^(2/3)·D·ΔT)]^0.25
+    expected = 0.729 * (9.81 * 983.2 * 983.1 * 0.6507**3 * 2.358e6 / (4.66e-4 * 10 ** (2 / 3) * 0.01905 * 17.5)) ** 0.25
+    assert _steam_condenser()["h_o"] == pytest.approx(expected, rel=0.01)
+    assert _steam_condenser(h_two_phase_shell=5000.0)["h_o"] == pytest.approx(5000.0)
+
+
+def test_shah_uses_the_fluids_own_critical_pressure():
+    import ht
+
+    r134a = Fluid("R134a", is_coolprop=True, calc_temp_c=40.0)
+    water = Fluid("Water", is_coolprop=True, calc_temp_c=20.0)
+    hx = FinTubeHeatExchanger(r134a, water, U=1.0, A=1.0, flow_type="counter", exchanger_type="double_pipe")
+    hx.set_phase_change("condenser", 163e3, 40.0, 20.0)
+    geom = {"D_o": 0.012, "D_i": 0.01, "L": 3.0, "N_tubes": 1, "k_wall": 380.0, "D_shell": 0.025}
+    h_i = hx.calculate_geometric_U(geom, 0.02, 0.3, True)["h_i"]
+    # R134a 40 °C doymuş sıvı (CoolProp): P = 10.166 bar, Pc = 40.593 bar
+    expected = ht.condensation.Shah(0.02, 0.5, 0.01, 1146.7, 1.612e-4, 0.0747, 1498.0, 10.166e5, 40.593e5)
+    assert h_i == pytest.approx(expected, rel=0.02)
+
+
+def test_multizone_condenser_counts_area_once():
+    hot = Fluid("steam", cp=2000.0, density=1.0, mu=1e-5, k_cond=0.03)
+    cold = Fluid("water", cp=4180.0, density=1000.0, mu=1e-3, k_cond=0.6)
+    hx = FinTubeHeatExchanger(hot, cold, U=200.0, A=5.0, flow_type="counter", exchanger_type="shell_and_tube")
+    args = {"m_hot": 0.5, "m_cold": 2.0, "T_sat": 100.0, "T_cold_in": 20.0, "h_fg": 2257e3}
+    q = {t: hx.solve_multizone_condenser(T_hot_in=t, **args)["Q [W]"] for t in (100.0, 150.0)}
+    assert q[100.0] == pytest.approx(hx.solve_condenser(**args)["Q [W]"], rel=1e-6)
+    # Kızgın girişte iki bölgenin alanları toplamı mevcut alana eşit olmalı
+    c_cold, q_desup = 2.0 * 4180.0, 0.5 * 2000.0 * 50.0
+    t_out = 20.0 + q[150.0] / c_cold
+    t_mid = t_out - q_desup / c_cold
+
+    def area(q_zone, dt_1, dt_2):
+        return q_zone * math.log(dt_1 / dt_2) / (200.0 * (dt_1 - dt_2))
+
+    total = area(q_desup, 150.0 - t_out, 100.0 - t_mid) + area(q[150.0] - q_desup, 80.0, 100.0 - t_mid)
+    assert total == pytest.approx(5.0, rel=1e-3)
+
+
+def test_external_pressure_thickness_matches_ug28_factor_a():
+    # UG-28 geometrik grafiği (şekil G) yaklaşıklığı: A = 1.30/((Do/t)^1.5·(L/Do)), Pa = 2AE/(3·Do/t)
+    t = external_pressure_thickness(101325.0, 1.0, 3.0, 118e6)
+    d_o = 1.0 + 2 * t
+    factor_a = 1.30 / ((d_o / t) ** 1.5 * (3.0 / d_o))
+    assert 2 * factor_a * 2.0e11 / (3 * d_o / t) == pytest.approx(101325.0, rel=0.03)
+
+
+def test_hydrotest_uses_stress_ratio():
+    geom = {"design_pressure": 10e5, "design_stress": 118e6, "D_shell": 0.5, "D_o": 0.019, "pitch": 0.0238}
+    row = next(r for r in mechanical_design_report(geom | {"test_stress": 138e6}) if r["label"].startswith("Hidro"))
+    assert row["value"] == "1.52 MPa"
+
+
+def test_flue_gas_properties_continuous_at_100c():
+    gas = {"Nitrogen": 0.72, "CarbonDioxide": 0.1, "Water": 0.12, "Oxygen": 0.06}
+    below, above = (get_mixture_fluid_data(gas, "mole", t) for t in (85.0, 110.0))
+    assert below["cp"] == pytest.approx(above["cp"], rel=0.01)
+    assert below["k_cond"] == pytest.approx(above["k_cond"], rel=0.08)
+
+
+@pytest.mark.parametrize("kind", ["water", "air"])
+def test_orc_condenser_respects_second_law(kind):
+    hot_coolant = {"condenser_type": kind, "P_cond_bar": 1.0, "T_cw_in": 40.0, "T_air_in": 40.0, "T_cp_in": 45.0}
+    cond = solve_orc_system(hot_coolant)["condenser"]
+    assert cond["T_coolant_out_C"] <= cond["T_sat_C"] - 2.9
+    impossible = solve_orc_system(hot_coolant | {"T_cw_in": 60.0, "T_air_in": 60.0})
+    assert impossible["condenser"]["infeasible"] and impossible["condenser"]["warning"]
+    assert impossible["net_power_blocked"]
+
+
+def test_report_mapping_accepts_numpy_values():
+    lines = []
+    _add_mapping(lines, {"a": np.float64(1.5), "sifir": np.float64(0.0), "bos": "", "yok": None}, skip_empty=True)
+    assert lines == ["- a: 1.5", "- sifir: 0.0"]
