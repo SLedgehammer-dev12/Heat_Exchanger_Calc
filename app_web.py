@@ -548,8 +548,8 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
             kpi7.metric("Gereken U", f"{res_actual.get('U_required', 0):.1f} W/m²K")
             kpi8.metric("Gerçek ε", f"%{res_actual.get('epsilon_actual', 0) * 100:.1f}")
         else:
-            kpi7.metric("LMTD", f"{res_main.get('LMTD', 0):.1f} °C")
-            kpi8.metric("F Faktörü", f"{res_main.get('F', 1.0):.3f}")
+            kpi7.metric("LMTD", f"{res_main['LMTD']:.1f} °C" if "LMTD" in res_main else "—")
+            kpi8.metric("F Faktörü", f"{res_main['F']:.3f}" if "F" in res_main else "—")
 
         if geo_res and geo_res.get("warnings"):
             for msg in geo_res["warnings"]:

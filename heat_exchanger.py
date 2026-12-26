@@ -2403,12 +2403,23 @@ class FinTubeHeatExchanger:
 
         [custom ε-NTU, custom LMTD, ht ε-NTU, ht LMTD]. UI'lardaki tekrarı ortadan kaldırır.
         """
-        return [
+        results = [
             self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in, source="custom"),
             self.solve_custom_lmtd(m_hot, m_cold, T_hot_in, T_cold_in),
             self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in, source="ht"),
             self.solve_lmtd(m_hot, m_cold, T_hot_in, T_cold_in, source="ht"),
         ]
+        for result in results:
+            dt1, dt2 = self._terminal_temperature_differences(
+                T_hot_in, T_cold_in, result["T_hot_out [C]"], result["T_cold_out [C]"]
+            )
+            # Q=0 veya sıfır uç farkında LMTD/F tanımsızdır; alan yazılmaz, arayüz "—" gösterir
+            if result["Q [W]"] > 0 and dt1 > 0 and dt2 > 0:
+                lmtd = dt1 if abs(dt1 - dt2) < 1e-06 else (dt1 - dt2) / np.log(dt1 / dt2)
+                result["LMTD"] = float(lmtd)
+                # F = Q / (U·A·LMTD): çözücünün kendi bağıntısıyla tutarlı kalır
+                result["F"] = float(result["Q [W]"] / (self.U * self.A * lmtd))
+        return results
 
     def solve_with_refinement(
         self,

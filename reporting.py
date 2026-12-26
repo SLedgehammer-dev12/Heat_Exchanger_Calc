@@ -1334,8 +1334,8 @@ def export_calculation_excel(context: dict) -> bytes:
     thermal_rows = [
         ("Isı Yükü (Q)", selected.get("Q [W]", 0.0), "W", "Q = m * Cp * ΔT"),
         ("Etkinlik (ε)", selected.get("epsilon", 0.0), "-", "ε = Q / Q_max"),
-        ("LMTD", selected.get("LMTD") or actual.get("LMTD", 0.0), "°C", lmtd_formula),
-        ("Düzeltme Faktörü (F)", selected.get("F") or actual.get("F", 1.0), "-", "Bowman / Crossflow F-Factor"),
+        ("LMTD", selected.get("LMTD") or actual.get("LMTD"), "°C", lmtd_formula),
+        ("Düzeltme Faktörü (F)", selected.get("F") or actual.get("F"), "-", "Bowman / Crossflow F-Factor"),
         (
             "Toplam Isı Transfer Katsayısı (U)",
             actual.get("U") or selected.get("U") or geo.get("U", 0.0),
@@ -1388,7 +1388,7 @@ def export_calculation_excel(context: dict) -> bytes:
         if isinstance(note, str) and note.startswith("="):
             val_cell.value = note
         else:
-            val_cell.value = float(val) if val is not None else 0.0
+            val_cell.value = float(val) if val is not None else "—"
         val_cell.font = bold_font
         ws.cell(row=row, column=3, value=unit).font = regular_font
         ws.cell(

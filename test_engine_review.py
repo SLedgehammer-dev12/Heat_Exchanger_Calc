@@ -321,3 +321,24 @@ def test_fin_contact_resistance_acts_on_the_tube_surface():
 def test_oils_follow_the_manufacturer_table(oil, T, rho, cp, k, mu):
     data = materialize_fluid_data(get_fluid_data(oil), T)
     assert [data["density"], data["cp"], data["k_cond"], data["mu"]] == pytest.approx([rho, cp, k, mu], rel=0.02)
+
+
+@pytest.mark.parametrize(
+    "flow, kind", [("counter", "double_pipe"), ("parallel", "double_pipe"), ("cross_unmixed", "finned_tube")]
+)
+def test_solvers_report_lmtd_and_f(flow, kind):
+    hx, args = _hx(1.0, flow, kind, cr=0.8)
+    for res in hx.run_solvers(*args):
+        if flow == "cross_unmixed":
+            assert 0.8 < res["F"] < 1.0
+        else:
+            assert res["F"] == pytest.approx(1.0, abs=1e-3)
+        perf = hx.calculate_actual_performance(*args, res["T_hot_out [C]"], res["T_cold_out [C]"])
+        assert res["LMTD"] == pytest.approx(perf["LMTD"])
+
+
+def test_ntu_solver_omits_lmtd_when_terminal_difference_vanishes():
+    hx, args = _hx(1000.0, "counter", "double_pipe", cr=0.5)
+    result = hx.run_solvers(*args)[0]
+    assert result["epsilon"] == pytest.approx(1.0)
+    assert "LMTD" not in result and "F" not in result
