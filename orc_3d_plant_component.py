@@ -1471,6 +1471,22 @@ def get_orc_3d_plant_js() -> str:
   /* -------------------------------------------------------------------------
    * 5. Animated 3D Flow Particle Streams (Ortogonal Hatları İzleyen Akışkan)
    * ------------------------------------------------------------------------- */
+  // Dot in the fluid's colour with a white rim, so it stands out on a pipe of any temperature colour
+  function flowDotTexture(color) {
+    const c = document.createElement("canvas");
+    c.width = c.height = 32;
+    const g = c.getContext("2d");
+    g.arc(16, 16, 11, 0, 2 * Math.PI);
+    g.fillStyle = "#" + color.toString(16).padStart(6, "0");
+    g.fill();
+    g.lineWidth = 5;
+    g.strokeStyle = "#ffffff";
+    g.stroke();
+    const texture = new THREE.CanvasTexture(c);
+    texture.encoding = THREE.sRGBEncoding;
+    return texture;
+  }
+
   function buildParticleFlowStreams() {
     accParticles = [];
     waterParticles = [];
@@ -1630,13 +1646,16 @@ def get_orc_3d_plant_js() -> str:
       pGeo.setAttribute("position", new THREE.BufferAttribute(posArray, 3));
 
       const pMat = new THREE.PointsMaterial({
-        color: cfg.color,
-        size: 1.25,
+        map: flowDotTexture(cfg.color),
+        size: 2.4,
         transparent: true,
-        opacity: 0.95
+        toneMapped: false,
+        fog: false,
+        depthTest: false // the pipes are solid, so dots on their centre line would be hidden
       });
 
       const pSystem = new THREE.Points(pGeo, pMat);
+      pSystem.frustumCulled = false;
       plant3DGroup.add(pSystem);
 
       const pEntry = {
