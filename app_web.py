@@ -1836,6 +1836,12 @@ current_data = {
     "oil_rho": density_hot if oil_on == "hot" else density_cold,
     "oil_mu": mu_hot if oil_on == "hot" else mu_cold,
     "oil_k": k_hot if oil_on == "hot" else k_cold,
+    "oil_typed": [
+        name
+        for name, typed in zip(("cp", "rho", "mu", "k"), hot_typed if oil_on == "hot" else cold_typed, strict=False)
+        if typed is not None
+    ],
+    "flue_typed": any(typed is not None for typed in hot_typed),
     "orc_fluid_sel": cold_fluid_sel
     if any(k in str(cold_fluid_sel) for k in ["Cyclopentane", "Pentane", "Butane", "R245fa", "R134a", "Toluene"])
     else None,
@@ -1869,6 +1875,7 @@ if "calc_cache" in st.session_state and st.session_state["calc_cache"]:
         current_data["synced_from_calc"] = True
 
 live = orc_live_link.resolve(st.session_state, current_data)
+orc_live_link.fix_design(st.session_state, current_data)
 # Canlı sekmede elle girilen akışkan özellikleri ana hesapta da kullanılır
 live_flue = {k: live[f"flue_gas_{k}"] for k in ("cp", "rho", "mu") if live.get(f"flue_gas_{k}")}
 if live_flue and orc_live_link.is_flue(hot_fluid_sel):
@@ -2268,7 +2275,8 @@ with tab_orc:
         )
     st.caption(
         "🔄 Bu sekmede yaptığınız değişiklikler ⚙️ Konfigürasyon sekmesindeki karşılıklarına yazılır ve ana hesap "
-        "otomatik olarak yeniden çalışır."
+        "otomatik olarak yeniden çalışır. Tesis, son HESAPLA'daki tasarım noktasına göre boyutlanmış sayılır; her "
+        "değişiklikte bütün hesaplar sonuçlar değişmeyene kadar döngüyle tekrarlanır."
     )
     unlinked = orc_live_link.unlinked(live, hot_fluid_sel, cold_fluid_sel)
     if unlinked:
@@ -2445,9 +2453,6 @@ with c_act_info:
 
 with c_act_btn:
     run_calc = st.button("🚀 HESAPLA", use_container_width=True, type="primary", disabled=hata_var)
-
-if run_calc:  # yeni bir tasarım hesabı: eşanjör UA değerleri yeniden hesaptan alınır
-    orc_live_link.forget(st.session_state, "UA_sh", "UA_ph")
 
 if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY)):
     # --- Logging Setup for this Run ---
@@ -2687,6 +2692,8 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
         }
         st.session_state.calc_cache = calc_cache
         st.session_state[orc_live_link.RECALC_KEY] = False
+        if run_calc:  # yeni bir tasarım hesabı: eşanjör UA değerleri ve tasarım noktası bu hesaptan alınır
+            orc_live_link.forget(st.session_state, "UA_sh", "UA_ph")
     finally:
         root_logger.removeHandler(handler)
         handler.close()

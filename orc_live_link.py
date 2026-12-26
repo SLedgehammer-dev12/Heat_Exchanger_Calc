@@ -6,6 +6,7 @@ konfigürasyon sekmesinden değiştirilirse son yazan kazanır ve canlı değer 
 """
 
 import atexit
+import copy
 import functools
 import math
 import os
@@ -18,6 +19,8 @@ STATE_KEY = "live_state"
 ACK_KEY = "live_ack"
 RECALC_KEY = "live_recalc"
 LOAD_KEY = "pending_inputs"
+DESIGN_KEY = "design"
+DESIGN_FOLLOWS_KEY = "design_follows_inputs"
 
 PIPE_DI_MM = {"DN80": 82.5, "DN100": 102.3, "DN125": 127.0, "DN150": 154.0, "DN200": 204.9}
 CONDENSER_LABELS = {
@@ -305,9 +308,24 @@ def unlinked(live: dict[str, Any], hot_sel: Any, cold_sel: Any) -> list[str]:
 
 
 def forget(ss: Any, *keys: str) -> None:
-    """Verilen canlı değerleri (hiç verilmezse tümünü) bırak."""
+    """Verilen canlı değerleri (hiç verilmezse tümünü) ve tasarım noktasını bırak."""
     state = ss.get(STATE_KEY) or {}
     ss[STATE_KEY] = {k: e for k, e in state.items() if keys and k not in keys}
+    ss.pop(DESIGN_KEY, None)
+    ss.pop(DESIGN_FOLLOWS_KEY, None)
+
+
+def fix_design(ss: Any, current_data: dict[str, Any]) -> None:
+    """Canlı tesisin tasarım noktasını current_data'ya ekle.
+
+    Eşanjör UA'ları, türbin ve kondenser bu noktaya göre boyutlanır; sonraki değişiklikler aynı donanımın yeni
+    çalışma noktasıdır. Nokta her HESAPLA'da, şablonda ve dosya yüklemede yenilenir; ilk hesaptan önce girdileri izler.
+    """
+    untouched = not (ss.get("calc_cache") or ss.get(STATE_KEY))
+    if DESIGN_KEY not in ss or (untouched and ss.get(DESIGN_FOLLOWS_KEY)):  # dosyadan gelen nokta izlemez, korunur
+        ss[DESIGN_KEY] = copy.deepcopy(current_data)
+        ss[DESIGN_FOLLOWS_KEY] = untouched
+    current_data[DESIGN_KEY] = ss[DESIGN_KEY]
 
 
 @functools.lru_cache(maxsize=1)

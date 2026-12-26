@@ -298,7 +298,7 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         html = get_orc_schematic_html({"n_boilers": 3, "m_oil": 35.0, "m_cp": 12.0})
         self.assertIn("insp_live_hud", html)
         self.assertIn("function updateInspectorLiveHUD(data)", html)
-        self.assertIn("state.boilers[bIdx].split = newSplit", html)
+        self.assertIn("setBoilerSplit(bIdx, newSplit)", html)
         self.assertIn("txt_oil_sup_fluid", html)
         self.assertIn("txt_sh_in_fluid", html)
         self.assertIn("power-balance-bar", html)
@@ -334,7 +334,7 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         self.assertIn("pipe_length_m", html)
         self.assertIn("f_darcy", html)
         self.assertIn("rough_m", html)
-        self.assertIn("dp_pipe_bar", html)
+        self.assertIn("dp_pipes_sum_bar", html)
         self.assertIn("v_oil", html)
         self.assertIn("re_oil", html)
 
@@ -502,10 +502,10 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         self.assertIn("eps = 1.0 - Math.exp(-ntu);", html)
 
         # 2. Inverted pressure head guard
-        self.assertIn("has_head = state.P_evap_bar > p_cond_actual", html)
+        self.assertIn("const pr = Math.max(1.0, p_evap / p_cond_actual)", html)
 
-        # 3. Manifold energy conservation on partial boiler splits
-        self.assertIn("unheated_oil = Math.max(0.0, state.m_oil - sum_m_oil_active)", html)
+        # 3. Boiler shares always carry the whole oil flow (balance itself: test_live_balance.py)
+        self.assertIn("b.split / splitSum", html)
 
         # 4. Fluid-specific Antoine parameters for NPSH
         self.assertIn("activeOrcFluid.antoine", html)

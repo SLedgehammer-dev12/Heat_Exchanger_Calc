@@ -127,6 +127,7 @@ def test_saved_file_restores_live_values(app):
     fresh.session_state[orc_live_link.LOAD_KEY] = normalize_loaded_state(saved | {"m_cold": 44, "exch_type": "?"})
     fresh.run()
     assert not fresh.exception
+    assert not fresh.exception
     assert fresh.session_state["live_state"]["turb_eta_is"]["v"] == 0.7
     assert fresh.number_input(key="cfg_acc_fan_eff").value == pytest.approx(70.0)
     assert fresh.session_state["sent"]["m_cold"] == 44.0
@@ -173,3 +174,41 @@ def test_schematic_uses_the_configuration_labels():
 def test_only_the_component_page_talks_to_streamlit():
     assert "enabled: false" in get_orc_schematic_html()
     assert "enabled: true" in get_orc_schematic_html(live_link=True)
+
+
+def test_design_point_stays_until_the_next_design_calculation(app):
+    click(app, "HESAPLA")
+    design = app.session_state["sent"]["design"]
+    edit(app, "a", m_oil=45.0)
+    sent = app.session_state["sent"]
+    assert sent["m_oil"] == pytest.approx(45.0)
+    assert sent["design"]["m_oil"] == pytest.approx(design["m_oil"])
+    click(app, "HESAPLA")
+    assert app.session_state["sent"]["design"]["m_oil"] == pytest.approx(45.0)
+
+
+def test_design_point_follows_inputs_before_the_first_calculation(app):
+    app.number_input(key="cfg_m_cold").set_value(12.0).run()
+    assert app.session_state["sent"]["design"]["m_oil"] == pytest.approx(12.0)
+
+
+def test_failed_calculation_keeps_the_design_point(app, monkeypatch):
+    click(app, "HESAPLA")
+    edit(app, "a", m_oil=45.0)
+    monkeypatch.setattr("heat_exchanger.FinTubeHeatExchanger.solve_ntu", lambda *a, **k: 1 / 0)
+    next(b for b in app.button if "HESAPLA" in b.label).click().run()
+    assert app.run().session_state["sent"]["design"]["m_oil"] == pytest.approx(5.0)
+
+
+def test_saved_file_restores_the_design_point(app):
+    from app_web import normalize_loaded_state
+
+    click(app, "HESAPLA")
+    app.number_input(key="cfg_m_cold").set_value(12.0).run()
+    saved = dict(app.session_state["sent"])
+    fresh = AppTest.from_file("app_web.py", default_timeout=120)
+    fresh.session_state[orc_live_link.LOAD_KEY] = normalize_loaded_state(saved)
+    fresh.run()
+    assert not fresh.exception
+    assert fresh.session_state["sent"]["m_oil"] == pytest.approx(12.0)
+    assert fresh.session_state["sent"]["design"]["m_oil"] == pytest.approx(5.0)
