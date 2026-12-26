@@ -334,7 +334,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     }
     .param-controls-row {
       display: grid;
-      grid-template-columns: 1fr 100px;
+      grid-template-columns: 1fr 126px;
       gap: 10px;
       align-items: center;
     }
