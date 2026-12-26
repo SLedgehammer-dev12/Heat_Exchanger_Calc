@@ -31,6 +31,8 @@ def _oil_tables() -> dict[str, dict]:
             for short, key in (("rho", "density"), ("cp", "cp"), ("mu", "mu"), ("k", "k_cond"))
         }
         info = {"t_max": oil["t_max_c"], "grade": oil["data_grade"], "note": oil["data_note"]}
+        if oil["t_film_max_c"]:
+            info["t_film_max"] = oil["t_film_max_c"]
         tables[name] = {"t0": t0, "dt": dt, **columns, **info}
     return tables
 
@@ -2233,7 +2235,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         <p class="oil-note" id="${hx}_fouling_note" style="margin-bottom:8px;">${foulingNote(hx)}</p>`;
     const foulingNote = (hx) => {
       const change = (1.0 / (1.0 + foulingExtra(state, hx)) - 1.0) * 100.0;
-      return `Kirlilik ısı geçişini ${Math.abs(change) < 0.05 ? 'şu an değiştirmiyor' : `şu an %${Math.abs(change).toFixed(1)} ${change < 0 ? 'düşürüyor' : 'artırıyor'}`} ve güce yansıyor. ${state.ua_basis === 'clean' ? 'Girilen UA temiz eşanjör değeri kabul edildi.' : `Girilen UA'nın içinde ${DESIGN_FOULING} m²K/W toplam tasarım kirliliği olduğu kabul edildi.`} U için ${hx === 'sh' ? 150 : 350} W/m²K başlangıç varsayımıdır, veri sayfasındaki değeri girin.`;
+      return `Kirlilik ısı geçişini ${Math.abs(change) < 0.05 ? 'şu an değiştirmiyor' : `şu an %${Math.abs(change).toFixed(1)} ${change < 0 ? 'düşürüyor' : 'artırıyor'}`}. ${state.ua_basis === 'clean' ? 'Girilen UA temiz eşanjör değeri kabul edildi.' : `Girilen UA'nın içinde ${DESIGN_FOULING} m²K/W toplam tasarım kirliliği olduğu kabul edildi.`} U için ${hx === 'sh' ? 150 : 350} W/m²K başlangıç varsayımıdır, veri sayfasındaki değeri girin.`;
     };
 
     // Change Preheater/Evaporator TEMA Type
@@ -2513,6 +2515,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const boiler_t_fg_out = s.boilers.map(b => b.T_flue_in);
       const boiler_t_oil_out = [0, 0, 0, 0, 0];
       const boiler_dp = [0, 0, 0, 0, 0];
+      const boiler_t_film = [0, 0, 0, 0, 0]; // oil at the tube wall, at the hot gas end
 
       // Values carried from one pass to the next
       let t_oil_sup = 295.0;
@@ -2544,7 +2547,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         for (let i = 0; i < s.n_boilers; i++) {
           const b = s.boilers[i];
           const m_oil_i = s.m_oil * boiler_split[i];
-          const ua = b.UA * 1000.0 * (design ? uaRatio(UA_FILMS.boiler, m_oil_i / design.m_oil_boiler[i], b.m_flue / design.m_flue[i], oilFilmRatio(oil_boiler, oil_ref.boiler, UA_FILMS.boiler.oilExp)) : 1.0);
+          const film = oilFilmRatio(oil_boiler, oil_ref.boiler, UA_FILMS.boiler.oilExp);
+          const flows = design ? [m_oil_i / design.m_oil_boiler[i], b.m_flue / design.m_flue[i]] : [1.0, 1.0];
+          const ua_ratio = uaRatio(UA_FILMS.boiler, flows[0], flows[1], film);
+          const ua = b.UA * 1000.0 * ua_ratio;
           const c_f_i = b.m_flue * flueCp((b.T_flue_in + boiler_t_fg_out[i]) / 2.0);
           const c_o_i = m_oil_i * cp_boiler;
           // Oil hotter than the gas (nothing takes the heat at full bypass) gives heat back to it
@@ -2554,6 +2560,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           boiler_q[i] = q_i;
           boiler_t_fg_out[i] = b.T_flue_in - (c_f_i > 0 ? q_i / c_f_i : 0.0);
           boiler_t_oil_out[i] = t_boiler_in + (c_o_i > 0 ? q_i / c_o_i : 0.0);
+          // The oil film takes the same share of the local gas-oil difference as of the resistance
+          // shortcut: even heat around the tube, local hot spots are hotter; use the boiler maker's heat flux once known
+          const film_share = ua_ratio * UA_FILMS.boiler.oil / (Math.pow(Math.max(0.01, flows[0]), UA_FILMS.boiler.oilExp) * film);
+          boiler_t_film[i] = boiler_t_oil_out[i] + film_share * Math.max(0.0, b.T_flue_in - boiler_t_oil_out[i]);
           q_boiler += q_i;
           if (m_oil_i > 0) t_oil_max = Math.max(t_oil_max, boiler_t_oil_out[i]);
           sum_m_t_oil += m_oil_i * boiler_t_oil_out[i];
@@ -2724,7 +2734,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
       return {
         ...r, passes, converged, isAirCond, tCool, dtCool, mCool, condInfeasible, w_cond_parasitic_kw, turb_eta_is, turb_eta_gen,
-        boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp
+        boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp, boiler_t_film
       };
     }
 
@@ -2937,9 +2947,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       });
       const oilTempEl = document.getElementById('badge_oil_temp');
       if (oilTempEl) {
-        const over = t_oil_limit !== undefined && t_oil_max > t_oil_limit;
-        oilTempEl.style.display = over ? '' : 'none';
-        oilTempEl.textContent = over ? `⚠️ Yağ ${uT(t_oil_max, 0)}, ${state.oil_fluid_sel} sınırı ${uT(t_oil_limit, 0)}` : '';
+        const film_limit = (THERMAL_OILS[state.oil_fluid_sel] || {}).t_film_max;
+        const t_film = Math.max(...solved.boiler_t_film.slice(0, state.n_boilers));
+        const over = [];
+        if (t_oil_limit !== undefined && t_oil_max > t_oil_limit) over.push(`⚠️ Yağ ${uT(t_oil_max, 0)}, ${state.oil_fluid_sel} sınırı ${uT(t_oil_limit, 0)}`);
+        if (film_limit !== undefined && t_film > film_limit) over.push(`⚠️ Kazan borusu yüzeyinde yağ ${uT(t_film, 0)}, film sınırı ${uT(film_limit, 0)}`);
+        oilTempEl.style.display = over.length ? '' : 'none';
+        oilTempEl.textContent = over.join(' | ');
       }
 
       // Update Hydraulic Badge
@@ -3130,6 +3144,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         boiler_q: boiler_q.map(q => q / 1000.0),
         boiler_t_fg_out: boiler_t_fg_out,
         boiler_dp: boiler_dp,
+        boiler_t_film: solved.boiler_t_film,
         p_evap: p_evap,
         oil_op: oil_op,
         boiler_t_oil_out: boiler_t_oil_out,
@@ -3242,6 +3257,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const isLmtd = String(methodLabel).toLowerCase().includes('lmtd');
         const dt_pinch_boiler = t_fg_out - data.t_oil_ret_mixed;
         const pinchSafe = dt_pinch_boiler >= 15.0;
+        const t_film = data.boiler_t_film[bIdx], film_limit = (THERMAL_OILS[state.oil_fluid_sel] || {}).t_film_max;
         const pinchStatus = pinchSafe
           ? `✅ Güvenli (${uDT(dt_pinch_boiler, 1)})`
           : `⚠️ DÜŞÜK PINCH (${uNum(dt_pinch_boiler, 1, 'Δ°C')} < ${uDT(15, 0)})`;
@@ -3255,6 +3271,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Baca Gazı Giriş / Çıkış:', val: `${uT(state.boilers[bIdx].T_flue_in, 1)} ➔ ${uT(t_fg_out, 1)}`, color: '#0f172a' },
           { label: 'Kızgın Yağ Debisi (Pay):', val: `${uM(m_oil_b, 1)} (%${splitPct})`, color: '#0284c7' },
           { label: 'Yağ Döngüsü Sıcaklıkları:', val: `${uT(data.t_oil_ret_mixed, 1)} ➔ ${uT(data.boiler_t_oil_out[bIdx], 1)}`, color: '#0f172a' },
+          { label: 'Boru Yüzeyinde Yağ (yaklaşık):', val: `${uT(t_film, 0)} ${film_limit === undefined ? '(film sınırı kayıtlı değil)' : `${t_film > film_limit ? '⚠️' : '✅'} sınır ${uT(film_limit, 0)}`}`, color: film_limit === undefined ? '#475569' : t_film > film_limit ? '#dc2626' : '#16a34a' },
           { label: 'Kazan Pinch Farkı (ΔT_pinch):', val: pinchStatus, color: pinchSafe ? '#16a34a' : '#dc2626' },
           { label: 'Hidrolik Direnç (ΔP):', val: `${uP(dp_b, 2)}`, color: '#475569' }
         ];

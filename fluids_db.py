@@ -99,6 +99,7 @@ def load_external_fluids():
                     "data_note": oil.get("data_note"),
                     "t_min_c": oil.get("t_min_c", 0.0),
                     "t_max_c": oil.get("t_max_c", 300.0),
+                    "t_film_max_c": oil.get("max_film_temp_c"),
                 }
         except Exception as e:
             logger.error(f"thermal_oils.json okunamadı: {e}")

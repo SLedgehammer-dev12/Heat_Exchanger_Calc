@@ -670,6 +670,7 @@
     "cp_b": 3.2,
     "density_kg_m3": 870.0,
     "max_bulk_temp_c": 345.0,
+    "max_film_temp_c": 375.0,
     "t_min_c": 0.0,
     "t_max_c": 345.0,
     "data_grade": "manufacturer",

@@ -363,6 +363,20 @@ def test_fouling_lowers_the_power_and_design_fouling_keeps_it():
     assert r["cleaned"] == pytest.approx(r["base"]) and r["ua"] == pytest.approx(r["base"])
 
 
+def test_oil_at_the_boiler_tube_wall():
+    r = run_page(
+        """
+        const at = (set) => { const d = solvePlant({ ...state, ...set }, solveDesignPoint()); return [d.boiler_t_oil_out[0], d.boiler_t_film[0]]; };
+        console.log(JSON.stringify({ base: at({}), low: at({ m_oil: 18 }), gas: state.boilers[0].T_flue_in,
+                                     limit: THERMAL_OILS['Therminol 66'].t_film_max }));
+        """
+    )
+    # Tasarımda direncin %10'u yağ filminde; debi düşünce film kalınlaşır, yüzey daha çok ısınır
+    assert r["base"][1] - r["base"][0] == pytest.approx(0.1 * (r["gas"] - r["base"][0]), rel=0.05)
+    assert r["low"][1] - r["low"][0] > r["base"][1] - r["base"][0]
+    assert r["base"][1] < r["limit"] == 375 < r["low"][1]
+
+
 def materialize_oil_cst(oil, temp_c):
     data = materialize_fluid_data(get_fluid_data(oil), temp_c)
     return data["mu"] / data["density"] * 1e6
