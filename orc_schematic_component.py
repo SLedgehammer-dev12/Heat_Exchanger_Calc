@@ -17,8 +17,12 @@ Renders an interactive P&ID schematic with:
 import json
 
 
-def get_orc_schematic_html(initial_data: dict | None = None) -> str:
-    """Return self-contained HTML/CSS/JS for the interactive ORC plant schematic."""
+def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = False) -> str:
+    """Return self-contained HTML/CSS/JS for the interactive ORC plant schematic.
+
+    With live_link the page runs as a Streamlit component: inputs arrive as render arguments and
+    every edit is sent back to the app (see orc_live_link.py).
+    """
     html_template = """<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -1425,6 +1429,26 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       }
     };
 
+    // Option labels are the configuration tab's own, so a choice means the same thing in both tabs
+    const FLOW_LABELS = {
+      cross: 'Çapraz Akış (Cross Flow Unmixed)',
+      mixed: 'Çapraz Akış (Mixed/Unmixed)',
+      counter: 'Ters Akış (Counter Flow)',
+      parallel: 'Paralel Akış (Parallel Flow)'
+    };
+    const EXCH_FLOWS = {
+      'Kanatçıklı Borulu': [FLOW_LABELS.cross, FLOW_LABELS.mixed],
+      'Gövde-Boru TEMA': [FLOW_LABELS.mixed, FLOW_LABELS.counter],
+      'Çift Borulu': [FLOW_LABELS.counter, FLOW_LABELS.parallel]
+    };
+    const PURPOSE_OPTIONS = [
+      'Sistem Tasarımı (Çıkış Sıcaklıklarını Bul)',
+      'Performans Değerlendirmesi (Verim Bul)',
+      'Yoğuşturucu (Kondenser)',
+      'Buharlaştırıcı (Evaporatör)'
+    ];
+    const optionTags = (options, selected) => options.map(o => `<option value="${o}" ${o === selected ? 'selected' : ''}>${o}</option>`).join('');
+
     // State of all thermodynamic, hydraulic & equipment parameters
     const state = {
       n_boilers: 2, // 1 to 5 active boilers
@@ -1436,9 +1460,9 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         { m_flue: 18.0, T_flue_in: 480.0, UA: 35.0, split: 0.0 }
       ],
       whru_solver_method: 'Kendi Algoritmamız (Epsilon-NTU)', // Matches SOLVER_OPTIONS exactly
-      whru_exch_type: 'Kanatçıklı Borulu (Finned Tube - WHRU Baca Kazanı)',
-      whru_flow_type: 'Çapraz Akış (Her İki Akışkan Karışmamış)',
-      whru_calc_purpose: 'Performans / Rating (Mevcut Alan ile Doğrulama)',
+      whru_exch_type: 'Kanatçıklı Borulu',
+      whru_flow_type: FLOW_LABELS.cross,
+      whru_calc_purpose: PURPOSE_OPTIONS[0],
       whru_u_mode: 'Basit Mod (Manuel U Değeri)',
       whru_T_hot_out_opt: 200.0,
       whru_T_cold_out_opt: 280.0,
@@ -1466,6 +1490,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       oil_cp: 2300.0,
       oil_mu: 0.00085,
       oil_k: 0.115,
+      oil_manual: [], // oil properties typed by the user, not taken from the fluid data
       m_oil: 32.0,
       pump_eff: 0.75,
       static_elevation_m: 8.0,
@@ -1552,6 +1577,11 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       set split_oil_whru(val) { this.boilers[0].split = val; if (this.n_boilers === 2) this.boilers[1].split = 1.0 - val; }
     };
 
+    const liveLink = {
+      enabled: __LIVE_LINK__, session: Math.random().toString(36).slice(2), seq: 0, lastId: null,
+      known: {}, unconfirmed: {}, args: null, applied: '', applying: false, timer: null
+    };
+
     function setBoilerMode(isDual) {
       setBoilerCount(isDual ? 2 : 1);
     }
@@ -1561,7 +1591,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       setBoilerCount(target);
     }
 
-    function setBoilerCount(count) {
+    function setBoilerCount(count, splits = null) {
       state.n_boilers = Math.max(1, Math.min(5, count));
       window.currentBoilerCount = state.n_boilers;
 
@@ -1584,7 +1614,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         if (!state.boilers[i]) {
           state.boilers[i] = { m_flue: 18.0, T_flue_in: 480.0, UA: 35.0, split: 0.0 };
         }
-        state.boilers[i].split = (i < state.n_boilers) ? equalSplit : 0.0;
+        state.boilers[i].split = splits ? splits[i] : (i < state.n_boilers) ? equalSplit : 0.0;
       }
 
       // Toggle SVG visibility for elements 2..5
@@ -1611,7 +1641,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         }
       }
 
-      selectEquipment(state.selected_eq);
+      refreshInspector();
       recalculate();
       if (typeof window.sync3DBoilerCount === "function") {
         try { window.sync3DBoilerCount(state.n_boilers); } catch (e) {}
@@ -1686,7 +1716,8 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
 
     // Thermal oil specific heat calculation based on active fluid
     function oilCp(tempC) {
-      const oil = THERMAL_OILS[state.oil_fluid_sel] || THERMAL_OILS['Therminol 66'];
+      const oil = THERMAL_OILS[state.oil_fluid_sel];
+      if (!oil || state.oil_manual.includes('oil_cp')) return state.oil_cp || 2300.0;
       const t = Math.max(0.0, Math.min(360.0, tempC));
       if (oil.cp_slope) {
         return oil.cp_base + oil.cp_slope * t;
@@ -1701,7 +1732,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       }
       const q_max = Math.min(c_hot, c_cold) * (t_h_in - t_c_in);
       let F = 0.95; // Cross-flow serpentine default
-      if (state.whru_flow_type === 'Ters Akış (Counter-Current)') {
+      if (state.whru_flow_type === FLOW_LABELS.counter) {
         F = 1.0;
       }
       const ntu = ua / Math.min(c_hot, c_cold);
@@ -1715,7 +1746,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         const dt1 = Math.max(0.1, t_h_in - t_c_out);
         const dt2 = Math.max(0.1, t_h_out - t_c_in);
         let lmtd = (Math.abs(dt1 - dt2) < 0.1) ? (dt1 + dt2) / 2.0 : (dt1 - dt2) / Math.log(dt1 / dt2);
-        if (isHt && state.whru_flow_type !== 'Ters Akış (Counter-Current)') {
+        if (isHt && state.whru_flow_type !== FLOW_LABELS.counter) {
           const P = Math.max(0.01, Math.min(0.95, (t_c_out - t_c_in) / Math.max(0.1, t_h_in - t_c_in)));
           const R = Math.max(0.05, Math.min(20.0, (t_h_in - t_h_out) / Math.max(0.1, t_c_out - t_c_in)));
           F = Math.max(0.85, Math.min(0.99, 1.0 - (0.08 / (1.0 + R)) * Math.pow(P, 1.4)));
@@ -1748,12 +1779,17 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       const ntu = ua / c_min;
 
       let eps = 0.5;
-      if (state.whru_flow_type === 'Ters Akış (Counter-Current)') {
+      if (state.whru_flow_type === FLOW_LABELS.counter) {
         eps = (cr < 1.0)
           ? (1.0 - Math.exp(-ntu * (1.0 - cr))) / (1.0 - cr * Math.exp(-ntu * (1.0 - cr)))
           : ntu / (1.0 + ntu);
-      } else if (state.whru_flow_type === 'Paralel Akış (Co-Current)') {
+      } else if (state.whru_flow_type === FLOW_LABELS.parallel) {
         eps = (1.0 - Math.exp(-ntu * (1.0 + cr))) / (1.0 + cr);
+      } else if (state.whru_flow_type === FLOW_LABELS.mixed && cr >= 1e-4) {
+        // Flue gas (outside the tubes) is the mixed stream, as in heat_exchanger.solve_ntu
+        eps = (c_hot >= c_cold)
+          ? (1.0 / cr) * (1.0 - Math.exp(-cr * (1.0 - Math.exp(-ntu))))
+          : 1.0 - Math.exp(-(1.0 / cr) * (1.0 - Math.exp(-cr * ntu)));
       } else {
         // Çapraz Akış (Her İki Akışkan Karışmamış) - Cross-flow unmixed
         if (cr < 1e-4) {
@@ -1852,6 +1888,8 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       state.oil_cp = o.cp;
       state.oil_mu = o.mu;
       state.oil_k = o.k;
+      // These two have no entry of their own in the app's fluid list, so their properties go with them
+      state.oil_manual = ['Calflo AF', 'Custom Oil'].includes(oilKey) ? ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'] : [];
       selectEquipment('pump');
       recalculate();
     }
@@ -1877,6 +1915,8 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
     // Change WHRU calculation purpose
     function setWhruCalcPurpose(cp) {
       state.whru_calc_purpose = cp;
+      // The target temperatures only appear in this mode; send the shown values along with it
+      if (cp === PURPOSE_OPTIONS[1]) ['whru_T_hot_out_opt', 'whru_T_cold_out_opt'].forEach(k => delete liveLink.known[k]);
       recalculate();
       if (state.selected_eq && state.selected_eq.startsWith('boiler')) {
         selectEquipment(state.selected_eq);
@@ -1895,6 +1935,8 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
     // Change WHRU Exchanger Type
     function setWhruExchType(et) {
       state.whru_exch_type = et;
+      const flows = EXCH_FLOWS[et];
+      if (flows && !flows.includes(state.whru_flow_type)) state.whru_flow_type = flows[0];
       recalculate();
       if (state.selected_eq && state.selected_eq.startsWith('boiler')) {
         selectEquipment(state.selected_eq);
@@ -2120,7 +2162,13 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
 
     // Solve entire network live
     function recalculate() {
+      queueLiveEdit();
       const orcFluid = getActiveOrcFluid();
+      // Condensate temperature first: the exchangers below use it, so one pass gives the final result
+      const p_cond_actual = Math.max(0.1, state.P_cond_bar || 1.5);
+      const t_c_sat = orcFluidTsat(p_cond_actual, state.orc_fluid_sel);
+      const t_cp_liq_in = Math.max(20.0, Math.min(t_c_sat - 2.0, state.condenser_type === 'air' ? (state.T_air_in + 8.0) : (state.T_cw_in + 5.0)));
+      state.T_cp_in = t_cp_liq_in;
       const cp_flue = state.flue_gas_cp || 1100.0;
       const t_sat = orcFluidTsat(state.P_evap_bar, state.orc_fluid_sel);
       const cp_cp_liq = orcFluid.cp_liq;
@@ -2353,7 +2401,6 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         }
       }
 
-      const p_cond_actual = Math.max(0.1, state.P_cond_bar || 1.5);
       const has_head = state.P_evap_bar > p_cond_actual;
       const pr = has_head ? Math.max(1.0, state.P_evap_bar / p_cond_actual) : 1.0;
       const gamma = orcFluid.gamma || 1.08;
@@ -2500,13 +2547,10 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       const p_oil_mid_bar = (4.0 + 1.8 * dp_factor).toFixed(1);
       const p_oil_ret_bar = (4.0 + 0.2 * dp_factor).toFixed(1);
 
-      const t_c_sat = orcFluidTsat(p_cond_actual, state.orc_fluid_sel);
       const t_cp_exh = (m_cp_actual > 0.05 && w_turb_kw > 0)
         ? Math.max(t_c_sat + 2.0, t_cp_sup - ((w_turb_mech_kw * 1000.0) / (m_cp_actual * cp_cp_vap)))
         : (t_c_sat + 2.0);
 
-      const t_cp_liq_in = Math.max(20.0, Math.min(t_c_sat - 2.0, state.condenser_type === 'air' ? (state.T_air_in + 8.0) : (state.T_cw_in + 5.0)));
-      state.T_cp_in = t_cp_liq_in;
 
       const oilName = state.oil_fluid_sel || 'Therminol 66';
       const orcName = state.orc_fluid_sel || 'Siklopentan';
@@ -2860,10 +2904,10 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
             <span>${label}</span>
           </div>
           <div class="param-controls-row">
-            <input type="range" class="param-slider" id="rng_${key}" min="${minVal}" max="${maxVal}" step="${stepVal}" value="${displayVal}"
+            <input type="range" class="param-slider" id="rng_${key}" data-pct="${isPct}" min="${minVal}" max="${maxVal}" step="${stepVal}" value="${displayVal}"
               oninput="onParamInput('${key}', this.value, 'slider', ${isPct})">
             <div class="param-num-wrap">
-              <input type="number" class="param-num-input" id="num_${key}" min="${minVal}" max="${maxVal}" step="any" value="${displayVal}"
+              <input type="number" class="param-num-input" id="num_${key}" data-pct="${isPct}" min="${minVal}" max="${maxVal}" step="any" value="${displayVal}"
                 oninput="onParamInput('${key}', this.value, 'num', ${isPct})">
               <span class="param-unit-badge">${unit}</span>
             </div>
@@ -2937,6 +2981,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           } else {
             state[key] = numVal;
           }
+          if (/^oil_(rho|cp|mu|k)$/.test(key) && !state.oil_manual.includes(key)) state.oil_manual = [...state.oil_manual, key];
           if (key === 'flue_gas_cp' || key === 'flue_gas_rho' || key === 'flue_gas_mu') {
             state.flue_gas_is_manual = true;
             const badge = document.getElementById('flue_gas_status_badge');
@@ -3017,10 +3062,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           <div class="param-group">
             <div class="param-title"><span>Eşanjör Tipi (WHRU Mimarisi)</span></div>
             <select class="param-select" onchange="setWhruExchType(this.value)">
-              <option value="Kanatçıklı Borulu (Finned Tube - WHRU Baca Kazanı)" ${state.whru_exch_type.includes('Kanatçıklı') ? 'selected' : ''}>Kanatçıklı Borulu (Finned Tube - WHRU Baca Kazanı)</option>
-              <option value="Gövde Borulu (Shell & Tube TEMA)" ${state.whru_exch_type.includes('Gövde Borulu') ? 'selected' : ''}>Gövde Borulu (Shell & Tube TEMA)</option>
-              <option value="Çift Borulu (Hairpin / Double Pipe)" ${state.whru_exch_type.includes('Çift Borulu') ? 'selected' : ''}>Çift Borulu (Hairpin / Double Pipe)</option>
-              <option value="Plakalı (PHE - Contalı / Kaynaklı)" ${state.whru_exch_type.includes('Plakalı') ? 'selected' : ''}>Plakalı (PHE - Contalı / Kaynaklı)</option>
+              ${optionTags(Object.keys(EXCH_FLOWS), state.whru_exch_type)}
             </select>
           </div>
           <div class="param-group">
@@ -3035,19 +3077,16 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           <div class="param-group">
             <div class="param-title"><span>Akış Konfigürasyonu</span></div>
             <select class="param-select" onchange="setWhruFlowType(this.value)">
-              <option value="Çapraz Akış (Her İki Akışkan Karışmamış)" ${state.whru_flow_type === 'Çapraz Akış (Her İki Akışkan Karışmamış)' ? 'selected' : ''}>Çapraz Akış (Her İki Akışkan Karışmamış)</option>
-              <option value="Ters Akış (Counter-Current)" ${state.whru_flow_type === 'Ters Akış (Counter-Current)' ? 'selected' : ''}>Ters Akış (Counter-Current)</option>
-              <option value="Paralel Akış (Co-Current)" ${state.whru_flow_type === 'Paralel Akış (Co-Current)' ? 'selected' : ''}>Paralel Akış (Co-Current)</option>
+              ${optionTags(EXCH_FLOWS[state.whru_exch_type] || Object.values(FLOW_LABELS), state.whru_flow_type)}
             </select>
           </div>
           <div class="param-group">
             <div class="param-title"><span>Hesaplama Amacı</span></div>
             <select class="param-select" onchange="setWhruCalcPurpose(this.value)">
-              <option value="Performans / Rating (Mevcut Alan ile Doğrulama)" ${state.whru_calc_purpose === 'Performans / Rating (Mevcut Alan ile Doğrulama)' ? 'selected' : ''}>Performans / Rating (Mevcut Alan ile Doğrulama)</option>
-              <option value="Boyutlandırma (Alan / Çıkış Sıcaklığı)" ${state.whru_calc_purpose === 'Boyutlandırma (Alan / Çıkış Sıcaklığı)' ? 'selected' : ''}>Boyutlandırma (Alan / Çıkış Sıcaklığı)</option>
+              ${optionTags(PURPOSE_OPTIONS, state.whru_calc_purpose)}
             </select>
           </div>
-          ${state.whru_calc_purpose.includes('Boyutlandırma') ? `
+          ${state.whru_calc_purpose === PURPOSE_OPTIONS[1] ? `
             ${makeParamControl('whru_T_hot_out_opt', 'Hedef Baca Gazı Çıkış (T_hot,out)', 100, 350, 5, state.whru_T_hot_out_opt, '°C')}
             ${makeParamControl('whru_T_cold_out_opt', 'Hedef Yağ Çıkış Sıcaklığı (T_cold,out)', 150, 330, 5, state.whru_T_cold_out_opt, '°C')}
           ` : ''}
@@ -3299,7 +3338,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
             </select>
           </div>
           ${makeParamControl('st_kettle_dome_ratio', 'Kettle Kubbe Çap Oranı (D_dome/D_bundle)', 1.2, 3.0, 0.05, state.st_kettle_dome_ratio, '')}
-          ${makeParamControl('st_baffle_cut', 'Şaşırtma Kesme Oranı / Baffle Cut', 15, 45, 5, state.st_baffle_cut, '%', true)}
+          ${makeParamControl('st_baffle_cut', 'Şaşırtma Kesme Oranı / Baffle Cut', 15, 45, 5, state.st_baffle_cut, '%')}
           ${makeParamControl('st_baffle_pitch', 'Şaşırtma Aralığı (Baffle Pitch)', 50, 1000, 25, state.st_baffle_pitch, 'mm')}
           ${makeParamControl('st_pinch_min_target', 'Hedef Min. Pinch Payı ΔT', 2.0, 30.0, 0.5, state.st_pinch_min_target, '°C')}
           ${makeParamControl('ph_shell_fouling', 'Gövde Kirlilik Rf (Therminol 66)', 0.0001, 0.0008, 0.00005, state.ph_shell_fouling, 'm²K/W')}
@@ -3408,6 +3447,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           { val: 'Calflo AF', label: 'Calflo AF' },
           { val: 'Custom Oil', label: 'Özel Yağ (Manuel Tanım)' }
         ];
+        if (!oilOptions.some(o => o.val === state.oil_fluid_sel)) oilOptions.unshift({ val: state.oil_fluid_sel, label: state.oil_fluid_sel });
 
         let fluidSelectHtml = `
           <div class="insp-section-header cold">🔵 Akışkan Seçimi (Cold Side - Kızgın Yağ)</div>
@@ -3541,7 +3581,10 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
 
     // Initialize configuration with live inputs
     const initData = __INIT_DATA_PLACEHOLDER__;
-    if (initData && typeof initData === 'object') {
+    const stateDefaults = JSON.stringify(ownState());
+
+    function applyInitData(initData) {
+      Object.assign(state, JSON.parse(stateDefaults));
       if (initData.solver_method) {
         const sm = String(initData.solver_method);
         if (sm.includes('HT') && sm.includes('LMTD')) state.whru_solver_method = 'HT Kütüphanesi (LMTD)';
@@ -3624,6 +3667,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       if (initData.pipe_di_mm !== undefined && !isNaN(parseFloat(initData.pipe_di_mm))) {
         state.pipe_di_mm = Math.max(40.0, parseFloat(initData.pipe_di_mm));
         if (state.pipes && state.pipes.supply) state.pipes.supply.di_mm = state.pipe_di_mm;
+        if (initData.pipe_dn_sel) state.pipes.supply.dn = /^DN\\d+/.test(initData.pipe_dn_sel) ? initData.pipe_dn_sel.split(' ')[0] : 'Custom';
       }
       if (initData.pipe_length_m !== undefined && !isNaN(parseFloat(initData.pipe_length_m))) {
         state.pipe_length_m = Math.max(5.0, parseFloat(initData.pipe_length_m));
@@ -3632,7 +3676,9 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
 
       // Fluid thermo properties from Tab 1
       if (initData.hot_mix_data && typeof initData.hot_mix_data === 'object') {
-        state.flue_gas_mix = Object.assign({}, state.flue_gas_mix, initData.hot_mix_data);
+        // A component missing in the configuration tab is absent from the gas, not at its default share
+        Object.keys(state.flue_gas_mix).forEach(k => { state.flue_gas_mix[k] = 0.0; });
+        Object.assign(state.flue_gas_mix, initData.hot_mix_data);
       }
       if (initData.hot_mix_basis) state.flue_gas_basis = initData.hot_mix_basis;
       const cpFgVal = initData.flue_gas_cp !== undefined ? initData.flue_gas_cp : initData.cp_hot;
@@ -3649,6 +3695,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
       if (rawOilSel && typeof rawOilSel === 'string') {
         const matched = Object.keys(THERMAL_OILS).find(k => rawOilSel.includes(k));
         if (matched) state.oil_fluid_sel = matched;
+        else if (initData.oil_fluid_sel) state.oil_fluid_sel = initData.oil_fluid_sel;
       }
       const cpOilVal = initData.oil_cp !== undefined ? initData.oil_cp : initData.cp_cold;
       if (cpOilVal !== undefined && !isNaN(parseFloat(cpOilVal))) state.oil_cp = parseFloat(cpOilVal);
@@ -3733,17 +3780,109 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
           for (let i = 0; i < 5; i++) state.boilers[i].m_flue = mfg;
         }
       }
+
+      // Values the user set in this tab win over the ones derived from the configuration tab
+      const live = Object.entries(initData.live_state || {}).map(([k, e]) => [k, JSON.parse(JSON.stringify(e.v))]);
+      live.forEach(([k, v]) => {
+        if (k.startsWith('pipes.')) state.pipes[k.slice(6)] = v;
+        else state[k] = v;
+      });
+      if (state.pipes.supply.di_mm !== state.pipe_di_mm) state.pipe_di_mm = state.pipes.supply.di_mm;
+      const splits = (live.find(([k]) => k === 'boilers') || [])[1];
+      setBoilerCount(state.n_boilers || 2, splits && splits.map(b => b.split));
     }
 
-    setBoilerCount(state.n_boilers || 2);
-    if (state.condenser_type === 'air') {
-      const condTitle = document.getElementById('lbl_cond_title');
-      if (condTitle) condTitle.textContent = '💨 KONDENSER (ACC)';
+    // ---- Two-way link with the app (Streamlit component protocol) ----
+    function ownState() {
+      const out = {};
+      Object.entries(Object.getOwnPropertyDescriptors(state)).forEach(([k, d]) => {
+        if (!d.get && !['selected_eq', 'selected_pipe_tab'].includes(k)) out[k] = d.value;
+      });
+      return out;
     }
 
-    // Immediately calculate and sync active equipment inspector
-    selectEquipment(state.selected_eq);
-    recalculate();
+    // Everything the user can edit here; values this page computes or repeats are left out
+    function liveSnapshot() {
+      const { T_cp_in, pipe_di_mm, pipe_length_m, pipe_roughness_mm, flue_gas_k, pipes, ...out } = ownState();
+      Object.entries(pipes).forEach(([k, v]) => { out['pipes.' + k] = v; });
+      if (!state.flue_gas_is_manual) ['flue_gas_cp', 'flue_gas_rho', 'flue_gas_mu'].forEach(k => delete out[k]);
+      ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'].forEach(k => { if (!state.oil_manual.includes(k)) delete out[k]; });
+      return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, JSON.stringify(v)]));
+    }
+
+    function liveDelta() {
+      return Object.entries(liveSnapshot()).filter(([k, v]) => v !== liveLink.known[k]);
+    }
+
+    const toStreamlit = (type, extra) => window.parent.postMessage({ isStreamlitMessage: true, type: 'streamlit:' + type, ...extra }, '*');
+
+    // Wait until a slider comes to rest, then send every edit the app has not confirmed yet
+    function queueLiveEdit() {
+      if (!liveLink.enabled || liveLink.applying) return;
+      clearTimeout(liveLink.timer);
+      liveLink.timer = setTimeout(() => {
+        const delta = liveDelta();
+        if (delta.length) {
+          delta.forEach(([k, v]) => { liveLink.known[k] = v; liveLink.unconfirmed[k] = JSON.parse(v); });
+          liveLink.lastId = `${liveLink.session}-${++liveLink.seq}`;
+          toStreamlit('setComponentValue', { dataType: 'json', value: { id: liveLink.lastId, edits: liveLink.unconfirmed } });
+        }
+        applyFromApp();
+      }, 400);
+    }
+
+    // Take over the app's values, unless the user has edits the app has not seen
+    function applyFromApp() {
+      const args = liveLink.args;
+      if (!args) return;
+      if (args.ack === liveLink.lastId && Object.keys(liveLink.unconfirmed).length) {
+        liveLink.unconfirmed = {};
+        liveLink.applied = ' '; // take the app's values once more: it may have limited or refused an edit
+      }
+      if (Object.keys(liveLink.unconfirmed).length || (liveLink.applied && liveDelta().length)) return;
+      const json = JSON.stringify(args.data);
+      if (json === liveLink.applied) return;
+      liveLink.applied = json;
+      liveLink.applying = true;
+      try { applyInitData(args.data); } finally { liveLink.applying = false; }
+      liveLink.known = liveSnapshot();
+    }
+
+    // Refresh the inspector; while the user is in one of its fields, update the others in place
+    function refreshInspector() {
+      const focused = document.activeElement;
+      if (!liveLink.applying || !focused || !focused.matches('#insp_controls input')) {
+        selectEquipment(state.selected_eq);
+        return;
+      }
+      syncInspectorInputs(focused.id.replace(/^(num|rng)_/, ''));
+      focused.addEventListener('blur', () => syncInspectorInputs(null), { once: true });
+    }
+
+    function syncInspectorInputs(skipKey) {
+      document.querySelectorAll('#insp_controls input[id]').forEach(el => {
+        const key = el.id.replace(/^(num|rng)_/, '');
+        if (key === skipKey) return;
+        const b = key.match(/^b([1-5])_(.+)$/);
+        const p = key.match(/^pipe_([a-z_]+)_(di_mm|length_m|roughness_mm)$/);
+        const boiler = b && state.boilers[b[1] - 1];
+        const value = b ? (b[2] === 'm_oil' ? +(boiler.split * state.m_oil).toFixed(1) : boiler[b[2]])
+          : p ? state.pipes[p[1]][p[2]] : state[key];
+        if (typeof value === 'number') el.value = el.dataset.pct === 'true' ? Math.round(value * 100) : value;
+      });
+    }
+
+    applyInitData(initData || {});
+    liveLink.known = liveSnapshot();
+    if (liveLink.enabled) {
+      window.addEventListener('message', (e) => {
+        if (e.source !== window.parent || !e.data || e.data.type !== 'streamlit:render') return;
+        liveLink.args = e.data.args;
+        applyFromApp();
+      });
+      toStreamlit('componentReady', { apiVersion: 1 });
+      toStreamlit('setFrameHeight', { height: 890 });
+    }
 
     window.exportSimulationJSON = function() {
       const exportData = {
@@ -3846,6 +3985,7 @@ def get_orc_schematic_html(initial_data: dict | None = None) -> str:
         "__INIT_DATA_PLACEHOLDER__",
         json.dumps(initial_data or {}).replace("</", "<\\/"),
     )
+    res_html = res_html.replace("__LIVE_LINK__", "true" if live_link else "false")
     res_html = res_html.replace("__CONTAINER_3D_PLACEHOLDER__", get_orc_3d_plant_container_html())
     res_html = res_html.replace("__PLANT_3D_JS_PLACEHOLDER__", get_orc_3d_plant_js())
     return res_html

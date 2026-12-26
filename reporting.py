@@ -1430,8 +1430,9 @@ def export_calculation_excel(context: dict) -> bytes:
         for idx in range(1, max(2, n_b + 1)):
             r += 1
             is_active = idx <= n_b
-            split_pct = (100.0 / n_b) if is_active else 0.0
-            m_oil_i = (tot_m_oil / n_b) if is_active else 0.0
+            split_i = float(orc_data.get(f"split_{idx}", 1.0 / n_b)) if is_active else 0.0
+            split_pct = split_i * 100.0
+            m_oil_i = tot_m_oil * split_i
             m_flue_i = float(orc_data.get(f"m_flue_{idx}", orc_data.get("m_flue", 28.5)) or 28.5) if is_active else 0.0
             t_flue_i = (
                 float(orc_data.get(f"t_flue_in_{idx}", orc_data.get("T_flue_in", 340.0)) or 340.0) if is_active else 0.0
