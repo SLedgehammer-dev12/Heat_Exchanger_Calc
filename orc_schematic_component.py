@@ -2954,7 +2954,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         dp_sh_bar: dp_sh_bar,
         dp_ph_bar: dp_ph_bar,
         dp_fit_bar: dp_fit_bar,
-        m_bypass: m_bypass,
         oil: oil,
         v_oil: v_oil,
         re_oil: re_oil,
