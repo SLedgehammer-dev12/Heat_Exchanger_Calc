@@ -362,3 +362,39 @@ def test_clicked_oil_line_shows_the_live_oil_in_it():
     bars = [before[eq][i]["bar"] for eq, i in path] + [before["pipe_return"][1]["bar"]]
     assert bars == sorted(bars, reverse=True)
     assert all("NaN" not in t and "undefined" not in t and "Özgül ısı" in t for t in tables)
+
+
+def test_display_units_change_the_screen_not_the_plant():
+    out = run_page("""
+    selectEquipment = () => {};
+    applyInitData({});
+    const plant = () => { const r = solvePlant(state, solveDesignPoint()); return [r.w_turb_kw, r.t_oil_sup, r.dp_bar]; };
+    const before = plant(), saved = JSON.stringify(liveSnapshot());
+    setUnit('t', '°F'); setUnit('p', 'psi'); setUnit('m', 't/h'); setUnit('m', 'yok');
+    const same = JSON.stringify(plant()) === JSON.stringify(before) && JSON.stringify(liveSnapshot()) === saved;
+    const text = [uT(100, 0), uDT(10, 0), uP(1, 2), uM(10, 1)];
+    makeParamControl('m_oil', 'x', 10, 80, 1, 32, 'kg/s');
+    makeParamControl('T_air_in', 'x', 10, 45, 1, 25, '°C');
+    makeParamControl('st_pinch_min_target', 'x', 2, 30, 0.5, 5, 'Δ°C');
+    makeParamControl('oil_rho', 'x', 700, 1100, 1, 900, 'kg/m³');
+    onParamInput('m_oil', '144', 'num'); onParamInput('T_air_in', '86', 'slider');
+    onParamInput('st_pinch_min_target', '18', 'num');
+    onParamInput('b1_m_oil', '72', 'direct_flow');
+    const typed = [state.m_oil, state.T_air_in, state.st_pinch_min_target, state.boilers[0].split];
+    // Every slider step in every unit comes back as the round base value
+    const drift = [];
+    Object.entries({ t: ['°C', 180, 1], p: ['bar', 0.1, 0.05], m: ['kg/s', 4, 0.5] }).forEach(([kind, [base, min, step]]) =>
+      Object.keys(UNIT_SETS[kind]).forEach(u => { units[kind] = u;
+        for (let i = 0; i < 100; i++) { const v = min + i * step; if (Math.abs(fromShown(toShown(v, base), base) - v) > 1e-6) drift.push([u, v]); } }));
+    console.log(JSON.stringify({ same, text, typed, drift }));
+    """)
+    assert out["same"]
+    assert out["text"] == ["212 °F", "18 °F", "14.5 psi", "36.0 t/h"]
+    assert out["typed"] == pytest.approx([40, 30, 10, 0.5])
+    assert out["drift"] == []
+
+
+def test_no_fixed_unit_text_left_in_live_values():
+    """Ekrana yazılan sayılar birim yardımcılarından geçmeli; elle yazılmış birim seçimi izlemez."""
+    for source in (get_orc_schematic_html(), get_orc_3d_plant_js()):
+        assert re.findall(r"(?:\}|toFixed\(\d\) \+ ') ?(?:°C|kg/s|bar)\b", source) == []

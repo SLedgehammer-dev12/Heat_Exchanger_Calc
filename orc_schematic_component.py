@@ -407,6 +407,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     .oil-note { margin: 6px 0 0 0; font-size: 11px; color: #475569; line-height: 1.4; }
     .flow-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 8px 0; font-size: 12px; color: #475569; }
     .flow-bar button { font: inherit; font-weight: 600; padding: 2px 10px; border: 1px solid #94a3b8; border-radius: 12px; background: #ffffff; color: #0f172a; cursor: pointer; }
+    .flow-bar select { font: inherit; padding: 2px 6px; border: 1px solid #94a3b8; border-radius: 5px; background: #ffffff; color: #0f172a; cursor: pointer; }
     .flow-chip::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 50%; background: var(--fluid); }
     .flow-chip[aria-pressed="false"] { background: #e2e8f0; color: #475569; text-decoration: line-through; }
     .flow-chip[aria-pressed="false"]::before { background: transparent; box-shadow: inset 0 0 0 2px var(--fluid); }
@@ -917,6 +918,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <option value="design">Tasarım noktası</option>
         </select>
         <button type="button" id="btn_change_clear" onclick="clearChange()">Temizle</button>
+      </div>
+      <div class="flow-bar" role="group" aria-label="Birimler">
+        <span>Birimler:</span>
+        <label>Sıcaklık <select id="sel_unit_t" onchange="setUnit('t', this.value)"></select></label>
+        <label>Basınç <select id="sel_unit_p" onchange="setUnit('p', this.value)"></select></label>
+        <label>Debi <select id="sel_unit_m" onchange="setUnit('m', this.value)"></select></label>
       </div>
       <div class="flow-bar" role="group" aria-label="Gösterilen akışlar">
         <span>Akışlar:</span>
@@ -1766,6 +1773,51 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return orcFluidTsat(p_bar, 'Cyclopentane');
     }
 
+    // ---- Units on screen. State, solver and saved files always stay in °C, bar and kg/s ----
+    const UNIT_SETS = { // shown = value * factor + offset
+      t: { '°C': [1, 0], '°F': [1.8, 32], 'K': [1, 273.15] },
+      p: { 'bar': [1, 0], 'kPa': [100, 0], 'MPa': [0.1, 0], 'psi': [14.503774, 0], 'kg/cm²': [1.0197162, 0] },
+      m: { 'kg/s': [1, 0], 'kg/h': [3600, 0], 't/h': [3.6, 0], 'lb/s': [2.2046226, 0] }
+    };
+    const UNIT_KIND = { '°C': 't', 'Δ°C': 't', 'bar': 'p', 'kg/s': 'm' }; // Δ°C is a temperature difference: no offset
+    const units = { t: '°C', p: 'bar', m: 'kg/s' };
+    try { // a preference of this browser, not part of the plant
+      const saved = JSON.parse(localStorage.getItem('orc_units') || '{}');
+      Object.keys(units).forEach(kind => { if (UNIT_SETS[kind][saved[kind]]) units[kind] = saved[kind]; });
+    } catch (e) { /* storage blocked: the choice lasts until the page closes */ }
+
+    function unitInfo(base) {
+      const kind = UNIT_KIND[base];
+      if (!kind) return { k: 1, offset: 0, name: base };
+      const [k, offset] = UNIT_SETS[kind][units[kind]];
+      return { k, offset: base === 'Δ°C' ? 0 : offset, name: units[kind] };
+    }
+    const uName = base => unitInfo(base).name;
+    const toShown = (v, base) => { const u = unitInfo(base); return v * u.k + u.offset; };
+    const fromShown = (v, base) => { const u = unitInfo(base); return u.k === 1 && !u.offset ? v : +((v - u.offset) / u.k).toFixed(6); };
+    // Same precision as in the base unit: 0.35 bar is 35 kPa, 32.0 kg/s is 115200 kg/h
+    const uNum = (v, digits, base) => toShown(v, base).toFixed(Math.max(0, digits - Math.floor(Math.log10(unitInfo(base).k) + 0.3)));
+    const uT = (v, digits) => `${uNum(v, digits, '°C')} ${uName('°C')}`;
+    const uDT = (v, digits) => `${uNum(v, digits, 'Δ°C')} ${uName('Δ°C')}`;
+    const uP = (v, digits) => `${uNum(v, digits, 'bar')} ${uName('bar')}`;
+    const uM = (v, digits) => `${uNum(v, digits, 'kg/s')} ${uName('kg/s')}`;
+
+    function setUnit(kind, name) {
+      if (!UNIT_SETS[kind][name]) return;
+      units[kind] = name;
+      try { localStorage.setItem('orc_units', JSON.stringify(units)); } catch (e) { /* see above */ }
+      selectEquipment(state.selected_eq);
+      recalculate();
+      renderChange(false);
+    }
+
+    function fillUnitSelects() {
+      Object.entries(UNIT_SETS).forEach(([kind, set]) => {
+        const sel = document.getElementById('sel_unit_' + kind);
+        if (sel) sel.innerHTML = Object.keys(set).map(u => `<option value="${u}" ${units[kind] === u ? 'selected' : ''}>${u}</option>`).join('');
+      });
+    }
+
     // Oil properties at a temperature. A listed oil always follows its table; only an oil without one uses typed values
     function oilProps(tempC, s = state) {
       const out = { t: tempC, rho: s.oil_rho || 880.0, cp: s.oil_cp || 2300.0, mu: s.oil_mu || 0.00085, k: s.oil_k || 0.115 };
@@ -1834,9 +1886,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <caption>Bu hattaki yağ, canlı (${state.oil_fluid_sel})</caption>
           <thead><tr><th scope="col"></th>${PIPE_OILS[eq].map(x => `<th scope="col">${x[1]}</th>`).join('')}</tr></thead>
           <tbody>
-            ${row('Sıcaklık, °C', o => o.t.toFixed(1))}
-            ${row('Basınç, bar', o => o.bar.toFixed(2))}
-            ${row('Debi, kg/s', o => o.m.toFixed(1))}
+            ${row(`Sıcaklık, ${uName('°C')}`, o => uNum(o.t, 1, '°C'))}
+            ${row(`Basınç, ${uName('bar')}`, o => uNum(o.bar, 2, 'bar'))}
+            ${row(`Debi, ${uName('kg/s')}`, o => uNum(o.m, 1, 'kg/s'))}
             ${row('Yoğunluk, kg/m³', o => o.rho.toFixed(0))}
             ${row('Özgül ısı, J/kgK', o => o.cp.toFixed(0))}
             ${row('Viskozite, mPa·s', o => (o.mu * 1000).toFixed(2))}
@@ -1849,7 +1901,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // Where and at what temperature the locked oil fields are read
     function oilLiveNote() {
       const t = window.latestCalcResult ? window.latestCalcResult.operating_point.T_oil_return_C : 250.0;
-      return OIL_TABLES[state.oil_fluid_sel] ? `🔒 Canlı değerler: pompa girişindeki yağ, ${t.toFixed(1)} °C` : '';
+      return OIL_TABLES[state.oil_fluid_sel] ? `🔒 Canlı değerler: pompa girişindeki yağ, ${uT(t, 1)}` : '';
     }
 
     function refreshOilFields() {
@@ -2033,7 +2085,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const rngEl = document.getElementById(`rng_b${i+1}_split`);
         if (rngEl) rngEl.value = Math.round(eqSplit * 100);
         const flowEl = document.getElementById(`num_b${i+1}_m_oil`);
-        if (flowEl) flowEl.value = (eqSplit * state.m_oil).toFixed(1);
+        if (flowEl) flowEl.value = uNum(eqSplit * state.m_oil, 1, 'kg/s');
       }
       recalculate();
       if (state.selected_eq && state.selected_eq.startsWith('boiler')) {
@@ -2699,9 +2751,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const p = k.match(/^pipe_(supply|boiler_inlet|bypass|return_line)_/);
       const known = b ? { label: `WHRU-${b[1]} ${BOILER_INPUTS[b[2]][0]}`, unit: BOILER_INPUTS[b[2]][1], isPct: BOILER_INPUTS[b[2]][2] } : inputInfo[k];
       const { label, unit, isPct } = known || { label: 'Ayar değişikliği' };
-      const show = v => typeof v === 'number' ? String(+(isPct ? v * 100.0 : v).toPrecision(4)) : null;
+      const show = v => typeof v === 'number' ? String(+(isPct ? v * 100.0 : toShown(v, unit)).toPrecision(4)) : null;
       const from = show(before[k]), to = show(after[k]);
-      return (p ? state.pipes[p[1]].name + ', ' : '') + label + (known && from !== null && to !== null ? ` ${from} → ${to} ${unit || ''}`.trimEnd() : '')
+      return (p ? state.pipes[p[1]].name + ', ' : '') + label + (known && from !== null && to !== null ? ` ${from} → ${to} ${uName(unit || '')}`.trimEnd() : '')
         + (keys.length > 1 ? ` ve ${keys.length - 1} ayar daha` : '');
     }
 
@@ -2745,8 +2797,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const changes = !before ? [] : CHANGE_POINTS.map((p, i) => {
         const a = before.values[i], b = now.values[i];
         if (a === null || b === null || a.toFixed(p.digits) === b.toFixed(p.digits)) return null;
-        const d = +b.toFixed(p.digits) - +a.toFixed(p.digits);
-        return { ...p, from: a.toFixed(p.digits), to: b.toFixed(p.digits), delta: `${d > 0 ? '▲ +' : '▼ −'}${Math.abs(d).toFixed(p.digits)}` };
+        const from = uNum(a, p.digits, p.unit), to = uNum(b, p.digits, p.unit);
+        if (from === to) return null; // too small to show in the chosen unit
+        const d = +to - +from;
+        return { ...p, unit: uName(p.unit), from, to, delta: `${d > 0 ? '▲ +' : '▼ −'}${Math.abs(d).toFixed((to.split('.')[1] || '').length)}` };
       }).filter(Boolean);
 
       let step = 0;
@@ -2808,7 +2862,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       if (balanceEl) {
         const overPressure = p_evap > 1.2 * state.P_evap_bar; // vessels are rated for 1.2 x the design pressure
         balanceEl.textContent = converged
-          ? `🔁 Denge: ${passes} tur, enerji farkı ${Math.abs(balance_kw).toFixed(2)} kW` + (overPressure ? ` | ⚠️ Buhar basıncı ${p_evap.toFixed(1)} bar, tasarımın üstünde` : '')
+          ? `🔁 Denge: ${passes} tur, enerji farkı ${Math.abs(balance_kw).toFixed(2)} kW` + (overPressure ? ` | ⚠️ Buhar basıncı ${uP(p_evap, 1)}, tasarımın üstünde` : '')
             + (design ? '' : ' | ⚠️ Tasarım noktasında buhar üretilmiyor: UA ve basınçlar sabit tutuldu')
           : `⚠️ Denge bulunamadı (${passes} tur, enerji farkı ${Math.abs(balance_kw).toFixed(0)} kW): sonuçlar geçici`;
         balanceEl.style.color = converged && !overPressure && design ? '' : '#b91c1c';
@@ -2820,18 +2874,18 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       if (oilTempEl) {
         const over = t_oil_limit !== undefined && t_oil_max > t_oil_limit;
         oilTempEl.style.display = over ? '' : 'none';
-        oilTempEl.textContent = over ? `⚠️ Yağ ${t_oil_max.toFixed(0)} °C, ${state.oil_fluid_sel} sınırı ${t_oil_limit.toFixed(0)} °C` : '';
+        oilTempEl.textContent = over ? `⚠️ Yağ ${uT(t_oil_max, 0)}, ${state.oil_fluid_sel} sınırı ${uT(t_oil_limit, 0)}` : '';
       }
 
       // Update Hydraulic Badge
       const hydEl = document.getElementById('badge_hydraulics');
       if (hydEl) {
         if (state.n_boilers === 1) {
-          hydEl.innerHTML = `⚖️ Hidrolik: Tek Hat (Kazan ΔP = ${max_dp.toFixed(2)} bar, Toplam = ${dp_bar.toFixed(2)} bar)`;
+          hydEl.innerHTML = `⚖️ Hidrolik: Tek Hat (Kazan ΔP = ${uP(max_dp, 2)}, Toplam = ${uP(dp_bar, 2)})`;
         } else if (dp_diff < 0.05) {
-          hydEl.innerHTML = `⚖️ Hidrolik: Dengeli ${state.n_boilers} Kazan (ΔP_kazan = ${max_dp.toFixed(2)} bar, Toplam = ${dp_bar.toFixed(2)} bar)`;
+          hydEl.innerHTML = `⚖️ Hidrolik: Dengeli ${state.n_boilers} Kazan (ΔP_kazan = ${uP(max_dp, 2)}, Toplam = ${uP(dp_bar, 2)})`;
         } else {
-          hydEl.innerHTML = `⚠️ Balans Farkı: <b>${dp_diff.toFixed(2)} bar</b> (Maks: ${max_dp.toFixed(2)}, Min: ${min_dp.toFixed(2)})`;
+          hydEl.innerHTML = `⚠️ Balans Farkı: <b>${uP(dp_diff, 2)}</b> (Maks: ${uNum(max_dp, 2, 'bar')}, Min: ${uNum(min_dp, 2, 'bar')})`;
         }
       }
 
@@ -2856,7 +2910,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       };
       const setBadge = (id, main, detail) => {
         const lines = document.querySelectorAll(`#${id} tspan`);
-        if (lines.length === 2) { lines[0].textContent = main; lines[1].textContent = detail; }
+        if (lines.length !== 2) return;
+        [main, detail].forEach((text, i) => {
+          lines[i].textContent = text;
+          lines[i].style.fontSize = '';
+          const box = lines[i].closest('g').querySelector('rect').width.baseVal.value;
+          const wide = lines[i].getComputedTextLength() / (box - 8); // long units such as kg/h get smaller text
+          if (wide > 1) lines[i].style.fontSize = `${parseFloat(getComputedStyle(lines[i]).fontSize) / wide}px`;
+        });
       };
 
       // Update Top KPIs
@@ -2866,11 +2927,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       setTxt('kpi_w_net_sub', `Brüt: ${w_turb_kw.toFixed(0)} kW | İç Tüketim: ${w_parasitic_total_kw.toFixed(1)} kW`);
       setTxt('kpi_q_orc', (q_orc_total / 1000.0).toFixed(0) + ' kW');
       setTxt('kpi_q_orc_sub', m_cp_actual < state.m_cp - 0.05
-        ? `Buhar ${m_cp_actual.toFixed(1)} kg/s (tasarım ${state.m_cp.toFixed(1)})`
+        ? `Buhar ${uM(m_cp_actual, 1)} (tasarım ${uNum(state.m_cp, 1, 'kg/s')})`
         : 'Süperheater + Evaporatör');
       setTxt('kpi_plant_eff', '%' + plant_eff.toFixed(1));
       setTxt('kpi_bypass', (state.bypass_ratio === 0) ? '%0 (Kapalı)' : '%' + (state.bypass_ratio * 100).toFixed(0));
-      setTxt('kpi_bypass_flow', m_bypass.toFixed(1) + ' kg/s yağı by-pass');
+      setTxt('kpi_bypass_flow', uM(m_bypass, 1) + ' yağı by-pass');
 
       // Update Power & Parasitic Consumption Balance Strip
       setTxt('pwr_w_turb', w_turb_kw.toFixed(0) + ' kW');
@@ -2887,7 +2948,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const pinchEl = document.getElementById('kpi_pinch');
       const pinchSub = document.getElementById('kpi_pinch_sub');
       if (pinchEl) {
-        pinchEl.textContent = delta_t_pinch.toFixed(1) + ' °C';
+        pinchEl.textContent = uDT(delta_t_pinch, 1);
         if (delta_t_pinch < 5.0) {
           pinchEl.style.color = '#dc2626';
           if (pinchSub) pinchSub.innerHTML = '⚠️ <span style="color:#dc2626; font-weight:700;">Pinch İhlali!</span>';
@@ -2904,9 +2965,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       for (let i = 1; i <= 5; i++) {
         setTxt(`lbl_boiler${i}_q`, `Q${i} = ${(boiler_q[i - 1] / 1000.0).toFixed(0)} kW`);
         if (state.boilers && state.boilers[i - 1]) {
-          setTxt(`txt_fg${i}_in`, `${state.boilers[i-1].T_flue_in.toFixed(0)} °C · ${state.boilers[i-1].m_flue.toFixed(1)} kg/s`);
+          setTxt(`txt_fg${i}_in`, `${uT(state.boilers[i-1].T_flue_in, 0)} · ${uM(state.boilers[i-1].m_flue, 1)}`);
         }
-        setTxt(`txt_fg${i}_out`, `Çıkış ${boiler_t_fg_out[i-1].toFixed(0)} °C`);
+        setTxt(`txt_fg${i}_out`, `Çıkış ${uT(boiler_t_fg_out[i-1], 0)}`);
       }
 
       // Equipment Labels
@@ -2921,9 +2982,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       // ================= DIRECT FLUID LINE BADGE UPDATES =================
       // Oil pressures along the loop: the assumed pump inlet pressure plus the losses still ahead of the oil
       const p_ret = OIL_PUMP_INLET_BAR + res_ret.dp_bar;
-      const p_oil_ret_bar = p_ret.toFixed(2);
-      const p_oil_mid_bar = (p_ret + dp_ph_bar).toFixed(2);
-      const p_oil_sup_bar = (p_ret + dp_hx_bar + res_supply.dp_bar).toFixed(2);
+      const p_oil_ret_bar = p_ret;
+      const p_oil_mid_bar = p_ret + dp_ph_bar;
+      const p_oil_sup_bar = p_ret + dp_hx_bar + res_supply.dp_bar;
 
       const t_cp_exh = (m_cp_actual > 0.05 && w_turb_kw > 0)
         ? Math.max(t_c_sat + 2.0, t_cp_sup - ((w_turb_mech_kw * 1000.0) / (m_cp_actual * cp_cp_vap)))
@@ -2933,22 +2994,22 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const oilName = state.oil_fluid_sel || 'Therminol 66';
       const orcName = state.orc_fluid_sel || 'Siklopentan';
 
-      const kgs = m => `${m.toFixed(1)} kg/s`;
-      setBadge('txt_oil_sup_fluid', `${t_oil_sup.toFixed(1)} °C · ${p_oil_sup_bar} bar`, `Kazan manifoldu · ${kgs(state.m_oil)}`);
-      setBadge('txt_sh_in_fluid', `${t_oil_sh_in_final.toFixed(1)} °C · ${kgs(m_active)}`, `SH girişi · kayıp ${delta_t_loss_final.toFixed(1)} °C`);
-      setBadge('txt_oil_mid_fluid', `${t_oil_sh_out.toFixed(1)} °C · ${p_oil_mid_bar} bar`, `Yağ, SH çıkışı · ${kgs(m_active)}`);
-      setBadge('txt_oil_ret_fluid', `${t_oil_ph_out.toFixed(1)} °C · ${p_oil_ret_bar} bar`, `Yağ, evap. çıkışı · ${kgs(m_active)}`);
-      setBadge('txt_oil_mixed_fluid', `${t_oil_ret_mixed.toFixed(1)} °C`, `Dönüş yağı · ${kgs(state.m_oil)}`);
-      setBadge('txt_cp_vap_fluid', `${t_sat.toFixed(1)} °C · ${p_evap.toFixed(1)} bar`, `Doymuş · ${kgs(m_cp_actual)}`);
-      setBadge('txt_cp_sup_fluid', `${t_cp_sup.toFixed(1)} °C · ${p_evap.toFixed(1)} bar`, `Kızgın buhar · ${kgs(m_cp_actual)}`);
-      setBadge('txt_cp_exh_fluid', `${t_cp_exh.toFixed(1)} °C · ${p_cond_actual.toFixed(1)} bar`, `Türbin egzozu · ${kgs(m_cp_actual)}`);
-      setBadge('txt_cp_liq_fluid', `${t_cp_liq_in.toFixed(1)} °C · ${p_evap.toFixed(1)} bar`, `Sıvı besleme · ${kgs(m_cp_actual)}`);
+      const kgs = m => uM(m, 1);
+      setBadge('txt_oil_sup_fluid', `${uT(t_oil_sup, 1)} · ${uP(p_oil_sup_bar, 2)}`, `Kazan manifoldu · ${kgs(state.m_oil)}`);
+      setBadge('txt_sh_in_fluid', `${uT(t_oil_sh_in_final, 1)} · ${kgs(m_active)}`, `SH girişi · kayıp ${uDT(delta_t_loss_final, 1)}`);
+      setBadge('txt_oil_mid_fluid', `${uT(t_oil_sh_out, 1)} · ${uP(p_oil_mid_bar, 2)}`, `Yağ, SH çıkışı · ${kgs(m_active)}`);
+      setBadge('txt_oil_ret_fluid', `${uT(t_oil_ph_out, 1)} · ${uP(p_oil_ret_bar, 2)}`, `Yağ, evap. çıkışı · ${kgs(m_active)}`);
+      setBadge('txt_oil_mixed_fluid', `${uT(t_oil_ret_mixed, 1)}`, `Dönüş yağı · ${kgs(state.m_oil)}`);
+      setBadge('txt_cp_vap_fluid', `${uT(t_sat, 1)} · ${uP(p_evap, 1)}`, `Doymuş · ${kgs(m_cp_actual)}`);
+      setBadge('txt_cp_sup_fluid', `${uT(t_cp_sup, 1)} · ${uP(p_evap, 1)}`, `Kızgın buhar · ${kgs(m_cp_actual)}`);
+      setBadge('txt_cp_exh_fluid', `${uT(t_cp_exh, 1)} · ${uP(p_cond_actual, 1)}`, `Türbin egzozu · ${kgs(m_cp_actual)}`);
+      setBadge('txt_cp_liq_fluid', `${uT(t_cp_liq_in, 1)} · ${uP(p_evap, 1)}`, `Sıvı besleme · ${kgs(m_cp_actual)}`);
       const condEl = document.getElementById('badge_condenser');
       if (condEl) {
         condEl.style.display = condInfeasible ? '' : 'none';
-        condEl.textContent = condInfeasible ? `⚠️ Kondenser çalışamaz: tasarım yoğuşması ${t_c_sat.toFixed(0)} °C, soğutucu girişi ${tCool.toFixed(0)} °C` : '';
+        condEl.textContent = condInfeasible ? `⚠️ Kondenser çalışamaz: tasarım yoğuşması ${uT(t_c_sat, 0)}, soğutucu girişi ${uT(tCool, 0)}` : '';
       }
-      setBadge('txt_cw_fluid', `${tCool.toFixed(0)} → ${(tCool + dtCool).toFixed(0)} °C`,
+      setBadge('txt_cw_fluid', `${uNum(tCool, 0, '°C')} → ${uT(tCool + dtCool, 0)}`,
         `${isAirCond ? 'Hava' : 'Su'} ${kgs(mCool)} · ${isAirCond ? 'fan' : 'pompa'} ${w_cond_parasitic_kw.toFixed(0)} kW`);
       setTxt('txt_pid_fluids', `Isı transfer yağı: ${oilName}   |   ORC akışkanı: ${orcName}`);
 
@@ -3064,7 +3125,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         },
         // Pressures shown on the line badges, for the pipe tooltips
         lines_bar: {
-          oil_sup: Number(p_oil_sup_bar), oil_sh_in: p_ret + dp_hx_bar, bypass: p_ret + dp_hx_bar, oil_mid: Number(p_oil_mid_bar), oil_ret: Number(p_oil_ret_bar),
+          oil_sup: p_oil_sup_bar, oil_sh_in: p_ret + dp_hx_bar, bypass: p_ret + dp_hx_bar, oil_mid: p_oil_mid_bar, oil_ret: p_oil_ret_bar,
           cp_vap: p_evap, cp_sup: p_evap, cp_exh: p_cond_actual, cp_cond: p_cond_actual, cp_liq: p_evap
         },
         pump_oil_bar: { in: OIL_PUMP_INLET_BAR, out: OIL_PUMP_INLET_BAR + dp_bar },
@@ -3117,8 +3178,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const dt_pinch_boiler = t_fg_out - data.t_oil_ret_mixed;
         const pinchSafe = dt_pinch_boiler >= 15.0;
         const pinchStatus = pinchSafe
-          ? `✅ Güvenli (${dt_pinch_boiler.toFixed(1)} °C)`
-          : `⚠️ DÜŞÜK PINCH (${dt_pinch_boiler.toFixed(1)} < 15 °C)`;
+          ? `✅ Güvenli (${uDT(dt_pinch_boiler, 1)})`
+          : `⚠️ DÜŞÜK PINCH (${uNum(dt_pinch_boiler, 1, 'Δ°C')} < ${uDT(15, 0)})`;
 
         title = `📊 WHRU-${bIdx + 1} Canlı Telemetri (${isLmtd ? 'LMTD' : 'ε-NTU'})`;
         badge = `${q_b.toFixed(0)} kW`;
@@ -3126,11 +3187,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Kazan Isıl Gücü (Q_kazan):', val: `${q_b.toFixed(0)} kW`, color: '#ea580c' },
           { label: 'Ana Çözücü Algoritması:', val: methodLabel, color: '#0f3a5d' },
           { label: 'Akış Tipi & U Modu:', val: `${(state.whru_flow_type || 'Çapraz').split(' ')[0]} / ${(state.whru_u_mode || 'Basit').split(' ')[0]}`, color: '#475569' },
-          { label: 'Baca Gazı Giriş / Çıkış:', val: `${state.boilers[bIdx].T_flue_in.toFixed(1)} °C ➔ ${t_fg_out.toFixed(1)} °C`, color: '#0f172a' },
-          { label: 'Kızgın Yağ Debisi (Pay):', val: `${m_oil_b.toFixed(1)} kg/s (%${splitPct})`, color: '#0284c7' },
-          { label: 'Yağ Döngüsü Sıcaklıkları:', val: `${data.t_oil_ret_mixed.toFixed(1)} °C ➔ ${data.boiler_t_oil_out[bIdx].toFixed(1)} °C`, color: '#0f172a' },
+          { label: 'Baca Gazı Giriş / Çıkış:', val: `${uT(state.boilers[bIdx].T_flue_in, 1)} ➔ ${uT(t_fg_out, 1)}`, color: '#0f172a' },
+          { label: 'Kızgın Yağ Debisi (Pay):', val: `${uM(m_oil_b, 1)} (%${splitPct})`, color: '#0284c7' },
+          { label: 'Yağ Döngüsü Sıcaklıkları:', val: `${uT(data.t_oil_ret_mixed, 1)} ➔ ${uT(data.boiler_t_oil_out[bIdx], 1)}`, color: '#0f172a' },
           { label: 'Kazan Pinch Farkı (ΔT_pinch):', val: pinchStatus, color: pinchSafe ? '#16a34a' : '#dc2626' },
-          { label: 'Hidrolik Direnç (ΔP):', val: `${dp_b.toFixed(2)} bar`, color: '#475569' }
+          { label: 'Hidrolik Direnç (ΔP):', val: `${uP(dp_b, 2)}`, color: '#475569' }
         ];
       } else if (eq === 'pipe_oil_mid') {
         hud.innerHTML = ''; // no pipe size of its own, so no friction figures
@@ -3145,15 +3206,15 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const velSafe = (v >= 1.2 && v <= 2.6);
         const velStatus = velSafe ? '✅ İdeal Hız' : (v < 1.0 ? '⚠️ Düşük / Çökelme' : '⚠️ Yüksek / Aşınma');
         title = `🔄 ${pObj.name} (${pObj.dn})`;
-        badge = `${(pRes ? pRes.dp_bar : 0).toFixed(3)} bar`;
+        badge = `${uP(pRes ? pRes.dp_bar : 0, 3)}`;
         rows = [
           { label: 'Nominal Çap / İç Çap:', val: `${pObj.dn} (Di = ${pObj.di_mm.toFixed(1)} mm)`, color: '#0f3a5d' },
           { label: 'Eşdeğer Hat Uzunluğu:', val: `${pObj.length_m.toFixed(1)} m`, color: '#0f172a' },
           { label: 'Akış Hızı (v):', val: `${v.toFixed(2)} m/s (${velStatus})`, color: velSafe ? '#16a34a' : '#d97706' },
           { label: 'Reynolds Sayısı (Re):', val: `${Math.round(pRes ? pRes.re : 0).toLocaleString('en-US')}`, color: '#0f172a' },
           { label: 'Darcy Sürtünme Faktörü (f):', val: `${(pRes ? pRes.f : 0.02).toFixed(4)}`, color: '#475569' },
-          { label: 'Segment Basınç Kaybı (ΔP):', val: `${(pRes ? pRes.dp_bar : 0).toFixed(3)} bar`, color: '#ea580c' },
-          { label: 'Toplam Hatlar Kaybı (ΣΔP_hat):', val: `${data.dp_pipes_sum_bar.toFixed(3)} bar`, color: '#0284c7' }
+          { label: 'Segment Basınç Kaybı (ΔP):', val: `${uP(pRes ? pRes.dp_bar : 0, 3)}`, color: '#ea580c' },
+          { label: 'Toplam Hatlar Kaybı (ΣΔP_hat):', val: `${uP(data.dp_pipes_sum_bar, 3)}`, color: '#0284c7' }
         ];
       } else if (eq === 'valve') {
         const isBypassActive = state.bypass_ratio > 0.01;
@@ -3161,10 +3222,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         title = '🔀 By-Pass Hattı Hidrolik Dengesi';
         badge = isFullBypass ? '🔴 Tam By-Pass' : (isBypassActive ? `🟡 %${Math.round(state.bypass_ratio * 100)} By-Pass` : '🟢 Tam Kapalı');
         rows = [
-          { label: 'Eşanjörlere Giden Aktif Debi:', val: `${data.m_active.toFixed(1)} kg/s (%${Math.round((1 - state.bypass_ratio) * 100)})`, color: '#16a34a' },
-          { label: 'By-Pass Edilen Yağ Debisi:', val: `${data.m_bypass.toFixed(1)} kg/s (%${Math.round(state.bypass_ratio * 100)})`, color: isBypassActive ? '#ea580c' : '#64748b' },
-          { label: 'Kızgın Yağ Dağıtım Sıcaklığı:', val: `${data.t_oil_sup.toFixed(1)} °C`, color: '#0f172a' },
-          { label: 'Dönüş Karışım Sıcaklığı:', val: `${data.t_oil_ret_mixed.toFixed(1)} °C`, color: '#0f172a' },
+          { label: 'Eşanjörlere Giden Aktif Debi:', val: `${uM(data.m_active, 1)} (%${Math.round((1 - state.bypass_ratio) * 100)})`, color: '#16a34a' },
+          { label: 'By-Pass Edilen Yağ Debisi:', val: `${uM(data.m_bypass, 1)} (%${Math.round(state.bypass_ratio * 100)})`, color: isBypassActive ? '#ea580c' : '#64748b' },
+          { label: 'Kızgın Yağ Dağıtım Sıcaklığı:', val: `${uT(data.t_oil_sup, 1)}`, color: '#0f172a' },
+          { label: 'Dönüş Karışım Sıcaklığı:', val: `${uT(data.t_oil_ret_mixed, 1)}`, color: '#0f172a' },
           { label: 'ORC Eşanjör Isı Transferi:', val: `${data.q_orc_total.toFixed(0)} kW`, color: '#0284c7' }
         ];
       } else if (eq === 'superheater') {
@@ -3181,11 +3242,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
         rows = [
           { label: 'Kızdırıcı Isıl Gücü (Q_sh):', val: `${data.q_sh.toFixed(0)} kW`, color: '#ea580c' },
-          { label: 'Yağ Giriş / Çıkış:', val: `${data.t_oil_sh_in.toFixed(1)} °C ➔ ${data.t_oil_sh_out.toFixed(1)} °C`, color: '#0f172a' },
-          { label: 'ORC Akışkan Doyma / Aşırı Kızdırma:', val: `${data.t_sat.toFixed(1)} °C ➔ ${data.t_cp_sup.toFixed(1)} °C`, color: '#0284c7' },
-          { label: 'Aşırı Kızdırma Farkı (ΔT_sup):', val: `${dt_sup.toFixed(1)} K ${dt_sup < 5.0 ? '⚠️ Düşük' : '✅ Kuru Buhar'}`, color: dt_sup < 5.0 ? '#dc2626' : '#16a34a' },
-          { label: 'ASME UG-27 Cidar Kalınlığı (t_min):', val: `${t_min_sh.toFixed(1)} mm (P_des=${p_des_sh.toFixed(1)} bar, CA=${ca_mm}mm)`, color: '#0f3a5d' },
-          { label: 'Aktif Yağ Debisi:', val: `${data.m_active.toFixed(1)} kg/s`, color: '#475569' }
+          { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_in, 1)} ➔ ${uT(data.t_oil_sh_out, 1)}`, color: '#0f172a' },
+          { label: 'ORC Akışkan Doyma / Aşırı Kızdırma:', val: `${uT(data.t_sat, 1)} ➔ ${uT(data.t_cp_sup, 1)}`, color: '#0284c7' },
+          { label: 'Aşırı Kızdırma Farkı (ΔT_sup):', val: `${uDT(dt_sup, 1)} ${dt_sup < 5.0 ? '⚠️ Düşük' : '✅ Kuru Buhar'}`, color: dt_sup < 5.0 ? '#dc2626' : '#16a34a' },
+          { label: 'ASME UG-27 Cidar Kalınlığı (t_min):', val: `${t_min_sh.toFixed(1)} mm (P_des=${uP(p_des_sh, 1)}, CA=${ca_mm}mm)`, color: '#0f3a5d' },
+          { label: 'Aktif Yağ Debisi:', val: `${uM(data.m_active, 1)}`, color: '#475569' }
         ];
       } else if (eq === 'preheater') {
         title = `💧 Kettle Reboiler (${(state.st_tema_type || 'K').split(' ')[0]}) & Evap`;
@@ -3201,11 +3262,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Buharlaştırıcı Isıl Gücü (Q_ph):', val: `${data.q_ph.toFixed(0)} kW`, color: '#ea580c' },
           { label: 'TEMA Tipi & Buhar Kubbesi:', val: `${(state.st_tema_type || 'K').split(' ')[0]} | Kubbe Çap Oranı: ${state.st_kettle_dome_ratio.toFixed(2)}`, color: '#0f3a5d' },
           { label: 'Demister (Damla Tutucu):', val: `${(state.st_demister_type || 'SS316').split(' ')[0]}`, color: '#475569' },
-          { label: 'Yağ Giriş / Çıkış:', val: `${data.t_oil_sh_out.toFixed(1)} °C ➔ ${data.t_oil_ph_out.toFixed(1)} °C`, color: '#0f172a' },
-          { label: 'Doyma Sıcaklığı (T_sat):', val: `${data.t_sat.toFixed(1)} °C (${data.p_evap.toFixed(1)} bar)`, color: '#0284c7' },
-          { label: 'Pinch Yaklaşımı (ΔT_pinch):', val: `${data.delta_t_pinch.toFixed(1)} °C (Hedef: ≥${targetPinch.toFixed(1)} °C) ${pinchTargetMet ? '✅ Sağlandı' : '⚠️ PINCH İHLALİ'}`, color: pinchTargetMet ? '#16a34a' : '#dc2626' },
-          { label: 'ASME UG-27 Kettle Gövde (t_min):', val: `${t_min_ph.toFixed(1)} mm (Kubbe R=${r_ph_mm}mm, P_des=${p_des_ph.toFixed(1)} bar)`, color: '#0f3a5d' },
-          { label: 'ORC Buharlaşma Debisi:', val: `${data.m_cp_actual.toFixed(2)} kg/s`, color: '#0891b2' },
+          { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_out, 1)} ➔ ${uT(data.t_oil_ph_out, 1)}`, color: '#0f172a' },
+          { label: 'Doyma Sıcaklığı (T_sat):', val: `${uT(data.t_sat, 1)} (${uP(data.p_evap, 1)})`, color: '#0284c7' },
+          { label: 'Pinch Yaklaşımı (ΔT_pinch):', val: `${uDT(data.delta_t_pinch, 1)} (Hedef: ≥${uDT(targetPinch, 1)}) ${pinchTargetMet ? '✅ Sağlandı' : '⚠️ PINCH İHLALİ'}`, color: pinchTargetMet ? '#16a34a' : '#dc2626' },
+          { label: 'ASME UG-27 Kettle Gövde (t_min):', val: `${t_min_ph.toFixed(1)} mm (Kubbe R=${r_ph_mm}mm, P_des=${uP(p_des_ph, 1)})`, color: '#0f3a5d' },
+          { label: 'ORC Buharlaşma Debisi:', val: `${uM(data.m_cp_actual, 2)}`, color: '#0891b2' },
           { label: 'Şaşırtma (Baffle Cut / Pitch):', val: `%${state.st_baffle_cut.toFixed(0)} / ${state.st_baffle_pitch.toFixed(0)} mm`, color: '#64748b' }
         ];
       } else if (eq === 'condenser') {
@@ -3216,10 +3277,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         badge = `${data.q_cond.toFixed(0)} kW`;
         rows = [
           { label: 'Atılan Isı Yükü (Q_cond):', val: `${data.q_cond.toFixed(0)} kW`, color: '#0284c7' },
-          { label: 'Yoğuşma Sıcaklığı / Basıncı:', val: `${data.t_c_sat.toFixed(1)} °C (${data.p_cond_actual.toFixed(2)} bar)`, color: '#0f172a' },
-          { label: 'Sıvı Kondensat Çıkış Sıcaklığı:', val: `${data.t_cp_liq_in.toFixed(1)} °C`, color: '#0f172a' },
-          { label: 'Aşırı Soğutma (Subcooling):', val: `${subcool.toFixed(1)} K ✅ Güvenli`, color: '#16a34a' },
-          { label: 'Giriş Sıcaklık Farkı (ITD):', val: `${itd.toFixed(1)} K ${itd < 10.0 ? '⚠️ Düşük ITD' : '✅ Normal'}`, color: itd < 10.0 ? '#dc2626' : '#16a34a' },
+          { label: 'Yoğuşma Sıcaklığı / Basıncı:', val: `${uT(data.t_c_sat, 1)} (${uP(data.p_cond_actual, 2)})`, color: '#0f172a' },
+          { label: 'Sıvı Kondensat Çıkış Sıcaklığı:', val: `${uT(data.t_cp_liq_in, 1)}`, color: '#0f172a' },
+          { label: 'Aşırı Soğutma (Subcooling):', val: `${uDT(subcool, 1)} ✅ Güvenli`, color: '#16a34a' },
+          { label: 'Giriş Sıcaklık Farkı (ITD):', val: `${uDT(itd, 1)} ${itd < 10.0 ? '⚠️ Düşük ITD' : '✅ Normal'}`, color: itd < 10.0 ? '#dc2626' : '#16a34a' },
           { label: 'Kondenser Parazitik Güç:', val: `${data.w_cond_parasitic_kw.toFixed(1)} kW`, color: '#64748b' }
         ];
 
@@ -3248,8 +3309,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         badge = `${data.w_cp_pump_kw.toFixed(1)} kW`;
         rows = [
           { label: 'Sıvı Basma Gücü (W_besleme):', val: `${data.w_cp_pump_kw.toFixed(1)} kW`, color: '#7c3aed' },
-          { label: 'Basınç Yükseltme (ΔP):', val: `${data.p_cond_actual.toFixed(2)} ➔ ${data.p_evap.toFixed(1)} bar`, color: '#0f172a' },
-          { label: 'Sıvı Kütlesel Debisi:', val: `${data.m_cp_actual.toFixed(2)} kg/s`, color: '#0284c7' },
+          { label: 'Basınç Yükseltme (ΔP):', val: `${uNum(data.p_cond_actual, 2, 'bar')} ➔ ${uP(data.p_evap, 1)}`, color: '#0f172a' },
+          { label: 'Sıvı Kütlesel Debisi:', val: `${uM(data.m_cp_actual, 2)}`, color: '#0284c7' },
           { label: 'Kavitasyon Güvenlik Payı (NPSH):', val: `${margin.toFixed(2)} m ${cavSafe ? '✅ Güvenli' : '⚠️ KAVİTASYON RİSKİ'}`, color: cavSafe ? '#16a34a' : '#dc2626' },
           { label: 'Hotwell Emiş Yüksekliği (z_hw):', val: `${state.z_hw.toFixed(1)} m`, color: '#475569' }
         ];
@@ -3262,7 +3323,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Basınç Oranı (PR):', val: `${data.pr.toFixed(2)} (P_in=${data.p_evap.toFixed(1)} / P_exh=${data.p_cond_actual.toFixed(2)})`, color: '#0f172a' },
           { label: 'Brüt Mekanik Güç (W_mech):', val: `${data.w_turb_mech_kw.toFixed(0)} kW (η_is = %${Math.round((state.turb_eta_is || 0.85)*100)})`, color: '#16a34a' },
           { label: 'Jeneratör Elektrik Gücü (W_el):', val: `${data.w_turb_kw.toFixed(0)} kW (η_gen = %${Math.round((state.turb_eta_gen || 0.96)*100)})`, color: '#0284c7' },
-          { label: 'Giriş / Egzoz Sıcaklığı:', val: `${data.t_cp_sup.toFixed(1)} °C ➔ ${data.t_cp_exh.toFixed(1)} °C`, color: '#0f172a' },
+          { label: 'Giriş / Egzoz Sıcaklığı:', val: `${uT(data.t_cp_sup, 1)} ➔ ${uT(data.t_cp_exh, 1)}`, color: '#0f172a' },
           { label: 'Kuru Buhar / Aşınma Durumu:', val: isDry ? '✅ Kuru Genleşme (Sıfır Aşınma)' : '⚠️ Sıvı Yoğuşma Riski', color: isDry ? '#16a34a' : '#dc2626' }
         ];
       } else if (eq === 'pump') {
@@ -3273,9 +3334,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         badge = `${data.w_pump_kw.toFixed(1)} kW`;
         rows = [
           { label: 'Pompa Tüketimi (W_pompa):', val: `${data.w_pump_kw.toFixed(1)} kW`, color: '#ea580c' },
-          { label: 'Pompa Girişindeki Yağ:', val: `${data.oil.cold.t.toFixed(1)} °C, ρ=${data.oil.cold.rho.toFixed(0)} kg/m³, μ=${(data.oil.cold.mu * 1000).toFixed(2)} mPa·s`, color: '#0f3a5d' },
-          { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${data.dp_bar.toFixed(3)} bar`, color: '#0f172a' },
-          { label: 'Statik Kot Farkı (kapalı devre, toplama girmez):', val: `${data.dp_static_bar.toFixed(3)} bar (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#475569' }
+          { label: 'Pompa Girişindeki Yağ:', val: `${uT(data.oil.cold.t, 1)}, ρ=${data.oil.cold.rho.toFixed(0)} kg/m³, μ=${(data.oil.cold.mu * 1000).toFixed(2)} mPa·s`, color: '#0f3a5d' },
+          { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${uP(data.dp_bar, 3)}`, color: '#0f172a' },
+          { label: 'Statik Kot Farkı (kapalı devre, toplama girmez):', val: `${uP(data.dp_static_bar, 3)} (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#475569' }
         ];
         if (state.pump_motor_kw > 0) {
           const load = data.w_pump_kw / state.pump_motor_kw;
@@ -3325,11 +3386,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return `
         <table class="oil-table">
           <caption>Hat hat yağ özellikleri, basınç kaybı ve pompa gücündeki payı</caption>
-          <thead><tr><th scope="col">Bölüm</th><th scope="col">°C</th><th scope="col">kg/m³</th><th scope="col">mPa·s</th><th scope="col">m/s</th><th scope="col">bar</th><th scope="col">kW</th></tr></thead>
-          <tbody>${rows.map(x => `<tr><th scope="row">${x.name}</th><td>${x.T_C.toFixed(0)}</td><td>${x.rho.toFixed(0)}</td><td>${(x.mu * 1000).toFixed(2)}</td><td>${x.v === null ? '-' : x.v.toFixed(2)}</td><td>${x.dp_bar.toFixed(3)}</td><td>${x.W_kW.toFixed(2)}</td></tr>`).join('')}</tbody>
-          <tfoot><tr><th scope="row">Toplam</th><td colspan="4"></td><td>${total('dp_bar').toFixed(3)}</td><td>${total('W_kW').toFixed(2)}</td></tr></tfoot>
+          <thead><tr><th scope="col">Bölüm</th><th scope="col">${uName('°C')}</th><th scope="col">kg/m³</th><th scope="col">mPa·s</th><th scope="col">m/s</th><th scope="col">${uName('bar')}</th><th scope="col">kW</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><th scope="row">${x.name}</th><td>${uNum(x.T_C, 0, '°C')}</td><td>${x.rho.toFixed(0)}</td><td>${(x.mu * 1000).toFixed(2)}</td><td>${x.v === null ? '-' : x.v.toFixed(2)}</td><td>${uNum(x.dp_bar, 3, 'bar')}</td><td>${x.W_kW.toFixed(2)}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><th scope="row">Toplam</th><td colspan="4"></td><td>${uNum(total('dp_bar'), 3, 'bar')}</td><td>${total('W_kW').toFixed(2)}</td></tr></tfoot>
         </table>
-        <p class="oil-note">${d.dp_fit_bar > 0 ? '' : 'Vana, dirsek ve filtre kayıpları dahil değil, aşağıdaki alandan girilebilir. '}Şemadaki yağ basınçları pompa girişinde ${OIL_PUMP_INLET_BAR.toFixed(1)} bar kabulüyle hesaplanır.</p>`;
+        <p class="oil-note">${d.dp_fit_bar > 0 ? '' : 'Vana, dirsek ve filtre kayıpları dahil değil, aşağıdaki alandan girilebilir. '}Şemadaki yağ basınçları pompa girişinde ${uP(OIL_PUMP_INLET_BAR, 1)} kabulüyle hesaplanır.</p>`;
     }
 
     function coldStartTable(d) {
@@ -3339,20 +3400,20 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const status = x => x.overload ? '⚠️ Motor yetmez' : x.thick ? '⚠️ Çok koyu' : x.re < 4000 ? '⚠️ Akış yavaş ısınır' : '✅ Uygun';
       return `
         <table class="oil-table">
-          <caption>Soğuk çalıştırma: aynı debi (${state.m_oil.toFixed(0)} kg/s) soğuk yağla basılırsa</caption>
-          <thead><tr><th scope="col">Yağ °C</th><th scope="col">cSt</th><th scope="col">bar</th><th scope="col">Pompa kW</th><th scope="col">Durum</th></tr></thead>
-          <tbody>${rows.map(x => `<tr><th scope="row">${x.t.toFixed(0)}</th><td>${x.cSt.toFixed(x.cSt < 10 ? 1 : 0)}</td><td>${x.dp_bar.toFixed(2)}</td><td>${x.W_kW.toFixed(1)}</td><td>${status(x)}</td></tr>`).join('')}</tbody>
+          <caption>Soğuk çalıştırma: aynı debi (${uM(state.m_oil, 0)}) soğuk yağla basılırsa</caption>
+          <thead><tr><th scope="col">Yağ ${uName('°C')}</th><th scope="col">cSt</th><th scope="col">${uName('bar')}</th><th scope="col">Pompa kW</th><th scope="col">Durum</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><th scope="row">${uNum(x.t, 0, '°C')}</th><td>${x.cSt.toFixed(x.cSt < 10 ? 1 : 0)}</td><td>${uNum(x.dp_bar, 2, 'bar')}</td><td>${x.W_kW.toFixed(1)}</td><td>${status(x)}</td></tr>`).join('')}</tbody>
         </table>
-        <p class="oil-note">Çok koyu: 300 cSt üstü, santrifüj pompa için genel üst sınır. Akış yavaş ısınır: ana hatta akış laminer veya geçiş bölgesinde, kazan borusunda yağ yerel olarak aşırı ısınabilir. ${state.pump_motor_kw > 0 ? '' : 'Motor kontrolü için motor gücünü aşağıdan girin. '}Yağ 20 °C ile ${d.t_oil_sup.toFixed(0)} °C arasında hacimce %${growth.toFixed(0)} genleşir; genleşme tankı bunu almalı. Kazan ve eşanjör kayıpları 25 mm boru kabulüyle ölçeklenir, pompa verimi sabit alınır.</p>`;
+        <p class="oil-note">Çok koyu: 300 cSt üstü, santrifüj pompa için genel üst sınır. Akış yavaş ısınır: ana hatta akış laminer veya geçiş bölgesinde, kazan borusunda yağ yerel olarak aşırı ısınabilir. ${state.pump_motor_kw > 0 ? '' : 'Motor kontrolü için motor gücünü aşağıdan girin. '}Yağ ${uT(20, 0)} ile ${uT(d.t_oil_sup, 0)} arasında hacimce %${growth.toFixed(0)} genleşir; genleşme tankı bunu almalı. Kazan ve eşanjör kayıpları 25 mm boru kabulüyle ölçeklenir, pompa verimi sabit alınır.</p>`;
     }
 
     // Equipment Inspector selection & rendering
     function makeParamControl(key, label, min, max, step, val, unit, isPct = false) {
       inputInfo[key] = { label: label.replace(/<[^>]*>/g, '').replace(/:$/, ''), unit, isPct };
-      const displayVal = isPct ? Math.round(val * 100.0) : val;
-      const minVal = isPct ? Math.round(min * 100.0) : min;
-      const maxVal = isPct ? Math.round(max * 100.0) : max;
-      const stepVal = isPct ? Math.round(step * 100.0) : step;
+      const displayVal = isPct ? Math.round(val * 100.0) : UNIT_KIND[unit] ? +toShown(val, unit).toPrecision(5) : val;
+      const minVal = isPct ? Math.round(min * 100.0) : toShown(min, unit);
+      const maxVal = isPct ? Math.round(max * 100.0) : toShown(max, unit);
+      const stepVal = isPct ? Math.round(step * 100.0) : step * unitInfo(unit).k;
 
       return `
         <div class="param-group">
@@ -3365,7 +3426,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
             <div class="param-num-wrap">
               <input type="number" class="param-num-input" id="num_${key}" data-pct="${isPct}" min="${minVal}" max="${maxVal}" step="any" value="${displayVal}"
                 oninput="onParamInput('${key}', this.value, 'num', ${isPct})">
-              <span class="param-unit-badge">${unit}</span>
+              <span class="param-unit-badge">${uName(unit)}</span>
             </div>
           </div>
         </div>
@@ -3381,11 +3442,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     }
 
     function onParamInput(key, val, source, isPct = false) {
-      let numVal = parseFloat(val);
-      if (isNaN(numVal)) return;
+      const typed = parseFloat(val);
+      if (isNaN(typed)) return;
 
       // Check if updating an array boiler property (e.g. b1_T_flue_in, b1_split, b1_m_oil)
       const bMatch = key.match(/^b([1-5])_(.+)$/);
+      // The field is in the chosen unit, the calculation always in °C, bar and kg/s
+      const numVal = fromShown(typed, bMatch && bMatch[2] === 'm_oil' ? 'kg/s' : (inputInfo[key] || {}).unit);
       if (bMatch) {
         const bIdx = parseInt(bMatch[1]) - 1;
         const prop = bMatch[2];
@@ -3393,7 +3456,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           const newSplit = (state.n_boilers === 1) ? 1.0 : Math.max(0.0, Math.min(1.0, isPct ? numVal / 100.0 : numVal));
           setBoilerSplit(bIdx, newSplit);
           const flowEl = document.getElementById(`num_b${bIdx + 1}_m_oil`);
-          if (flowEl) flowEl.value = (newSplit * state.m_oil).toFixed(1);
+          if (flowEl) flowEl.value = uNum(newSplit * state.m_oil, 1, 'kg/s');
         } else if (prop === 'm_oil') {
           // Direct flow in kg/s: compute split
           const newFlow = Math.max(0.0, numVal);
@@ -3457,10 +3520,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
       if (source === 'slider') {
         const numInput = document.getElementById('num_' + key);
-        if (numInput) numInput.value = numVal;
+        if (numInput) numInput.value = UNIT_KIND[(inputInfo[key] || {}).unit] ? +typed.toPrecision(5) : typed;
       } else if (source === 'num') {
         const slider = document.getElementById('rng_' + key);
-        if (slider) slider.value = numVal;
+        if (slider) slider.value = typed;
       }
 
       recalculate();
@@ -3645,15 +3708,15 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <div class="param-group">
             <div class="param-title"><span>WHRU-${bNum} Yağ Kütlesel Debisi</span></div>
             <div class="param-controls-row">
-              <input type="number" class="param-num-input" id="num_b${bNum}_m_oil" min="0" max="${state.m_oil}" step="0.5" value="${curFlow.toFixed(1)}"
+              <input type="number" class="param-num-input" id="num_b${bNum}_m_oil" min="0" max="${toShown(state.m_oil, 'kg/s')}" step="any" value="${uNum(curFlow, 1, 'kg/s')}"
                 oninput="onParamInput('b${bNum}_m_oil', this.value, 'direct_flow')" style="flex:1;">
-              <span class="param-unit-badge">kg/s</span>
+              <span class="param-unit-badge">${uName('kg/s')}</span>
             </div>
           </div>
           ${isUnbalanced ? `
             <div class="balance-warning-box">
               ⚠️ <b>Hidrolik Debi Uyuşmazlığı:</b><br>
-              WHRU Kazanları Toplamı: <b>${sumFlow.toFixed(1)} kg/s</b> ≠ Pompa: <b>${state.m_oil.toFixed(1)} kg/s</b> (Fark: ${(sumFlow - state.m_oil).toFixed(1)} kg/s)
+              WHRU Kazanları Toplamı: <b>${uM(sumFlow, 1)}</b> ≠ Pompa: <b>${uM(state.m_oil, 1)}</b> (Fark: ${uM(sumFlow - state.m_oil, 1)})
               <button class="btn-balance-action" onclick="autoBalanceBoilerFlows()">⚖️ Otomatik Dengele (%${(100/state.n_boilers).toFixed(0)} Eşit Paylaştır)</button>
             </div>
           ` : ''}
@@ -3751,7 +3814,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           const currentVal = (state.T_oil_sh_in !== null) ? state.T_oil_sh_in : 288.0;
           tempControls = makeParamControl('T_oil_sh_in', 'SH Kızgın Yağ Giriş Sıcaklığı', 180, 340, 1, currentVal, '°C');
         } else {
-          tempControls = makeParamControl('delta_T_pipe_loss', 'Boru Hattı Isı Kaybı (ΔT)', 0, 40, 0.5, state.delta_T_pipe_loss || 0, '°C');
+          tempControls = makeParamControl('delta_T_pipe_loss', 'Boru Hattı Isı Kaybı (ΔT)', 0, 40, 0.5, state.delta_T_pipe_loss || 0, 'Δ°C');
         }
         let temaHtml = `
           <div class="insp-section-header hot">⚙️ TEMA Tasarım & Isı Yüzeyi</div>
@@ -3812,10 +3875,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('st_kettle_dome_ratio', 'Kettle Kubbe Çap Oranı (D_dome/D_bundle)', 1.2, 3.0, 0.05, state.st_kettle_dome_ratio, '')}
           ${makeParamControl('st_baffle_cut', 'Şaşırtma Kesme Oranı / Baffle Cut', 15, 45, 5, state.st_baffle_cut, '%')}
           ${makeParamControl('st_baffle_pitch', 'Şaşırtma Aralığı (Baffle Pitch)', 50, 1000, 25, state.st_baffle_pitch, 'mm')}
-          ${makeParamControl('st_pinch_min_target', 'Hedef Min. Pinch Payı ΔT', 2.0, 30.0, 0.5, state.st_pinch_min_target, '°C')}
+          ${makeParamControl('st_pinch_min_target', 'Hedef Min. Pinch Payı ΔT', 2.0, 30.0, 0.5, state.st_pinch_min_target, 'Δ°C')}
           ${makeParamControl('ph_shell_fouling', 'Gövde Kirlilik Rf (Therminol 66)', 0.0001, 0.0008, 0.00005, state.ph_shell_fouling, 'm²K/W')}
           ${makeParamControl('ph_tube_fouling', 'Boru Kirlilik Rf (Siklopentan)', 0.00005, 0.0005, 0.00005, state.ph_tube_fouling, 'm²K/W')}
-          ${makeParamControl('glide_c', 'Zeotropik Sıcaklık Kayması (Glide)', 0.0, 50.0, 0.5, state.glide_c, '°C')}
+          ${makeParamControl('glide_c', 'Zeotropik Sıcaklık Kayması (Glide)', 0.0, 50.0, 0.5, state.glide_c, 'Δ°C')}
         `;
 
         let orcControlsHtml = `
@@ -3824,7 +3887,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s')}
           ${makeParamControl('UA_ph', 'Ön Isıtıcı / Evap Tasarım UA Toplamı', 1, 250, 1, state.UA_ph, 'kW/K')}
           <p style="font-size:11.5px; color:#475569; line-height:1.4; margin-top:8px; background:#f1f5f9; padding:8px; border-radius:6px; border-left:3px solid #0284c7;">
-            📐 <b>Pinch Noktası Kontrolü:</b> Buharlaşma basıncı (P_evap) arttıkça doyma sıcaklığı (T_sat) artar ve evaporatör çıkışındaki yağ ile buharlaşma sıcaklığı arasındaki fark (ΔT_pinch) daralır. Hedef pinch eşiğinin (${state.st_pinch_min_target.toFixed(1)} °C) altına düşüldüğünde uyarı verilir.
+            📐 <b>Pinch Noktası Kontrolü:</b> Buharlaşma basıncı (P_evap) arttıkça doyma sıcaklığı (T_sat) artar ve evaporatör çıkışındaki yağ ile buharlaşma sıcaklığı arasındaki fark (ΔT_pinch) daralır. Hedef pinch eşiğinin (${uDT(state.st_pinch_min_target, 1)}) altına düşüldüğünde uyarı verilir.
           </p>
         `;
         c.innerHTML = kettleSntHtml + orcControlsHtml;
@@ -3943,7 +4006,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('pump_eff', 'Pompa Verimi (η_pompa)', 0.40, 0.95, 0.05, state.pump_eff, '%', true)}
           ${makeParamControl('static_elevation_m', 'Statik Kot / Yükseklik Farkı (Δz)', 0.0, 30.0, 0.5, state.static_elevation_m, 'm')}
           ${makeParamControl('hx_dp_bar', 'Eşanjörler Direnç Kaybı (ΔP_eşanjör)', 0.10, 1.50, 0.05, state.hx_dp_bar, 'bar')}
-          ${makeParamControl('fit_dp_bar', 'Vana, Dirsek ve Filtre Kaybı (32 kg/s için)', 0.0, 5.0, 0.05, state.fit_dp_bar, 'bar')}
+          ${makeParamControl('fit_dp_bar', `Vana, Dirsek ve Filtre Kaybı (${uM(32, 0)} için)`, 0.0, 5.0, 0.05, state.fit_dp_bar, 'bar')}
           ${makeParamControl('pump_motor_kw', 'Pompa Motor Gücü (0: girilmedi)', 0.0, 200.0, 0.5, state.pump_motor_kw, 'kW')}
         `;
 
@@ -4006,7 +4069,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       pinch: {
         title: "📐 Pinch Noktası Sıcaklık Farkı (ΔT_pinch) Hesaplaması",
         formula: "ΔT_pinch = T_yağ_evap_çıkış - T_sat(P_evap)",
-        desc: "Evaporatör çıkışındaki kızgın yağ sıcaklığı ile siklopentanın buharlaşma doyma sıcaklığı (T_sat) arasındaki minimum sıcaklık yaklaşımıdır. Bu fark 5 °C altına düşerse sistem termodinamik pinch ihlali (ters ısı transferi riski) uyarısı verir."
+        desc: "Evaporatör çıkışındaki kızgın yağ sıcaklığı ile siklopentanın buharlaşma doyma sıcaklığı (T_sat) arasındaki minimum sıcaklık yaklaşımıdır. Bu fark 5 °C (9 °F) altına düşerse sistem termodinamik pinch ihlali (ters ısı transferi riski) uyarısı verir."
       },
       w_turb: {
         title: "⚡ Brüt ORC Türbin Gücü (W_türbin) Hesaplaması",
@@ -4362,6 +4425,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       });
     }
 
+    fillUnitSelects();
     applyInitData(initData || {});
     liveLink.known = liveSnapshot();
     if (liveLink.enabled) {

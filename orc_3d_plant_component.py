@@ -71,7 +71,7 @@ def get_orc_3d_plant_container_html() -> str:
           <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #c084fc; box-shadow: 0 0 6px #c084fc;"></span> <span id="leg3d_cp_vap">Kızgın Buhar</span></span>
           <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #06b6d4; box-shadow: 0 0 6px #06b6d4;"></span> <span id="leg3d_cp_liq">Sıvı Siklopentan</span></span>
           <span style="display: flex; align-items: center; gap: 5px;"><span style="width: 10px; height: 10px; border-radius: 50%; background: #3b82f6; box-shadow: 0 0 6px #3b82f6;"></span> <span id="leg3d_coolant">Soğutma Suyu</span></span>
-          <span style="display: flex; align-items: center; gap: 5px;">Boru rengi: 20 °C <span style="width: 70px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, #2563eb, #dc2626);"></span> 350 °C</span>
+          <span style="display: flex; align-items: center; gap: 5px;">Boru rengi: <span id="leg3d_min">20 °C</span> <span style="width: 70px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, #2563eb, #dc2626);"></span> <span id="leg3d_max">350 °C</span></span>
         </div>
 
         <!-- Interactive 3D Equipment Telemetry HUD Card -->
@@ -219,7 +219,8 @@ def get_orc_3d_plant_js() -> str:
     }
     const res = window.latestCalcResult || {}, info = FLOW_LINES[line];
     const part = (v, digits, unit) => Number.isFinite(v) ? [`${v.toFixed(digits)} ${unit}`] : [];
-    const values = [...part(massFlows()[info.flow], 1, "kg/s"), ...part((res.lines || {})[line], 1, "°C"), ...part((res.lines_bar || {})[line], 1, "bar")];
+    const inUnit = (v, show) => Number.isFinite(v) ? [show(v, 1)] : [];
+    const values = [...inUnit(massFlows()[info.flow], uM), ...inUnit((res.lines || {})[line], uT), ...inUnit((res.lines_bar || {})[line], uP)];
     const oil = info.fluid === "oil" && res.lines ? lineOil(line) : {};
     const props = [...part(oil.rho, 0, "kg/m³"), ...part(oil.cp, 0, "J/kgK"), ...part(oil.mu * 1000, 2, "mPa·s"), ...part(oil.k, 3, "W/mK")];
     const fluidName = (res.fluids || {})[info.fluid === "vapour" || info.fluid === "liquid" ? "orc" : info.fluid];
@@ -2427,40 +2428,40 @@ def get_orc_3d_plant_js() -> str:
       const bIdx = data.boilerIndex || 1;
       const bData = (res.boilers && res.boilers[bIdx - 1]) ? res.boilers[bIdx - 1] : null;
       const qVal = bData ? bData.Q_kW.toFixed(1) : "–";
-      const tOut = bData ? bData.T_oil_out_C.toFixed(1) : "–";
-      const mOil = bData ? bData.m_oil_kg_s.toFixed(2) : "–";
-      const tFgOut = (bData && bData.T_flue_out_C) ? bData.T_flue_out_C.toFixed(1) : "–";
-      const dpB = (bData && bData.dp_bar) ? bData.dp_bar.toFixed(2) : "–";
+      const tOut = bData ? uT(bData.T_oil_out_C, 1) : "–";
+      const mOil = bData ? uM(bData.m_oil_kg_s, 2) : "–";
+      const tFgOut = (bData && bData.T_flue_out_C) ? uT(bData.T_flue_out_C, 1) : "–";
+      const dpB = (bData && bData.dp_bar) ? uP(bData.dp_bar, 2) : "–";
       html = `
         <div><b>Isıl Kapasite:</b> <span style="color:#ef4444;font-weight:700;">${qVal} kW</span></div>
-        <div><b>Kızgın Yağ Çıkışı:</b> ${tOut} °C (ΔP: ${dpB} bar)</div>
-        <div><b>Baca Gazı Çıkışı:</b> ${tFgOut} °C</div>
-        <div><b>Yağ Kütlesel Debisi:</b> ${mOil} kg/s</div>
+        <div><b>Kızgın Yağ Çıkışı:</b> ${tOut} (ΔP: ${dpB})</div>
+        <div><b>Baca Gazı Çıkışı:</b> ${tFgOut}</div>
+        <div><b>Yağ Kütlesel Debisi:</b> ${mOil}</div>
         <div><b>Borulama:</b> Ortogonal Riser & Flanşlı Çıkış</div>
         <div><b>Temel:</b> Pahlanmış Betonarme Kaide</div>
       `;
     } else if (data.type === "sh") {
       const shData = res.superheater || {};
       const qSH = shData.Q_kW !== undefined ? shData.Q_kW.toFixed(1) : "–";
-      const tOilIn = shData.T_oil_in !== undefined ? shData.T_oil_in.toFixed(1) : "–";
-      const tCpOut = shData.T_cp_out !== undefined ? shData.T_cp_out.toFixed(1) : "–";
+      const tOilIn = shData.T_oil_in !== undefined ? uT(shData.T_oil_in, 1) : "–";
+      const tCpOut = shData.T_cp_out !== undefined ? uT(shData.T_cp_out, 1) : "–";
       const fluidName = (res.orc && res.orc.fluid) ? res.orc.fluid : "Siklopentan";
       html = `
         <div><b>Isıl Görev:</b> <span style="color:#ef4444;font-weight:700;">${qSH} kW</span></div>
-        <div><b>Kızgın Yağ Giriş:</b> ${tOilIn} °C</div>
-        <div><b>${fluidName} Buhar Çıkış:</b> ${tCpOut} °C</div>
+        <div><b>Kızgın Yağ Giriş:</b> ${tOilIn}</div>
+        <div><b>${fluidName} Buhar Çıkış:</b> ${tCpOut}</div>
         <div><b>Bağlantı:</b> Termal Genleşme Lupu (U-Turn) ile Türbine</div>
         <div><b>Mesnet:</b> İkiz Çelik Semer & Beton Pabuç</div>
       `;
     } else if (data.type === "ph") {
       const phData = res.boiler || {};
       const qPH = phData.Q_kW !== undefined ? phData.Q_kW.toFixed(1) : "–";
-      const tOilOut = phData.T_oil_out !== undefined ? phData.T_oil_out.toFixed(1) : "–";
-      const tSat = phData.T_sat !== undefined ? phData.T_sat.toFixed(1) : "–";
+      const tOilOut = phData.T_oil_out !== undefined ? uT(phData.T_oil_out, 1) : "–";
+      const tSat = phData.T_sat !== undefined ? uT(phData.T_sat, 1) : "–";
       html = `
         <div><b>Buharlaşma Yükü:</b> <span style="color:#f59e0b;font-weight:700;">${qPH} kW</span></div>
-        <div><b>Kızgın Yağ Dönüş:</b> ${tOilOut} °C</div>
-        <div><b>Doyma Sıcaklığı (T_sat):</b> ${tSat} °C</div>
+        <div><b>Kızgın Yağ Dönüş:</b> ${tOilOut}</div>
+        <div><b>Doyma Sıcaklığı (T_sat):</b> ${tSat}</div>
         <div><b>TEMA Tipi:</b> Genişletilmiş Kubbeli Kettle Reboiler</div>
         <div><b>Mesnet:</b> İkiz Çelik Semer & Beton Pabuç</div>
       `;
@@ -2485,24 +2486,24 @@ def get_orc_3d_plant_js() -> str:
       const isAir = condData.type ? (condData.type === "air" || condData.type === "acc" || condData.type === "hava") : (accGroup && accGroup.visible);
       if (isAir) {
         const pwrPar = condData.W_parasitic_kW !== undefined ? condData.W_parasitic_kW.toFixed(1) : "–";
-        const tAirIn = condData.T_coolant_in_C !== undefined ? condData.T_coolant_in_C.toFixed(1) : "–";
-        const tAirOut = Number.isFinite(condData.T_coolant_out_C) ? condData.T_coolant_out_C.toFixed(1) : "–";
-        const mAir = condData.m_cw_kg_s !== undefined ? condData.m_cw_kg_s.toFixed(1) : "–";
+        const tAirIn = condData.T_coolant_in_C !== undefined ? uT(condData.T_coolant_in_C, 1) : "–";
+        const tAirOut = Number.isFinite(condData.T_coolant_out_C) ? uT(condData.T_coolant_out_C, 1) : "–";
+        const mAir = condData.m_cw_kg_s !== undefined ? uM(condData.m_cw_kg_s, 1) : "–";
         html = `
           <div><b>Isıl Kapasite:</b> <span style="color:#38bdf8;font-weight:700;">${qCond} kW</span></div>
           <div><b>Kondenser Tipi:</b> Hava Soğutmalı, ${accLook === "flat" ? "düz eşanjör, fan altta" : "A tipi"}</div>
           <div><b>Fan Güç Tüketimi:</b> ${pwrPar} kW (Parazitik)</div>
-          <div><b>Hava:</b> ${tAirIn} → ${tAirOut} °C, ${mAir} kg/s</div>
+          <div><b>Hava:</b> ${tAirIn} → ${tAirOut}, ${mAir}</div>
         `;
       } else {
-        const mCw = condData.m_cw_kg_s !== undefined ? condData.m_cw_kg_s.toFixed(1) : "–";
-        const tCwIn = condData.T_coolant_in_C !== undefined ? condData.T_coolant_in_C.toFixed(1) : "–";
+        const mCw = condData.m_cw_kg_s !== undefined ? uM(condData.m_cw_kg_s, 1) : "–";
+        const tCwIn = condData.T_coolant_in_C !== undefined ? uT(condData.T_coolant_in_C, 1) : "–";
         const pwrPar = condData.W_parasitic_kW !== undefined ? condData.W_parasitic_kW.toFixed(1) : "–";
         html = `
           <div><b>Isıl Kapasite:</b> <span style="color:#38bdf8;font-weight:700;">${qCond} kW</span></div>
           <div><b>Kondenser Tipi:</b> TEMA Gövde-Boru Yüzey Kondenseri (C-101)</div>
           <div><b>Soğutma Kulesi:</b> Mekanik Çekmeli Sulu Soğutma Kulesi (CT-101)</div>
-          <div><b>Sirkülasyon Suyu (CW):</b> ${mCw} kg/s (Giriş: ${tCwIn} °C)</div>
+          <div><b>Sirkülasyon Suyu (CW):</b> ${mCw} (Giriş: ${tCwIn})</div>
           <div><b>Kule Fanı:</b> 1 Adet Üst Emişli Aksiyel Fan (Induced Draft)</div>
           <div><b>Toplam Parazitik Güç:</b> ${pwrPar} kW (Kule Fanı + Pompa)</div>
           <div><b>Kule Yapısı:</b> Betonarme Soğuk Su Havuzu & Dolgu Panjurları</div>
@@ -2511,34 +2512,34 @@ def get_orc_3d_plant_js() -> str:
     } else if (data.type === "pump") {
       const pumpData = res.pump_oil || {};
       const wP = pumpData.W_kW !== undefined ? pumpData.W_kW.toFixed(1) : "–";
-      const dpP = pumpData.dp_bar !== undefined ? pumpData.dp_bar.toFixed(2) : "–";
-      const mOil = pumpData.m_oil !== undefined ? pumpData.m_oil.toFixed(1) : "–";
+      const dpP = pumpData.dp_bar !== undefined ? uP(pumpData.dp_bar, 2) : "–";
+      const mOil = pumpData.m_oil !== undefined ? uM(pumpData.m_oil, 1) : "–";
       html = `
         <div><b>Pompa Güç Tüketimi:</b> <span style="color:#ef4444;font-weight:700;">${wP} kW</span></div>
-        <div><b>Toplam Döngü Basınç Kaybı (ΔP):</b> ${dpP} bar</div>
-        <div><b>Yağ Sirkülasyon Debisi:</b> ${mOil} kg/s</div>
+        <div><b>Toplam Döngü Basınç Kaybı (ΔP):</b> ${dpP}</div>
+        <div><b>Yağ Sirkülasyon Debisi:</b> ${mOil}</div>
         <div><b>Pompa Tipi:</b> Manyetik Kaplinli Santrifüj Kızgın Yağ Pompası</div>
       `;
     } else if (data.type === "cp_pump") {
       const cpPumpData = res.pump_cp || {};
       const wCp = cpPumpData.W_kW !== undefined ? cpPumpData.W_kW.toFixed(1) : "–";
-      const dpCp = cpPumpData.dp_bar !== undefined ? cpPumpData.dp_bar.toFixed(1) : "–";
-      const mCp = cpPumpData.m_cp !== undefined ? cpPumpData.m_cp.toFixed(2) : "–";
+      const dpCp = cpPumpData.dp_bar !== undefined ? uP(cpPumpData.dp_bar, 1) : "–";
+      const mCp = cpPumpData.m_cp !== undefined ? uM(cpPumpData.m_cp, 2) : "–";
       html = `
         <div><b>Besleme Pompa Gücü:</b> <span style="color:#0284c7;font-weight:700;">${wCp} kW</span></div>
-        <div><b>Basınç Farkı (ΔP):</b> ${dpCp} bar</div>
-        <div><b>Siklopentan Debisi:</b> ${mCp} kg/s</div>
+        <div><b>Basınç Farkı (ΔP):</b> ${dpCp}</div>
+        <div><b>Siklopentan Debisi:</b> ${mCp}</div>
         <div><b>Pompa Tipi:</b> Çok Kademeli Santrifüj ORC Besleme Pompası (API 610)</div>
       `;
     } else if (data.type === "valve") {
       const vData = res.valve || {};
       const bPct = vData.bypass_pct !== undefined ? vData.bypass_pct.toFixed(0) : "–";
-      const mByp = vData.m_bypass_kg_s !== undefined ? vData.m_bypass_kg_s.toFixed(1) : "–";
-      const mAct = vData.m_active_kg_s !== undefined ? vData.m_active_kg_s.toFixed(1) : "–";
+      const mByp = vData.m_bypass_kg_s !== undefined ? uM(vData.m_bypass_kg_s, 1) : "–";
+      const mAct = vData.m_active_kg_s !== undefined ? uM(vData.m_active_kg_s, 1) : "–";
       html = `
         <div><b>By-Pass Açıklığı:</b> <span style="color:#d97706;font-weight:700;">%${bPct}</span></div>
-        <div><b>By-Pass Yağ Debisi:</b> ${mByp} kg/s</div>
-        <div><b>ORC Eşanjörlerine Giden:</b> ${mAct} kg/s</div>
+        <div><b>By-Pass Yağ Debisi:</b> ${mByp}</div>
+        <div><b>ORC Eşanjörlerine Giden:</b> ${mAct}</div>
         <div><b>Bağlantı:</b> 3. Port ➔ P-101 Pompa Emiş (Upstream) Hattı</div>
       `;
     } else {
@@ -2611,12 +2612,16 @@ def get_orc_3d_plant_js() -> str:
     if (Number.isFinite(wTurb)) turbineRate3D = Math.min(3, Math.max(0, wTurb) / FULL_SPEED_3D.turbine_kW);
 
     // Legend shows the live stream temperatures
+    ["min", "max"].forEach(end => {
+      const el = document.getElementById("leg3d_" + end);
+      if (el) el.textContent = uT(TEMP_SCALE_3D[end], 0);
+    });
     const sh = calcResult.superheater || {}, evap = calcResult.boiler || {}, cond = calcResult.condenser || {};
     [["oil_hot", "Sıcak yağ", sh.T_oil_in], ["oil_ret", "Dönüş yağı", evap.T_oil_out], ["cp_vap", "Kızgın buhar", sh.T_cp_out],
      ["cp_liq", "ORC sıvısı", (calcResult.pump_cp || {}).T_liq_C], ["coolant", isAir ? "Soğutma havası" : "Soğutma suyu", cond.T_coolant_in_C]
     ].forEach(([key, name, t]) => {
       const el = document.getElementById("leg3d_" + key);
-      if (el) el.textContent = Number.isFinite(t) ? `${name} (${t.toFixed(0)} °C)` : name;
+      if (el) el.textContent = Number.isFinite(t) ? `${name} (${uT(t, 0)})` : name;
     });
 
     const btn3DAir = document.getElementById("btn_3d_cond_air");
