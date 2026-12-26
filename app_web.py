@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import logging
@@ -34,7 +35,14 @@ import orc_live_link
 import version as _version_mod
 from app_shared import MIXTURE_PRESETS, safe_index
 from config import EXCHANGER_ALLOWED_FLOWS, EXCHANGER_TYPES, TEMA_DESIGNATIONS, TUBE_MATERIALS
-from fluids_db import get_fluid_data, get_fluid_list_flat, get_mixture_fluid_data, materialize_fluid_data
+from exceptions import FluidPropertyError
+from fluids_db import (
+    get_fluid_data,
+    get_fluid_list_flat,
+    get_mixture_fluid_data,
+    latent_heat,
+    materialize_fluid_data,
+)
 from heat_exchanger import FinTubeHeatExchanger, Fluid
 from reporting import (
     build_calculation_report,
@@ -358,7 +366,7 @@ def fluid_at(label, data, T_in, T_c, used, mix, basis):
     if data.get("is_iapws"):
         return Fluid(name=data["name"], is_iapws=True, calc_temp_c=T_c)
     if data["is_coolprop"]:
-        return Fluid(name=data["name"], is_coolprop=True, calc_temp_c=T_c)
+        return Fluid(name=data["name"], is_coolprop=True, calc_temp_c=T_c, pressure=data.get("pressure", 101325))
 
     def props(temp):
         if data.get("is_mixture"):
@@ -1409,6 +1417,24 @@ with tab_config:
         cold_data = materialize_fluid_data(get_fluid_data(cold_fluid_sel), T_cold_in)
         for msg in cold_data.get("warnings", []):
             st.warning(msg)
+        if cold_data.get("feed_pressure"):
+            # Besleme pompasının bastığı basınç; evaporatörde doyma basıncının hemen üstü, yani kaynama noktasında sıvı
+            cold_data["pressure"] = float(get_val("cfg_st_shell_p_des") or get_val("st_shell_p_des_bar") or 14.0) * 1e5
+            saturated = latent_heat(cold_data["name"], T_cold_in) if "Evaporatör" in calc_purpose else None
+            if saturated:
+                cold_data["pressure"] = 1.01 * saturated[1]
+                if h_fg == DEFAULT_STATE["h_fg"]:  # suyun değeri; kullanıcı kendi değerini girmemiş
+                    h_fg = saturated[0]
+                    st.caption(
+                        f"Gizli ısı siklopentan verisinden alındı: {h_fg / 1000:.0f} kJ/kg ({T_cold_in:.0f} °C)."
+                    )
+            elif "Evaporatör" in calc_purpose:
+                st.warning(
+                    f"Siklopentan {T_cold_in:.0f} °C'de kaynamaz (kritik sıcaklık 238,6 °C); bu sonuç geçerli değildir."
+                )
+            with contextlib.suppress(FluidPropertyError):  # hata aşağıda, hesaptan önce gösterilir
+                feed = fluid_at(cold_fluid_sel, cold_data, T_cold_in, T_cold_in, (), None, None)
+                cold_data.update(cp=feed.cp, density=feed.density, mu=feed.mu, k_cond=feed.k_cond)
         cp_cold = float(cold_data.get("cp") or get_val("cp_cold", 2000.0))
         density_cold = float(cold_data.get("density") or get_val("density_cold", 850.0))
         mu_cold = float(cold_data.get("mu") or get_val("mu_cold", 0.001))
@@ -1842,9 +1868,7 @@ current_data = {
         if typed is not None
     ],
     "flue_typed": any(typed is not None for typed in hot_typed[:1]),  # yalnız cp: yoğunluk ve viskozite ısıyı etkilemez
-    "orc_fluid_sel": cold_fluid_sel
-    if any(k in str(cold_fluid_sel) for k in ["Cyclopentane", "Pentane", "Butane", "R245fa", "R134a", "Toluene"])
-    else None,
+    "orc_fluid_sel": cold_fluid_sel if orc_live_link.is_orc_fluid(cold_fluid_sel) else None,
     "P_evap_bar": st_shell_p_des,
     "P_cond_bar": 2.0 if is_acc else 1.5,
     "U_value": float(get_val("U_value", 500.0) or 500.0),
@@ -1856,29 +1880,17 @@ current_data = {
     "cold_mix_basis": st.session_state.get("cold_mix_basis", DEFAULT_STATE["cold_mix_basis"]),
 }
 
-# Hesap Birliği (Calculation Unity): Önceden çalıştırılmış detaylı hesaplama varsa UA parametrelerini aktar
+# Hesap Birliği (Calculation Unity): Önceden çalıştırılmış detaylı hesaplama varsa U ve alan ondan alınır
 if "calc_cache" in st.session_state and st.session_state["calc_cache"]:
     cc = st.session_state["calc_cache"]
     calc_u = cc.get("U_value") or cc.get("hx_data", {}).get("U")
     calc_a = cc.get("Area") or cc.get("hx_data", {}).get("A")
     if calc_u and calc_a and calc_u > 0 and calc_a > 0:
-        ua_val = (calc_u * calc_a) / 1000.0
-        # Her UA yalnız kendi eşanjörüne gider: baca gazı ile yağ kazanlara, yağ ile ORC akışkanı kızdırıcı ve evaporatöre
-        if orc_live_link.is_boiler(hot_fluid_sel, cold_fluid_sel):
-            current_data["UA_boilers"] = ua_val
-        elif oil_on != "hot" or not (current_data["orc_fluid_sel"] or cold_fluid_sel == orc_live_link.MANUAL_FLUID):
-            pass
-        elif "Evaporatör" in calc_purpose or "Kaynatıcı" in calc_purpose:
-            current_data["UA_ph"] = max(10.0, ua_val)
-        elif "Süperheater" in calc_purpose or "Kızdırıcı" in calc_purpose:
-            current_data["UA_sh"] = max(5.0, ua_val)
-        else:
-            current_data["UA_ph"] = max(10.0, ua_val * 0.70)
-            current_data["UA_sh"] = max(5.0, ua_val * 0.30)
         current_data["U_value"] = calc_u
         current_data["Area"] = calc_a
         current_data["synced_from_calc"] = True
 
+orc_live_link.add_parts(st.session_state, current_data)
 live = orc_live_link.resolve(st.session_state, current_data)
 orc_live_link.fix_design(st.session_state, current_data)
 # Canlı sekmede elle girilen akışkan özellikleri ana hesapta da kullanılır
@@ -2424,7 +2436,7 @@ if not hata_var:
         if cold_data.get("is_iapws"):
             cold_fluid_obj = Fluid(name=cold_data["name"], is_iapws=True, calc_temp_c=T_cold_in)
         elif cold_data["is_coolprop"]:
-            cold_fluid_obj = Fluid(name=cold_data["name"], is_coolprop=True, calc_temp_c=T_cold_in)
+            cold_fluid_obj = fluid_at(cold_fluid_sel, cold_data, T_cold_in, T_cold_in, (), None, None)
         else:
             cold_fluid_obj = build_manual_fluid(cold_data, cp_cold, density_cold, mu_cold, k_cold)
 
@@ -2698,7 +2710,7 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
         st.session_state.calc_cache = calc_cache
         st.session_state[orc_live_link.RECALC_KEY] = False
         if run_calc:  # yeni bir tasarım hesabı: hesaplanan eşanjörün UA değeri ve tasarım noktası bu hesaptan alınır
-            orc_live_link.new_design(st.session_state, hot_fluid_sel, cold_fluid_sel)
+            orc_live_link.new_design(st.session_state, current_data, float(U_value * Area) / 1000.0)
     finally:
         root_logger.removeHandler(handler)
         handler.close()

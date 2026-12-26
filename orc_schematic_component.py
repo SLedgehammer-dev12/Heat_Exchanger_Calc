@@ -3696,7 +3696,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
             <span style="color:#64748b;">Boru Akışkanı:</span>
             <b style="color:#0284c7;">${state.sh_tube_fluid || 'Siklopentan (ORC Çevrim Akışkanı)'}</b>
           </div>
-          ${makeParamControl('UA_sh', 'Süperheater Tasarım UA (UA_sh)', 5, 100, 1, state.UA_sh, 'kW/K')}
+          ${makeParamControl('UA_sh', 'Süperheater Tasarım UA (UA_sh)', 1, 100, 1, state.UA_sh, 'kW/K')}
           ${makeParamControl('sh_shell_p_des', 'Gövde Tasarım Basıncı (P_des,shell)', 5, 30, 0.5, state.sh_shell_p_des, 'bar')}
           ${makeParamControl('sh_tube_p_des', 'Boru Tasarım Basıncı (P_des,tube)', 5, 30, 0.5, state.sh_tube_p_des, 'bar')}
           ${makeParamControl('sh_shell_fouling', 'Gövde Kirlilik Direnci (R_f,shell)', 0.0001, 0.0008, 0.00005, state.sh_shell_fouling, 'm²K/W')}
@@ -3746,7 +3746,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <div class="insp-section-header hot">⚡ Basınç, Debi & Isı Yüzeyi</div>
           ${makeParamControl('P_evap_bar', 'Tasarım Buharlaşma Basıncı (P_evap)', 6, 25, 0.5, state.P_evap_bar, 'bar')}
           ${makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s')}
-          ${makeParamControl('UA_ph', 'Ön Isıtıcı / Evap Tasarım UA Toplamı', 10, 250, 2, state.UA_ph, 'kW/K')}
+          ${makeParamControl('UA_ph', 'Ön Isıtıcı / Evap Tasarım UA Toplamı', 1, 250, 1, state.UA_ph, 'kW/K')}
           <p style="font-size:11.5px; color:#475569; line-height:1.4; margin-top:8px; background:#f1f5f9; padding:8px; border-radius:6px; border-left:3px solid #0284c7;">
             📐 <b>Pinch Noktası Kontrolü:</b> Buharlaşma basıncı (P_evap) arttıkça doyma sıcaklığı (T_sat) artar ve evaporatör çıkışındaki yağ ile buharlaşma sıcaklığı arasındaki fark (ΔT_pinch) daralır. Hedef pinch eşiğinin (${state.st_pinch_min_target.toFixed(1)} °C) altına düşüldüğünde uyarı verilir.
           </p>

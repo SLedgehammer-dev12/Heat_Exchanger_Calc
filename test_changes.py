@@ -1248,6 +1248,14 @@ class TestIntegration_FullPipeline(unittest.TestCase):
         self.assertIn("inputs", rc)
         self.assertIn("fluids", rc)
 
+    def test_cyclopentane_feed_is_pumped_liquid(self):
+        # 100 °C'de 1 atm'de gaz (2,3 kg/m³), besleme basıncında sıvıdır; CoolProp 14 bar: cp 2214 J/kgK
+        snap = self._base_snapshot() | {"hot_selection": "Therminol 66", "T_hot_raw": 200.0, "U": 10.0}
+        snap |= {"cold_selection": "Siklopentan (Cyclopentane)", "T_cold_raw": 100.0}
+        main = compute_desktop_calculation(snap)["report_context"]["results"]["main"]
+        rise = main["T_cold_out [C]"] - 100.0
+        self.assertAlmostEqual(main["Q [W]"] / (2.0 * rise) / 2230.0, 1.0, delta=0.02)
+
     def test_shell_and_tube_full_pipeline(self):
         from app_desktop import compute_desktop_calculation
         from reporting import build_calculation_report, build_calculation_report_pdf

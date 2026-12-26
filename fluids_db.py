@@ -35,6 +35,8 @@ FLUID_OPTIONS: dict = {
         "R134a (Soğutucu)": {"name": "R134a", "is_coolprop": True},
         "Propan (R290)": {"name": "Propane", "is_coolprop": True},
         "İzobütan (R600a)": {"name": "IsoButane", "is_coolprop": True},
+        # Soğuk tarafta besleme pompasının bastığı basınçtadır; 1 atm'de 49 °C'nin üstünde gaz olurdu
+        "Siklopentan (Cyclopentane)": {"name": "Cyclopentane", "is_coolprop": True, "feed_pressure": 14.0e5},
     },
     "Isı Transfer Yağları (Thermal Oils)": {
         "Therminol 66": {"name": "INCOMP::T66", "is_coolprop": True},
@@ -126,6 +128,18 @@ def get_fluid_data(selected_name):
         if selected_name in fluids:
             return fluids[selected_name]
     return None
+
+
+def latent_heat(coolprop_name: str, T_c: float) -> tuple[float, float] | None:
+    """Saf akışkanın T_c sıcaklığındaki gizli ısısı [J/kg] ve doyma basıncı [Pa]; bulunamazsa None."""
+    try:
+        import CoolProp.CoolProp as CP
+
+        t_k = T_c + 273.15
+        vapour, liquid = (CP.PropsSI("H", "T", t_k, "Q", q, coolprop_name) for q in (1, 0))
+        return vapour - liquid, CP.PropsSI("P", "T", t_k, "Q", 0, coolprop_name)
+    except (ImportError, ValueError):
+        return None
 
 
 def _oil_reference_properties(coolprop_name: str, T_c: float) -> dict[str, float]:

@@ -221,12 +221,32 @@ def test_each_exchanger_gets_only_its_own_ua(app):
     assert sent["UA_boilers"] == pytest.approx(sent["U_value"] * sent["Area"] / 1000.0)
     assert "UA_ph" not in sent and "UA_sh" not in sent
     assert all("UA" not in b for b in sent["live_state"]["boilers"]["v"])
+    ua_boilers = sent["UA_boilers"]
 
-    # Yağ ile siklopentan (listede yok, elle girilir) hesabı: UA kızdırıcı ve evaporatöre gider, kazanlara gitmez
+    # Akışkan değişince, hesaplanmadan önce kazan UA'sı siklopentan tarafına yazılmaz; kazanın girdileri korunur
     app.selectbox(key="cfg_hot_fluid_sel").set_value("Therminol 66").run()
-    app.selectbox(key="cfg_cold_fluid_sel").set_value(orc_live_link.MANUAL_FLUID).run()
+    app.selectbox(key="cfg_cold_fluid_sel").set_value("Siklopentan (Cyclopentane)").run()
+    app.selectbox(key="cfg_calc_purpose").set_value("Buharlaştırıcı (Evaporatör)").run()
     app.number_input(key="cfg_T_hot_in").set_value(300.0).run()
-    app.number_input(key="cfg_T_cold_in").set_value(50.0).run()
+    app.number_input(key="cfg_T_cold_in").set_value(150.0).run()
+    sent = app.session_state["sent"]
+    assert "UA_ph" not in sent and (sent["m_flue"], sent["T_flue_in"]) == (pytest.approx(15.0), pytest.approx(450.0))
+
+    # Evaporatör hesabı: gizli ısı suyun değil siklopentanın, UA evaporatörün; kazanınki yerinde kalır
     click(app, "HESAPLA")
     sent = app.session_state["sent"]
-    assert "UA_boilers" not in sent and sent["UA_ph"] > sent["UA_sh"] > 0
+    assert sent["h_fg"] == pytest.approx(291e3, rel=0.03)
+    assert sent["density_cold"] == pytest.approx(594.5, rel=0.01)  # sıvı; 1 atm'de gaz olurdu
+    assert sent["UA_ph"] == pytest.approx(sent["U_value"] * sent["Area"] / 1000.0)
+    assert (sent["UA_boilers"], sent["orc_fluid_sel"]) == (ua_boilers, "Siklopentan (Cyclopentane)")
+
+    # Kayıt dosyası iki hesabı da taşır
+    fresh = AppTest.from_file("app_web.py", default_timeout=120)
+    from app_web import normalize_loaded_state
+
+    fresh.session_state[orc_live_link.LOAD_KEY] = normalize_loaded_state(dict(sent))
+    fresh.run()
+    assert not fresh.exception
+    assert {k: fresh.session_state["sent"][k] for k in ("UA_boilers", "UA_ph")} == {
+        k: sent[k] for k in ("UA_boilers", "UA_ph")
+    }

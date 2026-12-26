@@ -21,6 +21,7 @@ RECALC_KEY = "live_recalc"
 LOAD_KEY = "pending_inputs"
 DESIGN_KEY = "design"
 DESIGN_FOLLOWS_KEY = "design_follows_inputs"
+PARTS_KEY = "plant_parts"
 
 PIPE_DI_MM = {"DN80": 82.5, "DN100": 102.3, "DN125": 127.0, "DN150": 154.0, "DN200": 204.9}
 CONDENSER_LABELS = {
@@ -109,6 +110,11 @@ _SOURCES: dict[str, tuple[str, ...]] = {
     ),
     **dict.fromkeys(("oil_fluid_sel", "oil_manual", "oil_rho", "oil_cp", "oil_mu", "oil_k"), _OIL_SRC),
 }
+# Eşanjör hesabıyla birlikte saklanan girdiler: UA ancak hesaplandığı debi ve akışkanla anlamlıdır
+_PART_INPUTS = {
+    "boiler": ("m_flue", "T_flue_in", "flue_gas_cp", "flue_gas_rho", "flue_gas_mu", "flue_gas_k", "flue_typed"),
+    "orc": ("m_cp", "T_cp_in", "orc_fluid_sel"),
+}
 # Raporun ve şemanın aynı adla okuduğu, konfigürasyon sekmesinde karşılığı olmayan tesis değerleri
 _PLANT_KEYS = ("n_boilers", "bypass_ratio", "P_evap_bar", "P_cond_bar", "m_cp", "orc_fluid_sel", "UA_sh", "UA_ph")
 
@@ -116,6 +122,10 @@ _PLANT_KEYS = ("n_boilers", "bypass_ratio", "P_evap_bar", "P_cond_bar", "m_cp", 
 def is_oil(label: Any) -> bool:
     text = str(label or "")
     return "therm" in text.lower() or any(k in text for k in ("Calflo", "Kunlun", "Maxtop", "Yağ", "Oil"))
+
+
+def is_orc_fluid(label: Any) -> bool:
+    return any(k in str(label) for k in ("Cyclopentane", "Pentane", "Butane", "R245fa", "R134a", "Toluene"))
 
 
 def is_flue(label: Any) -> bool:
@@ -126,11 +136,6 @@ def oil_side(hot_sel: Any, cold_sel: Any) -> str | None:
     if is_oil(cold_sel) or (is_flue(hot_sel) and cold_sel == MANUAL_FLUID):
         return "cold"
     return "hot" if is_oil(hot_sel) else None
-
-
-def is_boiler(hot_sel: Any, cold_sel: Any) -> bool:
-    """Ana hesap baca gazı ile kızgın yağ arasındaki eşanjör, yani kazan mı."""
-    return is_flue(hot_sel) and oil_side(hot_sel, cold_sel) == "cold"
 
 
 def _current(ss: Any, name: str, defaults: dict[str, Any]) -> Any:
@@ -314,20 +319,55 @@ def unlinked(live: dict[str, Any], hot_sel: Any, cold_sel: Any) -> list[str]:
     return out
 
 
-def forget(ss: Any, *keys: str) -> None:
-    """Verilen canlı değerleri (hiç verilmezse tümünü) ve tasarım noktasını bırak."""
-    state = ss.get(STATE_KEY) or {}
-    ss[STATE_KEY] = {k: e for k, e in state.items() if keys and k not in keys}
+def forget(ss: Any) -> None:
+    """Bütün canlı değerleri, tasarım noktasını ve saklanan eşanjör hesaplarını bırak."""
+    ss[STATE_KEY] = {}
+    for key in (DESIGN_KEY, DESIGN_FOLLOWS_KEY, PARTS_KEY):
+        ss.pop(key, None)
+
+
+def exchanger(hot_sel: Any, cold_sel: Any) -> str | None:
+    """Ana hesabın tesisteki yeri: "boiler" (baca gazı ile yağ), "orc" (yağ ile siklopentan) ya da hiçbiri."""
+    if is_flue(hot_sel) and oil_side(hot_sel, cold_sel) == "cold":
+        return "boiler"
+    if oil_side(hot_sel, cold_sel) == "hot" and (is_orc_fluid(cold_sel) or cold_sel == MANUAL_FLUID):
+        return "orc"
+    return None
+
+
+def new_design(ss: Any, current_data: dict[str, Any], ua: float) -> None:
+    """HESAPLA'dan sonra UA'yı [kW/K] yalnız hesaplanan eşanjöre yaz; diğer eşanjörün son hesabı saklı kalır."""
     ss.pop(DESIGN_KEY, None)
     ss.pop(DESIGN_FOLLOWS_KEY, None)
+    name = exchanger(current_data["hot_fluid_sel"], current_data["cold_fluid_sel"])
+    if name is None:
+        return
+    if name == "boiler":
+        new = {"UA_boilers": ua}
+    elif "Evaporatör" in str(current_data["calc_purpose"]):
+        new = {"UA_ph": ua}
+    else:
+        new = {"UA_ph": ua * 0.70, "UA_sh": ua * 0.30}
+    parts = ss.get(PARTS_KEY) or {}
+    inputs = {k: current_data[k] for k in _PART_INPUTS[name] if current_data.get(k) is not None}
+    ss[PARTS_KEY] = {**parts, name: {"ua": {**parts.get(name, {}).get("ua", {}), **new}, "inputs": inputs}}
+    # Canlı sekmede elle girilen değer, aynı eşanjörün yeni hesabına yerini bırakır
+    live = {k: e for k, e in (ss.get(STATE_KEY) or {}).items() if k not in new}
+    if name == "boiler" and "boilers" in live:
+        entry = live["boilers"]
+        live["boilers"] = {**entry, "v": [{k: v for k, v in b.items() if k != "UA"} for b in entry["v"]]}
+    ss[STATE_KEY] = live
 
 
-def new_design(ss: Any, hot_sel: Any, cold_sel: Any) -> None:
-    """HESAPLA'dan sonra yalnız hesaplanan eşanjörün canlı UA değerini bırak; diğerlerinin UA'sı bu hesaptan gelmez."""
-    boilers = (ss.get(STATE_KEY) or {}).get("boilers")
-    if is_boiler(hot_sel, cold_sel) and boilers:
-        boilers["v"] = [{k: v for k, v in b.items() if k != "UA"} for b in boilers["v"]]
-    forget(ss, *(("UA_sh", "UA_ph") if oil_side(hot_sel, cold_sel) == "hot" else ("UA_boilers",)))
+def add_parts(ss: Any, current_data: dict[str, Any]) -> None:
+    """Kazan ve siklopentan hesaplarının saklanan UA'larını, o an seçili olmayanın girdileriyle birlikte ekle."""
+    parts = ss.get(PARTS_KEY) or {}
+    here = exchanger(current_data["hot_fluid_sel"], current_data["cold_fluid_sel"])
+    for name, part in parts.items():
+        current_data.update(part["ua"])
+        if name != here:
+            current_data.update(part["inputs"])
+    current_data[PARTS_KEY] = parts
 
 
 def fix_design(ss: Any, current_data: dict[str, Any]) -> None:
