@@ -3493,7 +3493,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               <option value="Geometrik Mod (Malzeme ve Çap ile Hesapla)" ${state.whru_u_mode === 'Geometrik Mod (Malzeme ve Çap ile Hesapla)' ? 'selected' : ''}>Geometrik Mod (Malzeme ve Çap ile Hesapla)</option>
             </select>
           </div>
-          ${makeParamControl(`b${bNum}_UA`, `Kazan ${bNum} Isı Transfer Katsayısı (UA)`, 10, 80, 1, b.UA, 'kW/K')}
+          ${makeParamControl(`b${bNum}_UA`, `Kazan ${bNum} Isı Transfer Katsayısı (UA)`, 1, 80, 1, b.UA, 'kW/K')}
         `;
 
         const flueMixTotal = Object.values(state.flue_gas_mix || {}).reduce((a, b) => a + (parseFloat(b) || 0), 0);
@@ -4052,18 +4052,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const cwe = parseFloat(initData.cw_pump_eff);
         state.cw_pump_eff = cwe > 1.0 ? cwe / 100.0 : cwe;
       }
-      if (initData.UA_sh !== undefined && !isNaN(parseFloat(initData.UA_sh))) {
-        state.UA_sh = parseFloat(initData.UA_sh);
-      }
-      if (initData.UA_ph !== undefined && !isNaN(parseFloat(initData.UA_ph))) {
-        state.UA_ph = parseFloat(initData.UA_ph);
-      } else if (initData.U_value !== undefined && initData.Area !== undefined) {
-        const uaTotal = (parseFloat(initData.U_value) * parseFloat(initData.Area)) / 1000.0;
-        if (uaTotal > 0) {
-          state.UA_ph = Math.max(10.0, uaTotal * 0.70);
-          state.UA_sh = Math.max(5.0, uaTotal * 0.30);
-        }
-      }
+      // Each exchanger takes only its own UA; one that was not calculated keeps the page's starting value
+      state.UA_sh = parseFloat(initData.UA_sh) || 15.0;
+      state.UA_ph = parseFloat(initData.UA_ph) || 45.0;
+      // The configuration tab sizes all boilers as one flue gas - oil exchanger, shared here by identical boilers
+      const uaBoiler = +((parseFloat(initData.UA_boilers) || 0.0) / (state.n_boilers || 1)).toFixed(2) || 35.0;
+      state.boilers.forEach(b => { b.UA = uaBoiler; });
       if (initData.pipe_di_mm !== undefined && !isNaN(parseFloat(initData.pipe_di_mm))) {
         state.pipe_di_mm = Math.max(40.0, parseFloat(initData.pipe_di_mm));
         if (state.pipes && state.pipes.supply) state.pipes.supply.di_mm = state.pipe_di_mm;
@@ -4185,6 +4179,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const live = Object.entries(initData.live_state || {}).map(([k, e]) => [k, JSON.parse(JSON.stringify(e.v))]);
       live.forEach(([k, v]) => {
         if (k.startsWith('pipes.')) state.pipes[k.slice(6)] = v;
+        else if (k === 'boilers') v.forEach((b, i) => Object.assign(state.boilers[i], b)); // UA is left out after a new design
         else state[k] = v;
       });
       if (state.pipes.supply.di_mm !== state.pipe_di_mm) state.pipe_di_mm = state.pipes.supply.di_mm;
@@ -4201,6 +4196,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       designState = JSON.parse(JSON.stringify(ownState()));
       const live = applyValues(initData);
       ['UA_sh', 'UA_ph'].forEach(k => { if (live[k] === undefined) state[k] = designState[k]; });
+      state.boilers.forEach((b, i) => { if (!live.boilers || live.boilers[i]?.UA === undefined) b.UA = designState.boilers[i].UA; });
       setBoilerCount(state.n_boilers || 2, live.boilers && live.boilers.map(b => b.split));
     }
 

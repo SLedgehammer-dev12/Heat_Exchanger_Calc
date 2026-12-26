@@ -239,3 +239,24 @@ def test_oil_properties_follow_the_temperature_of_each_section():
     assert base["dp_hx_bar"] == pytest.approx(0.35, rel=1e-3)
     assert cooler["max_dp"] != pytest.approx(0.35, rel=1e-4)
     assert {typed["oil"][k]["rho"] for k in ("cold", "hot", "sh")} == {900.0}
+
+
+def test_boiler_ua_from_the_app_is_shared_and_kept_apart_from_the_orc_exchangers():
+    design = {"UA_boilers": 60.0, "n_boilers": 2, "U_value": 500.0, "Area": 120.0}
+    runner = """
+    const seen = [];
+    const look = d => { applyInitData(d); seen.push([state.boilers.map(b => b.UA), state.UA_sh, state.UA_ph]); };
+    const design = DESIGN, edited = b => ({ boilers: { v: Array(5).fill({ m_flue: 9.0, T_flue_in: 400.0, split: 0.5, ...b }) } });
+    look(design);
+    look({ ...design, n_boilers: 3, design });
+    look({ ...design, live_state: edited({ UA: 50.0 }), design });
+    look({ ...design, live_state: edited({}) });
+    look({});
+    console.log(JSON.stringify(seen));
+    """.replace("DESIGN", json.dumps(design))
+    shared, added, typed, new_design, nothing = run_page(runner)
+    assert shared == [[30.0] * 5, 15.0, 45.0]
+    assert added == shared  # eklenen kazan diğerlerini küçültmez
+    assert typed[0] == [50.0] * 5
+    assert new_design[0] == [30.0] * 5
+    assert nothing == [[35.0] * 5, 15.0, 45.0]

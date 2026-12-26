@@ -128,6 +128,11 @@ def oil_side(hot_sel: Any, cold_sel: Any) -> str | None:
     return "hot" if is_oil(hot_sel) else None
 
 
+def is_boiler(hot_sel: Any, cold_sel: Any) -> bool:
+    """Ana hesap baca gazı ile kızgın yağ arasındaki eşanjör, yani kazan mı."""
+    return is_flue(hot_sel) and oil_side(hot_sel, cold_sel) == "cold"
+
+
 def _current(ss: Any, name: str, defaults: dict[str, Any]) -> Any:
     for key in (f"cfg_{name}", name):
         if ss.get(key) is not None:
@@ -315,6 +320,14 @@ def forget(ss: Any, *keys: str) -> None:
     ss[STATE_KEY] = {k: e for k, e in state.items() if keys and k not in keys}
     ss.pop(DESIGN_KEY, None)
     ss.pop(DESIGN_FOLLOWS_KEY, None)
+
+
+def new_design(ss: Any, hot_sel: Any, cold_sel: Any) -> None:
+    """HESAPLA'dan sonra yalnız hesaplanan eşanjörün canlı UA değerini bırak; diğerlerinin UA'sı bu hesaptan gelmez."""
+    boilers = (ss.get(STATE_KEY) or {}).get("boilers")
+    if is_boiler(hot_sel, cold_sel) and boilers:
+        boilers["v"] = [{k: v for k, v in b.items() if k != "UA"} for b in boilers["v"]]
+    forget(ss, *(("UA_sh", "UA_ph") if oil_side(hot_sel, cold_sel) == "hot" else ("UA_boilers",)))
 
 
 def fix_design(ss: Any, current_data: dict[str, Any]) -> None:

@@ -1863,7 +1863,12 @@ if "calc_cache" in st.session_state and st.session_state["calc_cache"]:
     calc_a = cc.get("Area") or cc.get("hx_data", {}).get("A")
     if calc_u and calc_a and calc_u > 0 and calc_a > 0:
         ua_val = (calc_u * calc_a) / 1000.0
-        if "Evaporatör" in calc_purpose or "Kaynatıcı" in calc_purpose:
+        # Her UA yalnız kendi eşanjörüne gider: baca gazı ile yağ kazanlara, yağ ile ORC akışkanı kızdırıcı ve evaporatöre
+        if orc_live_link.is_boiler(hot_fluid_sel, cold_fluid_sel):
+            current_data["UA_boilers"] = ua_val
+        elif oil_on != "hot" or not (current_data["orc_fluid_sel"] or cold_fluid_sel == orc_live_link.MANUAL_FLUID):
+            pass
+        elif "Evaporatör" in calc_purpose or "Kaynatıcı" in calc_purpose:
             current_data["UA_ph"] = max(10.0, ua_val)
         elif "Süperheater" in calc_purpose or "Kızdırıcı" in calc_purpose:
             current_data["UA_sh"] = max(5.0, ua_val)
@@ -2692,8 +2697,8 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
         }
         st.session_state.calc_cache = calc_cache
         st.session_state[orc_live_link.RECALC_KEY] = False
-        if run_calc:  # yeni bir tasarım hesabı: eşanjör UA değerleri ve tasarım noktası bu hesaptan alınır
-            orc_live_link.forget(st.session_state, "UA_sh", "UA_ph")
+        if run_calc:  # yeni bir tasarım hesabı: hesaplanan eşanjörün UA değeri ve tasarım noktası bu hesaptan alınır
+            orc_live_link.new_design(st.session_state, hot_fluid_sel, cold_fluid_sel)
     finally:
         root_logger.removeHandler(handler)
         handler.close()

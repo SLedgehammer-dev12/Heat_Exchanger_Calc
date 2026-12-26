@@ -95,10 +95,9 @@ def test_last_writer_wins(app):
     # Aynı değere canlı sekmeden dönmek de çalışır
     edit(app, "b", m_oil=40.0)
     assert app.number_input(key="cfg_m_cold").value == 40.0
-    # Yeni bir tasarım hesabı eşanjör UA değerini geri alır
-    assert app.session_state["sent"]["UA_ph"] == 90.0
+    # Kazan hesabı, canlı sekmede girilen siklopentan evaporatörü UA'sına dokunmaz
     click(app, "HESAPLA")
-    assert app.session_state["sent"]["UA_ph"] != 90.0
+    assert app.session_state["sent"]["UA_ph"] == 90.0
     # Şablon yüklemek canlı değerleri bırakır
     next(b for b in app.button if b.key == "btn_p_tema_water_water").click().run()
     assert app.session_state["live_state"] == {}
@@ -212,3 +211,22 @@ def test_saved_file_restores_the_design_point(app):
     assert not fresh.exception
     assert fresh.session_state["sent"]["m_oil"] == pytest.approx(12.0)
     assert fresh.session_state["sent"]["design"]["m_oil"] == pytest.approx(5.0)
+
+
+def test_each_exchanger_gets_only_its_own_ua(app):
+    edit(app, "a", boilers=boilers(7.5, 450.0), n_boilers=2)
+    click(app, "HESAPLA")
+    sent = app.session_state["sent"]
+    # Baca gazı ile yağ hesabı: UA kazanlara gider, siklopentan eşanjörlerine gitmez
+    assert sent["UA_boilers"] == pytest.approx(sent["U_value"] * sent["Area"] / 1000.0)
+    assert "UA_ph" not in sent and "UA_sh" not in sent
+    assert all("UA" not in b for b in sent["live_state"]["boilers"]["v"])
+
+    # Yağ ile siklopentan (listede yok, elle girilir) hesabı: UA kızdırıcı ve evaporatöre gider, kazanlara gitmez
+    app.selectbox(key="cfg_hot_fluid_sel").set_value("Therminol 66").run()
+    app.selectbox(key="cfg_cold_fluid_sel").set_value(orc_live_link.MANUAL_FLUID).run()
+    app.number_input(key="cfg_T_hot_in").set_value(300.0).run()
+    app.number_input(key="cfg_T_cold_in").set_value(50.0).run()
+    click(app, "HESAPLA")
+    sent = app.session_state["sent"]
+    assert "UA_boilers" not in sent and sent["UA_ph"] > sent["UA_sh"] > 0
