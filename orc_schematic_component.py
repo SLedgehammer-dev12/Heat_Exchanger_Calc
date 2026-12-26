@@ -2464,6 +2464,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return 1.0 / (film.oil / (Math.pow(r(oilRatio), film.oilExp) * oilFilm) + (1.0 - film.oil) / Math.pow(r(otherRatio), film.otherExp));
     }
 
+    const M_CP_NOTE = '<p class="oil-note" style="margin-bottom:8px;">Yalnızca karşılaştırma içindir, hesabı etkilemez. Gerçek buhar debisini program yağdan alınan ısıya göre bulur.</p>';
     const DESIGN_FOULING = 0.0003; // m2K/W, both sides together: 0.0002 shell + 0.0001 tube
     // Extra resistance against the entered UA, as a share of its own resistance: U x (fouling now - fouling inside UA).
     // shortcut: tube inside and outside areas are taken as equal, use the area ratio once tube sizes are entered
@@ -3955,12 +3956,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('ph_tube_fouling', 'Boru Kirlilik Rf (Siklopentan)', 0.00005, 0.0005, 0.00005, state.ph_tube_fouling, 'm²K/W')}
           ${foulingControls('ph')}
           ${makeParamControl('glide_c', 'Zeotropik Sıcaklık Kayması (Glide)', 0.0, 50.0, 0.5, state.glide_c, 'Δ°C')}
+          <p class="oil-note" style="margin-bottom:8px;">Sıcaklık kayması bilgi amaçlıdır, hesabı etkilemez. Listedeki akışkanlar tek bileşenlidir, bu yüzden sabit sıcaklıkta buharlaşır.</p>
         `;
 
         let orcControlsHtml = `
           <div class="insp-section-header hot">⚡ Basınç, Debi & Isı Yüzeyi</div>
           ${makeParamControl('P_evap_bar', 'Tasarım Buharlaşma Basıncı (P_evap)', 6, 25, 0.5, state.P_evap_bar, 'bar')}
           ${makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s')}
+          ${M_CP_NOTE}
           ${makeParamControl('UA_ph', 'Ön Isıtıcı / Evap Tasarım UA Toplamı', 1, 250, 1, state.UA_ph, 'kW/K')}
           <p style="font-size:11.5px; color:#475569; line-height:1.4; margin-top:8px; background:#f1f5f9; padding:8px; border-radius:6px; border-left:3px solid #0284c7;">
             📐 <b>Pinch Noktası Kontrolü:</b> Buharlaşma basıncı (P_evap) arttıkça doyma sıcaklığı (T_sat) artar ve evaporatör çıkışındaki yağ ile buharlaşma sıcaklığı arasındaki fark (ΔT_pinch) daralır. Hedef pinch eşiğinin (${uDT(state.st_pinch_min_target, 1)}) altına düşüldüğünde uyarı verilir.
@@ -4012,7 +4015,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         title.innerHTML = '⚡ Siklopentan Sıvı Besleme Pompası';
         desc.innerText = 'Kondenserden sıvıyı emerek yüksek basınca (P_evap) basar.';
         c.innerHTML =
-          makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s') +
+          makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s') + M_CP_NOTE +
           makeParamControl('z_hw', 'Kondenser Hotwell Emiş Yüksekliği', 0.5, 4.0, 0.2, state.z_hw, 'm') +
           makeParamControl('feed_pump_eff', 'Besleme Pompa Verimi', 0.4, 0.9, 0.05, state.feed_pump_eff, '%', true);
       } else if (eq === 'turbine') {
