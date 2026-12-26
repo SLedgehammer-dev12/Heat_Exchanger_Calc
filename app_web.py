@@ -37,6 +37,7 @@ from app_shared import MIXTURE_PRESETS, safe_index
 from config import EXCHANGER_ALLOWED_FLOWS, EXCHANGER_TYPES, TEMA_DESIGNATIONS, TUBE_MATERIALS
 from exceptions import FluidPropertyError
 from fluids_db import (
+    OIL_LABELS,
     get_fluid_data,
     get_fluid_list_flat,
     get_mixture_fluid_data,
@@ -407,6 +408,12 @@ MIXTURE_GASES = [
 
 def is_mixture_selection(label, fluid_data):
     return bool(fluid_data.get("is_mixture")) or "Egzoz" in label or "Kompozisyon" in label
+
+
+OIL_LOCK_NOTE = (
+    "🔒 Bu yağın özellikleri veritabanındaki tablodan, sıcaklığa göre alınır. "
+    "Kendi değerlerinizi girmek için listeden Manuel Giriş seçin."
+)
 
 
 def is_custom_manual_selection(label):
@@ -1358,10 +1365,16 @@ with tab_config:
             mu_hot = hot_mix_data["mu"]
             k_hot = hot_mix_data["k_cond"]
         elif not hot_data["is_coolprop"]:
-            st.warning("Bu akışkanın özellikleri manuel girilmelidir")
+            listed_hot = hot_fluid_sel in OIL_LABELS.values()
+            if listed_hot:
+                st.caption(OIL_LOCK_NOTE)
+            else:
+                st.warning("Bu akışkanın özellikleri manuel girilmelidir")
             hot_data_props = (cp_hot, density_hot, mu_hot, k_hot)
-            cp_hot = st.number_input("Hot Cp (J/kg.K)", value=cp_hot)
-            density_hot = st.number_input("Hot Density (kg/m³)", min_value=0.001, value=density_hot, format="%.3f")
+            cp_hot = st.number_input("Hot Cp (J/kg.K)", value=cp_hot, disabled=listed_hot)
+            density_hot = st.number_input(
+                "Hot Density (kg/m³)", min_value=0.001, value=density_hot, format="%.3f", disabled=listed_hot
+            )
             manual_hot = is_custom_manual_selection(hot_fluid_sel)
             mu_hot = st.number_input(
                 "Hot Dynamic Viscosity (Pa.s)", value=mu_hot, format="%.6f", disabled=not manual_hot
@@ -1462,10 +1475,16 @@ with tab_config:
             mu_cold = cold_mix_data["mu"]
             k_cold = cold_mix_data["k_cond"]
         elif not cold_data["is_coolprop"]:
-            st.warning("Bu akışkanın özellikleri manuel girilmelidir")
+            listed_cold = cold_fluid_sel in OIL_LABELS.values()
+            if listed_cold:
+                st.caption(OIL_LOCK_NOTE)
+            else:
+                st.warning("Bu akışkanın özellikleri manuel girilmelidir")
             cold_data_props = (cp_cold, density_cold, mu_cold, k_cold)
-            cp_cold = st.number_input("Cold Cp (J/kg.K)", value=cp_cold)
-            density_cold = st.number_input("Cold Density (kg/m³)", min_value=0.001, value=density_cold, format="%.3f")
+            cp_cold = st.number_input("Cold Cp (J/kg.K)", value=cp_cold, disabled=listed_cold)
+            density_cold = st.number_input(
+                "Cold Density (kg/m³)", min_value=0.001, value=density_cold, format="%.3f", disabled=listed_cold
+            )
             manual_cold = is_custom_manual_selection(cold_fluid_sel)
             mu_cold = st.number_input(
                 "Cold Dynamic Viscosity (Pa.s)", value=mu_cold, format="%.6f", disabled=not manual_cold
@@ -1862,11 +1881,6 @@ current_data = {
     "oil_rho": density_hot if oil_on == "hot" else density_cold,
     "oil_mu": mu_hot if oil_on == "hot" else mu_cold,
     "oil_k": k_hot if oil_on == "hot" else k_cold,
-    "oil_typed": [
-        name
-        for name, typed in zip(("cp", "rho", "mu", "k"), hot_typed if oil_on == "hot" else cold_typed, strict=False)
-        if typed is not None
-    ],
     "flue_typed": any(typed is not None for typed in hot_typed[:1]),  # yalnız cp: yoğunluk ve viskozite ısıyı etkilemez
     "orc_fluid_sel": cold_fluid_sel if orc_live_link.is_orc_fluid(cold_fluid_sel) else None,
     "P_evap_bar": st_shell_p_des,

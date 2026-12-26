@@ -79,7 +79,11 @@ def test_gas_composition_and_typed_properties_change_the_result(app):
     assert abs(steam / base - 1) > 0.01
     typed = edit(app, "b", flue_gas_is_manual=True, flue_gas_cp=900.0, flue_gas_rho=0.5, flue_gas_mu=3e-5)
     assert typed < steam
-    typed_oil = edit(app, "c", oil_manual=["oil_cp"], oil_cp=3000.0)
+    # Listedeki yağın özelliği elle değiştirilemez, özel yağınki değiştirilebilir
+    assert edit(app, "c", oil_manual=["oil_cp"], oil_cp=3000.0) == typed
+    assert not {"oil_manual", "oil_cp"} & app.session_state["live_state"].keys()
+    assert all(n.disabled for n in app.number_input if n.label in ("Cold Cp (J/kg.K)", "Cold Density (kg/m³)"))
+    typed_oil = edit(app, "c2", oil_fluid_sel="Custom Oil", oil_manual=["oil_cp"], oil_cp=3000.0)
     assert typed_oil != typed
     # Tekrar otomatik: elle girilen gaz özellikleri hesaptan düşer
     edit(app, "d", flue_gas_is_manual=False)
@@ -141,7 +145,7 @@ def test_target_temperatures_are_celsius_whatever_the_unit(app):
 
 
 def test_unrelated_inputs_keep_typed_live_values(app):
-    edit(app, "a", oil_manual=["oil_cp"], oil_cp=3000.0, sh_shell_fouling=0.0004)
+    edit(app, "a", oil_fluid_sel="Custom Oil", oil_manual=["oil_cp"], oil_cp=3000.0, sh_shell_fouling=0.0004)
     app.number_input(key="cfg_T_cold_in").set_value(121.0).run()
     edit(app, "b", ph_shell_fouling=0.0006)
     live = app.session_state["live_state"]

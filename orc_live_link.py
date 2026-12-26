@@ -290,7 +290,11 @@ def resolve(ss: Any, current_data: dict[str, Any]) -> dict[str, Any]:
     """Konfigürasyon sekmesinden değiştirilmiş canlı değerleri düşür, kalanları current_data'ya işle."""
     state = ss.get(STATE_KEY) or {}
     kept = {}
+    # Listedeki yağın özellikleri yalnızca tablosundan gelir; eski kayıtlardaki elle girilmiş değerler bırakılır
+    listed_oil = current_data.get("oil_fluid_sel") in fluids_db.OIL_LABELS.values()
     for key, entry in state.items():
+        if listed_oil and key in ("oil_manual", "oil_rho", "oil_cp", "oil_mu", "oil_k"):
+            continue
         src = [current_data.get(name) for name in _SOURCES.get(key, ())]
         if entry["src"] is None or entry["src"] == src:
             kept[key] = {"v": entry["v"], "src": src}

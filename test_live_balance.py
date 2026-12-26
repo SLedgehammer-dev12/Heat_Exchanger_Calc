@@ -217,13 +217,14 @@ def test_flow_view_follows_mass_flow_and_isolates_one_fluid():
 
 
 def test_oil_properties_follow_the_temperature_of_each_section():
-    base, cooler, bypass, typed = solve(
+    base, cooler, bypass, typed, custom = solve(
         {},
         {"set": {"b_T_flue_in": 350.0}},
         {"set": {"bypass_ratio": 0.4, "delta_T_pipe_loss": 5.0}},
         {"set": {"oil_manual": ["oil_rho", "oil_mu"], "oil_rho": 900.0, "oil_mu": 0.001}},
+        {"set": {"oil_fluid_sel": "Custom Oil", "oil_rho": 900.0, "oil_mu": 0.001}},
     )
-    for r in (base, cooler, bypass, typed):
+    for r in (base, cooler, bypass, typed, custom):
         assert r["converged"]
         assert abs(energy_gap_kw(r)) < 0.7
         oil = r["oil"]
@@ -239,7 +240,9 @@ def test_oil_properties_follow_the_temperature_of_each_section():
     assert base["max_dp"] == pytest.approx(0.35, rel=1e-3)
     assert base["dp_hx_bar"] == pytest.approx(0.35, rel=1e-3)
     assert cooler["max_dp"] != pytest.approx(0.35, rel=1e-4)
-    assert {typed["oil"][k]["rho"] for k in ("cold", "hot", "sh")} == {900.0}
+    # Listedeki yağın tablosu elle girilen değerle ezilemez; yalnızca özel yağ girilen değeri kullanır
+    assert typed["oil"] == base["oil"]
+    assert {custom["oil"][k]["rho"] for k in ("cold", "hot", "sh")} == {900.0}
 
 
 def test_boiler_ua_from_the_app_is_shared_and_kept_apart_from_the_orc_exchangers():
@@ -313,3 +316,22 @@ def test_fitting_loss_and_cold_start():
 def materialize_oil_cst(oil, temp_c):
     data = materialize_fluid_data(get_fluid_data(oil), temp_c)
     return data["mu"] / data["density"] * 1e6
+
+
+def test_listed_oil_fields_are_read_only_and_custom_oil_starts_from_them():
+    listed, custom, shown, start, restored = run_page(
+        """
+        const listed = oilField('cp', 'Cp', 1500, 3000, 10, 'J/kgK');
+        const shown = shownOil();
+        selectEquipment = () => {};
+        setThermalOil('Custom Oil');
+        const start = { rho: state.oil_rho, cp: state.oil_cp, mu: state.oil_mu, k: state.oil_k };
+        const custom = oilField('cp', 'Cp', 1500, 3000, 10, 'J/kgK');
+        applyValues({ live_state: { oil_fluid_sel: { v: 'Therminol 66' }, oil_manual: { v: ['oil_cp'] }, oil_cp: { v: 9000 } } });
+        console.log(JSON.stringify([listed, custom, shown, start, [state.oil_manual, oilProps(250.0).cp]]));
+        """
+    )
+    assert "readonly" in listed and "oninput" not in listed
+    assert "readonly" not in custom and "onParamInput('oil_cp'" in custom
+    assert start == shown
+    assert restored[0] == [] and restored[1] < 3000

@@ -1528,7 +1528,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       oil_cp: 2300.0,
       oil_mu: 0.00085,
       oil_k: 0.115,
-      oil_typed: [], // oil properties typed in the configuration tab
       flue_typed: false,
       oil_manual: [], // oil properties typed by the user, not taken from the fluid data
       m_oil: 32.0,
@@ -1766,15 +1765,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return orcFluidTsat(p_bar, 'Cyclopentane');
     }
 
-    // Oil properties at a temperature; a value the user typed stays as typed
+    // Oil properties at a temperature. A listed oil always follows its table; only an oil without one uses typed values
     function oilProps(tempC, s = state) {
       const out = { t: tempC, rho: s.oil_rho || 880.0, cp: s.oil_cp || 2300.0, mu: s.oil_mu || 0.00085, k: s.oil_k || 0.115 };
-      const isTyped = k => s.oil_manual.includes('oil_' + k) || s.oil_typed.includes(k);
       const table = OIL_TABLES[s.oil_fluid_sel];
       if (table) {
         const x = Math.max(0.0, Math.min(table.cp.length - 1.001, (tempC - table.t0) / table.dt));
         const i = Math.floor(x);
-        ['rho', 'cp', 'mu', 'k'].forEach(k => { if (!isTyped(k)) out[k] = table[k][i] * Math.pow(table[k][i + 1] / table[k][i], x - i); });
+        ['rho', 'cp', 'mu', 'k'].forEach(k => { out[k] = table[k][i] * Math.pow(table[k][i + 1] / table[k][i], x - i); });
       }
       return out;
     }
@@ -1791,6 +1789,23 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     function shownOil() {
       const oil = oilProps(window.latestCalcResult ? window.latestCalcResult.operating_point.T_oil_return_C : 250.0);
       return { rho: Math.round(oil.rho), cp: Math.round(oil.cp), mu: +oil.mu.toFixed(5), k: +oil.k.toFixed(4) };
+    }
+
+    // Listed oil: read-only, taken from its table. Custom oil: editable
+    function oilField(prop, label, min, max, step, unit) {
+      const val = shownOil()[prop];
+      if (!OIL_TABLES[state.oil_fluid_sel]) return makeParamControl('oil_' + prop, label, min, max, step, val, unit);
+      return `
+        <div class="param-group">
+          <div class="param-title">
+            <span>🔒 ${label}</span>
+            <div class="param-num-wrap">
+              <input type="number" class="param-num-input" id="num_oil_${prop}" value="${val}" readonly aria-label="${label}, yağ tablosundan">
+              <span class="param-unit-badge">${unit}</span>
+            </div>
+          </div>
+        </div>
+      `;
     }
 
     function refreshOilFields() {
@@ -1946,11 +1961,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // The oil circuit at start-up: the same flow with the whole loop full of oil at one low temperature.
     // shortcut: boilers and exchangers scale like a 25 mm tube at 1.5 m/s, until their real tube sizes are linked
     function coldStart(s, d) {
-      const auto = { ...s, oil_manual: [], oil_typed: [] };
       const tubeLoss = (oil, ref) => calcPipeDarcy(25.0, 1.0, 1.5 * ref.rho * Math.PI * 0.025 * 0.025 / 4.0, oil.rho, oil.mu).dp_bar;
       const scaled = (dp, oil, ref) => dp * tubeLoss(oil, ref) / tubeLoss(ref, ref);
       return [20.0, 50.0, 80.0, 120.0, 160.0].map(t => {
-        const oil = oilProps(t, auto);
+        const oil = oilProps(t, s);
         const line = (p, m) => calcPipeDarcy(p.di_mm, p.length_m, m, oil.rho, oil.mu, p.roughness_mm);
         const main = line(s.pipes.return_line, s.m_oil);
         const pipes = line(s.pipes.supply, d.m_active).dp_bar + line(s.pipes.boiler_inlet, s.m_oil).dp_bar + main.dp_bar
@@ -2001,12 +2015,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // Change active thermal oil
     function setThermalOil(oilKey) {
       if (!THERMAL_OILS[oilKey]) return;
-      state.oil_fluid_sel = oilKey;
-      state.oil_typed = [];
       const custom = oilKey === 'Custom Oil';
+      const shown = shownOil(); // a custom oil starts from the values on screen, so nothing jumps
+      state.oil_fluid_sel = oilKey;
       // A custom oil has no entry of its own in the app's fluid list, so its properties go with it
       state.oil_manual = custom ? ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'] : [];
-      const o = custom ? THERMAL_OILS[oilKey] : oilProps(250.0);
+      const o = custom ? shown : oilProps(250.0);
       ['rho', 'cp', 'mu', 'k'].forEach(k => { state['oil_' + k] = o[k]; });
       selectEquipment('pump');
       recalculate();
@@ -2558,7 +2572,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // flows, inlet temperatures and UA values are those of the last design calculation
     function solveDesignPoint() {
       const d = { ...designState };
-      ['orc_fluid_sel', 'oil_fluid_sel', 'oil_manual', 'oil_typed', 'oil_rho', 'oil_cp', 'oil_mu', 'oil_k', 'condenser_type', 'P_evap_bar', 'P_cond_bar', 'whru_solver_method']
+      ['orc_fluid_sel', 'oil_fluid_sel', 'oil_manual', 'oil_rho', 'oil_cp', 'oil_mu', 'oil_k', 'condenser_type', 'P_evap_bar', 'P_cond_bar', 'whru_solver_method']
         .forEach(k => { d[k] = state[k]; });
       const r = solvePlant(d);
       if (!(r.m_cp_actual > 0.01)) return null; // no vapour at the design point: nothing to rate the plant against
@@ -3270,8 +3284,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     function coldStartTable(d) {
       if (!OIL_TABLES[state.oil_fluid_sel]) return '<p class="oil-note">Soğuk çalıştırma kontrolü için sıcaklık tablosu olan bir yağ seçin.</p>';
       const rows = coldStart(state, d);
-      const auto = { ...state, oil_manual: [], oil_typed: [] };
-      const growth = (oilProps(20.0, auto).rho / oilProps(d.t_oil_sup, auto).rho - 1.0) * 100.0;
+      const growth = (oilProps(20.0).rho / oilProps(d.t_oil_sup).rho - 1.0) * 100.0;
       const status = x => x.overload ? '⚠️ Motor yetmez' : x.thick ? '⚠️ Çok koyu' : x.re < 4000 ? '⚠️ Akış yavaş ısınır' : '✅ Uygun';
       return `
         <table class="oil-table">
@@ -3591,8 +3604,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               <button class="btn-balance-action" onclick="autoBalanceBoilerFlows()">⚖️ Otomatik Dengele (%${(100/state.n_boilers).toFixed(0)} Eşit Paylaştır)</button>
             </div>
           ` : ''}
-          ${makeParamControl('oil_cp', 'Kızgın Yağ Özgül Isı (Cp,oil)', 1500, 3000, 10, shownOil().cp, 'J/kgK')}
-          ${makeParamControl('oil_rho', 'Kızgın Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, shownOil().rho, 'kg/m³')}
+          ${oilField('cp', 'Kızgın Yağ Özgül Isı (Cp,oil)', 1500, 3000, 10, 'J/kgK')}
+          ${oilField('rho', 'Kızgın Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, 'kg/m³')}
         `;
 
         let actionsHtml = `
@@ -3855,12 +3868,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               ${oilOptions.map(opt => `<option value="${opt.val}" ${state.oil_fluid_sel === opt.val ? 'selected' : ''}>${opt.label}</option>`).join('')}
             </select>
           </div>
-          ${makeParamControl('oil_rho', 'Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, shownOil().rho, 'kg/m³')}
-          ${makeParamControl('oil_cp', 'Özgül Isı (Cp,oil)', 1500, 3000, 10, shownOil().cp, 'J/kgK')}
-          ${makeParamControl('oil_mu', 'Dinamik Viskozite (μ_oil)', 0.0002, 0.0100, 0.0001, shownOil().mu, 'Pa.s')}
-          ${makeParamControl('oil_k', 'Isıl İletkenlik (k_oil)', 0.08, 0.20, 0.005, shownOil().k, 'W/mK')}
+          ${oilField('rho', 'Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, 'kg/m³')}
+          ${oilField('cp', 'Özgül Isı (Cp,oil)', 1500, 3000, 10, 'J/kgK')}
+          ${oilField('mu', 'Dinamik Viskozite (μ_oil)', 0.0002, 0.0100, 0.0001, 'Pa.s')}
+          ${oilField('k', 'Isıl İletkenlik (k_oil)', 0.08, 0.20, 0.005, 'W/mK')}
           <p class="oil-note">${OIL_TABLES[state.oil_fluid_sel]
-            ? 'Bu alanlar pompa girişindeki değeri gösterir, her hatta sıcaklığa göre yeniden hesaplanır. Elle değiştirilen değer bütün hatlarda sabit kalır, yağ cinsini yeniden seçince otomatik hesaba döner.'
+            ? 'Bu alanlar pompa girişindeki değeri gösterir, her hatta sıcaklığa göre yağın tablosundan yeniden hesaplanır ve elle değiştirilemez. Kendi değerlerinizi girmek için listeden Özel Yağ seçin.'
             : 'Bu yağın sıcaklık tablosu yok: yoğunluk, viskozite ve ısıl iletkenlik bütün hatlarda sabit alınır.'}</p>
           <p class="oil-note">${oilSource(state.oil_fluid_sel)}</p>
         `;
@@ -4187,7 +4200,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         else state[k] = v;
       });
       if (state.pipes.supply.di_mm !== state.pipe_di_mm) state.pipe_di_mm = state.pipes.supply.di_mm;
-      state.oil_typed = initData.oil_typed || [];
+      if (OIL_TABLES[state.oil_fluid_sel]) state.oil_manual = []; // older files may hold typed values for a listed oil
       state.flue_typed = Boolean(initData.flue_typed);
       return Object.fromEntries(live);
     }
