@@ -1535,6 +1535,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       pump_eff: 0.75,
       static_elevation_m: 8.0,
       hx_dp_bar: 0.35,
+      fit_dp_bar: 0.0, // valves, bends and filter, at 32 kg/s; 0 until the user enters it
+      pump_motor_kw: 0.0, // 0 = not entered
 
       // Segmented Piping Network (Darcy-Weisbach)
       pipe_roughness_mm: 0.045,
@@ -1936,6 +1938,28 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const dp_pa = f * (l_m / d_m) * (rho * v * v / 2.0);
       const dp_bar = dp_pa / 1e5;
       return { v, re, f, dp_bar, dp_pa };
+    }
+
+    // Valves, bends and filter: the given loss at 32 kg/s of oil of about 850 kg/m³, growing with the flow squared
+    const fittingLoss = (s, rho) => (s.fit_dp_bar || 0.0) * Math.pow(s.m_oil / 32.0, 2) * 850.0 / rho;
+
+    // The oil circuit at start-up: the same flow with the whole loop full of oil at one low temperature.
+    // shortcut: boilers and exchangers scale like a 25 mm tube at 1.5 m/s, until their real tube sizes are linked
+    function coldStart(s, d) {
+      const auto = { ...s, oil_manual: [], oil_typed: [] };
+      const tubeLoss = (oil, ref) => calcPipeDarcy(25.0, 1.0, 1.5 * ref.rho * Math.PI * 0.025 * 0.025 / 4.0, oil.rho, oil.mu).dp_bar;
+      const scaled = (dp, oil, ref) => dp * tubeLoss(oil, ref) / tubeLoss(ref, ref);
+      return [20.0, 50.0, 80.0, 120.0, 160.0].map(t => {
+        const oil = oilProps(t, auto);
+        const line = (p, m) => calcPipeDarcy(p.di_mm, p.length_m, m, oil.rho, oil.mu, p.roughness_mm);
+        const main = line(s.pipes.return_line, s.m_oil);
+        const pipes = line(s.pipes.supply, d.m_active).dp_bar + line(s.pipes.boiler_inlet, s.m_oil).dp_bar + main.dp_bar
+          + (s.bypass_ratio > 0.01 ? line(s.pipes.bypass, d.m_bypass).dp_bar * s.bypass_ratio : 0.0);
+        const dp_bar = pipes + scaled(d.max_dp, oil, d.oil.boiler) + scaled(d.dp_sh_bar, oil, d.oil.sh) + scaled(d.dp_ph_bar, oil, d.oil.ph) + fittingLoss(s, oil.rho);
+        const W_kW = (s.m_oil / oil.rho) * dp_bar * 1e5 / (s.pump_eff || 0.75) / 1000.0;
+        const cSt = oil.mu / oil.rho * 1e6;
+        return { t, cSt, re: main.re, dp_bar, W_kW, thick: cSt > 300.0, overload: s.pump_motor_kw > 0 && W_kW > s.pump_motor_kw };
+      });
     }
 
     // Automatically balance flow across active WHRU boilers
@@ -2462,8 +2486,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const dp_sh_bar = dp_hx_half * oilLossRatio(oil_sh, oil_ref.sh);
         const dp_ph_bar = dp_hx_half * oilLossRatio(oil_ph, oil_ref.ph);
         const dp_hx_bar = dp_sh_bar + dp_ph_bar;
+        const dp_fit_bar = fittingLoss(s, oil_bin.rho);
         // shortcut: closed circulation loop static elevation head cancels out between riser and downcomer
-        const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar;
+        const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar + dp_fit_bar;
         const new_w_pump_kw = ((s.m_oil / oil_cold.rho) * dp_bar * 1e5) / (s.pump_eff || 0.75) / 1000.0;
 
         // Turbine
@@ -2500,7 +2525,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           t_oil_sh_in_final: t_oil_sh_in, delta_t_loss_final: new_t_oil_sup - t_oil_sh_in, t_cp_sup: orc.t_cp_sup,
           t_oil_sh_out: orc.t_oil_sh_out, t_oil_evap_out: orc.t_oil_evap_out, t_oil_ph_out: orc.t_oil_ph_out, q_pipe_loss, delta_t_pinch: orc.t_oil_evap_out - t_sat, m_cp_actual,
           t_oil_max, max_dp, min_dp, dp_diff: s.n_boilers > 1 ? max_dp - min_dp : 0.0,
-          res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_bar,
+          res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_fit_bar, dp_bar,
           oil: { cold: oil_cold, bin: oil_bin, boiler: oil_boiler, hot: oil_hot, supply: oil_supply, sh: oil_sh, evap: oil_evap, pre: oil_pre, ph: oil_ph },
           pr, dh_is, w_turb_mech_kw, w_turb_kw, w_cp_pump_kw, q_cond, eta_carnot, balance_kw,
           t_oil_sup: new_t_oil_sup, t_oil_ret_mixed: new_t_ret, p_evap, t_c_sat, w_pump_kw: new_w_pump_kw
@@ -2711,7 +2736,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         p_evap, p_cond_actual, t_c_sat, t_sat, t_cp_liq_in, cp_cp_vap, oil_op, m_active, m_bypass, passes, converged, balance_kw,
         q_boiler, q_sh, q_ph, q_orc_total, q_cond, m_cp_actual, t_cp_sup, delta_t_pinch,
         t_oil_sup, t_oil_ret_mixed, t_oil_sh_in_final, delta_t_loss_final, t_oil_sh_out, t_oil_ph_out, t_oil_max,
-        max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_bar, oil,
+        max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_fit_bar, dp_bar, oil,
         pr, dh_is, turb_eta_is, turb_eta_gen, eta_carnot, w_turb_mech_kw, w_turb_kw, w_pump_kw, w_cp_pump_kw, w_cond_parasitic_kw,
         isAirCond, tCool, dtCool, mCool, condInfeasible, boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp
       } = solved;
@@ -2928,6 +2953,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         dp_hx_bar: dp_hx_bar,
         dp_sh_bar: dp_sh_bar,
         dp_ph_bar: dp_ph_bar,
+        dp_fit_bar: dp_fit_bar,
+        m_bypass: m_bypass,
         oil: oil,
         v_oil: v_oil,
         re_oil: re_oil,
@@ -3186,7 +3213,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${data.dp_bar.toFixed(3)} bar`, color: '#0f172a' },
           { label: 'Statik Kot Farkı (kapalı devre, toplama girmez):', val: `${data.dp_static_bar.toFixed(3)} bar (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#475569' }
         ];
-        extra = oilSectionTable(data);
+        if (state.pump_motor_kw > 0) {
+          const load = data.w_pump_kw / state.pump_motor_kw;
+          rows.push({ label: 'Motor Yükü:', val: `%${(load * 100).toFixed(0)} (${state.pump_motor_kw.toFixed(1)} kW motor) ${load > 1 ? '⚠️ Motor yetersiz' : ''}`, color: load > 1 ? '#dc2626' : '#16a34a' });
+        }
+        extra = oilSectionTable(data) + coldStartTable(data);
       }
 
       hud.innerHTML = `
@@ -3213,6 +3244,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const kwPerBar = state.m_oil / d.oil.cold.rho * 1e5 / (state.pump_eff || 0.75) / 1000.0;
       const bypass_dp = state.bypass_ratio > 0.01 ? d.res_byp.dp_bar * state.bypass_ratio : 0.0;
       return [
+        ...(d.dp_fit_bar > 0 ? [['Vana, dirsek, filtre', d.oil.bin, null, d.dp_fit_bar]] : []),
         ['Kazan giriş hattı', d.oil.bin, d.res_bin.v, d.res_bin.dp_bar],
         ['Kazanlar', d.oil.boiler, null, d.max_dp],
         ['Kazan çıkış hattı', d.oil.supply, d.res_supply.v, d.res_supply.dp_bar],
@@ -3233,7 +3265,22 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <tbody>${rows.map(x => `<tr><th scope="row">${x.name}</th><td>${x.T_C.toFixed(0)}</td><td>${x.rho.toFixed(0)}</td><td>${(x.mu * 1000).toFixed(2)}</td><td>${x.v === null ? '-' : x.v.toFixed(2)}</td><td>${x.dp_bar.toFixed(3)}</td><td>${x.W_kW.toFixed(2)}</td></tr>`).join('')}</tbody>
           <tfoot><tr><th scope="row">Toplam</th><td colspan="4"></td><td>${total('dp_bar').toFixed(3)}</td><td>${total('W_kW').toFixed(2)}</td></tr></tfoot>
         </table>
-        <p class="oil-note">Vana, dirsek ve filtre kayıpları dahil değil. Şemadaki yağ basınçları pompa girişinde ${OIL_PUMP_INLET_BAR.toFixed(1)} bar kabulüyle hesaplanır.</p>`;
+        <p class="oil-note">${d.dp_fit_bar > 0 ? '' : 'Vana, dirsek ve filtre kayıpları dahil değil, aşağıdaki alandan girilebilir. '}Şemadaki yağ basınçları pompa girişinde ${OIL_PUMP_INLET_BAR.toFixed(1)} bar kabulüyle hesaplanır.</p>`;
+    }
+
+    function coldStartTable(d) {
+      if (!OIL_TABLES[state.oil_fluid_sel]) return '<p class="oil-note">Soğuk çalıştırma kontrolü için sıcaklık tablosu olan bir yağ seçin.</p>';
+      const rows = coldStart(state, d);
+      const auto = { ...state, oil_manual: [], oil_typed: [] };
+      const growth = (oilProps(20.0, auto).rho / oilProps(d.t_oil_sup, auto).rho - 1.0) * 100.0;
+      const status = x => x.overload ? '⚠️ Motor yetmez' : x.thick ? '⚠️ Çok koyu' : x.re < 4000 ? '⚠️ Akış yavaş ısınır' : '✅ Uygun';
+      return `
+        <table class="oil-table">
+          <caption>Soğuk çalıştırma: aynı debi (${state.m_oil.toFixed(0)} kg/s) soğuk yağla basılırsa</caption>
+          <thead><tr><th scope="col">Yağ °C</th><th scope="col">cSt</th><th scope="col">bar</th><th scope="col">Pompa kW</th><th scope="col">Durum</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><th scope="row">${x.t.toFixed(0)}</th><td>${x.cSt.toFixed(x.cSt < 10 ? 1 : 0)}</td><td>${x.dp_bar.toFixed(2)}</td><td>${x.W_kW.toFixed(1)}</td><td>${status(x)}</td></tr>`).join('')}</tbody>
+        </table>
+        <p class="oil-note">Çok koyu: 300 cSt üstü, santrifüj pompa için genel üst sınır. Akış yavaş ısınır: ana hatta akış laminer veya geçiş bölgesinde, kazan borusunda yağ yerel olarak aşırı ısınabilir. ${state.pump_motor_kw > 0 ? '' : 'Motor kontrolü için motor gücünü aşağıdan girin. '}Yağ 20 °C ile ${d.t_oil_sup.toFixed(0)} °C arasında hacimce %${growth.toFixed(0)} genleşir; genleşme tankı bunu almalı. Kazan ve eşanjör kayıpları 25 mm boru kabulüyle ölçeklenir, pompa verimi sabit alınır.</p>`;
     }
 
     // Equipment Inspector selection & rendering
@@ -3825,6 +3872,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('pump_eff', 'Pompa Verimi (η_pompa)', 0.40, 0.95, 0.05, state.pump_eff, '%', true)}
           ${makeParamControl('static_elevation_m', 'Statik Kot / Yükseklik Farkı (Δz)', 0.0, 30.0, 0.5, state.static_elevation_m, 'm')}
           ${makeParamControl('hx_dp_bar', 'Eşanjörler Direnç Kaybı (ΔP_eşanjör)', 0.10, 1.50, 0.05, state.hx_dp_bar, 'bar')}
+          ${makeParamControl('fit_dp_bar', 'Vana, Dirsek ve Filtre Kaybı (32 kg/s için)', 0.0, 5.0, 0.05, state.fit_dp_bar, 'bar')}
+          ${makeParamControl('pump_motor_kw', 'Pompa Motor Gücü (0: girilmedi)', 0.0, 200.0, 0.5, state.pump_motor_kw, 'kW')}
         `;
 
         c.innerHTML = fluidSelectHtml + hydControlsHtml;
@@ -3896,7 +3945,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       pump_oil_power: {
         title: "🔄 Kızgın Yağ Sirkülasyon Pompası Güç Tüketimi (W_yağ_pompa) Hesaplaması",
         formula: "W_yağ_pompa [kW] = [ (m_yağ / ρ_yağ) × (ΔP_toplam × 10⁵) ] / (η_pompa × 1000)  |  ΔP_hat = f × (L_eq / D_i) × (ρ_yağ × v² / 2)",
-        desc: "Kızgın yağ döngüsünde Therminol 66 akışkanını dolaştıran sirkülasyon pompasının elektrik tüketimidir. Fiziksel hesaplama adımları: 1) Akış Hızı: v = 4×m_yağ / (π×Di²×ρ_yağ) [m/s]. 2) Reynolds Sayısı: Re = ρ_yağ×v×Di / μ_yağ. 3) Darcy Sürtünme Faktörü: f = Swamee-Jain(Re, ε/Di) çelik boru pürüzlülüğü ε=0.045 mm. 4) Hat Basınç Kaybı: ΔP_hat = f×(Leq/Di)×(ρ_yağ×v²/2) [Pa]. Her hatta yağın kendi sıcaklığındaki yoğunluk ve viskozite kullanılır. 5) Toplam Direnç: ΔP_toplam = ΔP_hatlar + ΔP_kazan + ΔP_eşanjörler. 6) Pompa Gücü: Pompa girişindeki yoğunlukla hacimsel debi (V = m_yağ / ρ_giriş) ve pompa verimi ile kW cinsinden elektrik tüketimi hesaplanır."
+        desc: "Kızgın yağ döngüsünde Therminol 66 akışkanını dolaştıran sirkülasyon pompasının elektrik tüketimidir. Fiziksel hesaplama adımları: 1) Akış Hızı: v = 4×m_yağ / (π×Di²×ρ_yağ) [m/s]. 2) Reynolds Sayısı: Re = ρ_yağ×v×Di / μ_yağ. 3) Darcy Sürtünme Faktörü: f = Swamee-Jain(Re, ε/Di) çelik boru pürüzlülüğü ε=0.045 mm. 4) Hat Basınç Kaybı: ΔP_hat = f×(Leq/Di)×(ρ_yağ×v²/2) [Pa]. Her hatta yağın kendi sıcaklığındaki yoğunluk ve viskozite kullanılır. 5) Toplam Direnç: ΔP_toplam = ΔP_hatlar + ΔP_kazan + ΔP_eşanjörler + ΔP_vana,dirsek,filtre. 6) Pompa Gücü: Pompa girişindeki yoğunlukla hacimsel debi (V = m_yağ / ρ_giriş) ve pompa verimi ile kW cinsinden elektrik tüketimi hesaplanır."
       },
       cp_pump_power: {
         title: "💧 Siklopentan Sıvı Besleme Pompası Tüketimi (W_cp_pompa) Hesaplaması",

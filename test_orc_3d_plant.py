@@ -299,7 +299,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
         # 1. Verify dp_static_bar and dp_hx_bar are defined before dp_bar in recalculate() so updatePlant3D is always reached
         idx_dp_hx_def = html.find("const dp_hx_bar =")
-        idx_dp_bar_use = html.find("const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar;")
+        idx_dp_bar_use = html.find("const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar + dp_fit_bar;")
         idx_update_3d = html.find("window.updatePlant3D(plant3DTelemetry);")
         self.assertGreater(idx_dp_hx_def, 0)
         self.assertGreater(idx_dp_bar_use, idx_dp_hx_def)

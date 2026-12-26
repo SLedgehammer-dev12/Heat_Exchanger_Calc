@@ -283,3 +283,33 @@ def test_every_listed_oil_is_read_from_the_database():
         assert live["manual"] == [] and live["q"] > 0, name
         for short, key in (("rho", "density"), ("cp", "cp"), ("k", "k_cond"), ("mu", "mu")):
             assert live["props"][short] == pytest.approx(data[key], rel=0.02), (name, key)
+
+
+def test_fitting_loss_and_cold_start():
+    base, fitted, cold = run_page(
+        """
+        selectEquipment = () => {};
+        const solved = () => solvePlant(state, solveDesignPoint());
+        const base = solved();
+        const cold = coldStart(state, base);
+        state.fit_dp_bar = 1.0;
+        state.pump_motor_kw = 5.0;
+        const fitted = solved();
+        const full = { ...fitted, cold: coldStart(state, fitted), sum: oilSections(fitted).reduce((a, x) => a + x.dp_bar, 0) };
+        console.log(JSON.stringify([base, full, cold]));
+        """
+    )
+    assert base["dp_fit_bar"] == 0
+    assert fitted["dp_fit_bar"] == pytest.approx(1.0, rel=0.02)
+    assert fitted["sum"] == pytest.approx(fitted["dp_bar"], abs=1e-6)
+    assert fitted["w_pump_kw"] == pytest.approx(base["w_pump_kw"] * fitted["dp_bar"] / base["dp_bar"], rel=0.01)
+    # Soğuk yağ daha koyudur: kayıp ve güç sıcaklık düştükçe artar, sıcakta çalışma noktasına yaklaşır
+    assert [x["dp_bar"] for x in cold] == sorted((x["dp_bar"] for x in cold), reverse=True)
+    assert cold[-1]["dp_bar"] > base["dp_bar"]
+    assert cold[0]["cSt"] == pytest.approx(materialize_oil_cst("Therminol 66", 20.0), rel=0.01)
+    assert not any(x["overload"] for x in cold) and fitted["cold"][0]["overload"]
+
+
+def materialize_oil_cst(oil, temp_c):
+    data = materialize_fluid_data(get_fluid_data(oil), temp_c)
+    return data["mu"] / data["density"] * 1e6
