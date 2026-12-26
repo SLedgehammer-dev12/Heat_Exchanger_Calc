@@ -386,8 +386,17 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     .pipe-line { fill: none; stroke-linecap: round; transition: stroke 0.3s ease, stroke-width 0.3s ease; }
     .pipe-flow {
       stroke-dasharray: 6, 8;
-      animation: flowAnim 1.2s linear infinite;
+      animation: flowAnim 1.2s linear infinite; /* duration follows the mass flow, see refreshFlowView */
+      marker-end: url(#flowArrow);
     }
+    .pipe-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
+    .flow-off { opacity: 0.12 !important; }
+    .flow-off.pipe-flow, .flow-off .pipe-flow { visibility: hidden; }
+    .flow-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 8px 0; font-size: 12px; color: #475569; }
+    .flow-bar button { font: inherit; font-weight: 600; padding: 2px 10px; border: 1px solid #94a3b8; border-radius: 12px; background: #ffffff; color: #0f172a; cursor: pointer; }
+    .flow-chip::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 50%; background: var(--fluid); }
+    .flow-chip[aria-pressed="false"] { background: #e2e8f0; color: #475569; text-decoration: line-through; }
+    .flow-chip[aria-pressed="false"]::before { background: transparent; box-shadow: inset 0 0 0 2px var(--fluid); }
     @keyframes flowAnim {
       from { stroke-dashoffset: 28; }
       to { stroke-dashoffset: 0; }
@@ -398,7 +407,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       pointer-events: stroke;
       transition: stroke-width 0.15s ease, filter 0.15s ease, stroke 0.15s ease;
     }
-    .pipe-clickable:hover {
+    .pipe-clickable:hover, .pipe-clickable:has(+ .pipe-hit:hover) {
       stroke-width: 8px !important;
       filter: drop-shadow(0 0 6px #0284c7) !important;
     }
@@ -896,6 +905,15 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         </select>
         <button type="button" id="btn_change_clear" onclick="clearChange()">Temizle</button>
       </div>
+      <div class="flow-bar" role="group" aria-label="Gösterilen akışlar">
+        <span>Akışlar:</span>
+        <button type="button" class="flow-chip" data-fluid="oil" aria-pressed="true" style="--fluid:#dc2626" onclick="toggleFluid('oil')">Yağ</button>
+        <button type="button" class="flow-chip" data-fluid="vapour" aria-pressed="true" style="--fluid:#9333ea" onclick="toggleFluid('vapour')">Buhar</button>
+        <button type="button" class="flow-chip" data-fluid="liquid" aria-pressed="true" style="--fluid:#0891b2" onclick="toggleFluid('liquid')">Sıvı</button>
+        <button type="button" class="flow-chip" data-fluid="coolant" aria-pressed="true" style="--fluid:#2563eb" onclick="toggleFluid('coolant')">Soğutma havası / suyu</button>
+        <button type="button" id="btn_flow_all" style="display:none" onclick="focusFluid(null)">Tümünü göster</button>
+        <span>Boruya tıklayınca yalnız o akışkan kalır.</span>
+      </div>
 
       <div class="schematic-scroll" tabindex="0" role="region" aria-label="P&amp;ID şeması">
       <svg id="schematic_svg" viewBox="0 0 1520 620" style="width: 100%; height: auto;">
@@ -910,6 +928,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <linearGradient id="gradPump" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#e2e8f0"/><stop offset="100%" stop-color="#cbd5e1"/></linearGradient>
           <linearGradient id="gradCond" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="100%" stop-color="#bae6fd"/></linearGradient>
           <linearGradient id="gradCPPump" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ede9fe"/><stop offset="100%" stop-color="#ddd6fe"/></linearGradient>
+          <marker id="flowArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="13" markerHeight="13" markerUnits="userSpaceOnUse" orient="auto">
+            <path d="M 1 1 L 9 5 L 1 9 z" fill="#ffffff" stroke="#0f172a" stroke-width="1.4" stroke-linejoin="round"/>
+          </marker>
           <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
             <feDropShadow dx="0" dy="2" stdDeviation="2" flood-opacity="0.12"/>
           </filter>
@@ -946,44 +967,44 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
         <!-- 2. Cold Oil Distribution Manifold: Pump -> Bottom Header -> Boilers 1..5 -->
         <!-- Main pump vertical rise to header at y=275 -->
-        <path id="pipe_pump_rise" d="M 320 420 L 320 275" stroke="#854d0e" stroke-width="6" class="pipe-line pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')" title="Kazan Dağıtım Hattı (Tıkla & Düzenle)"/>
-        <path id="pipe_pump_rise_flow" d="M 320 420 L 320 275" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')"/>
+        <path id="pipe_pump_rise" data-line="oil_mixed" d="M 320 420 L 320 275" stroke="#854d0e" stroke-width="6" class="pipe-line pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')" title="Kazan Dağıtım Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_pump_rise_flow" data-line="oil_mixed" d="M 320 420 L 320 275" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')"/>
 
         <!-- Common bottom distribution header from WHRU-1 to pump -->
-        <path id="pipe_cold_header_base" d="M 135 275 L 320 275" stroke="#854d0e" stroke-width="6" class="pipe-line pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')" title="Kazan Dağıtım Hattı (Tıkla & Düzenle)"/>
-        <path id="pipe_cold_header_base_flow" d="M 320 275 L 135 275" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')"/>
+        <path id="pipe_cold_header_base" data-line="oil_mixed" d="M 135 275 L 320 275" stroke="#854d0e" stroke-width="6" class="pipe-line pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')" title="Kazan Dağıtım Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_cold_header_base_flow" data-line="oil_mixed" d="M 320 275 L 135 275" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')"/>
         <path id="pipe_cold_manifold" d="M 135 275 L 320 275" stroke="none" fill="none" opacity="0"/>
 
         <!-- WHRU-1 Cold Riser -->
-        <g id="pipe_cold_b1_group" class="pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
+        <g id="pipe_cold_b1_group" data-line="oil_mixed" class="pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
           <path d="M 135 275 L 135 245" stroke="#854d0e" stroke-width="5" class="pipe-line"/>
           <path d="M 135 275 L 135 245" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="135" cy="275" r="4.5" fill="#854d0e" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-2 Cold Riser (Dynamic) -->
-        <g id="pipe_cold_b2_group" class="whru2-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
+        <g id="pipe_cold_b2_group" data-line="oil_mixed" class="whru2-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
           <path d="M 245 275 L 245 245" stroke="#854d0e" stroke-width="5" class="pipe-line"/>
           <path d="M 245 275 L 245 245" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="245" cy="275" r="4.5" fill="#854d0e" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-3 Cold Header Extension & Riser (Dynamic) -->
-        <g id="pipe_cold_b3_group" class="whru3-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
+        <g id="pipe_cold_b3_group" data-line="oil_mixed" class="whru3-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
           <path d="M 320 275 L 355 275 L 355 245" stroke="#854d0e" stroke-width="5" class="pipe-line"/>
           <path d="M 320 275 L 355 275 L 355 245" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="355" cy="275" r="4.5" fill="#854d0e" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-4 Cold Header Extension & Riser (Dynamic) -->
-        <g id="pipe_cold_b4_group" class="whru4-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
+        <g id="pipe_cold_b4_group" data-line="oil_mixed" class="whru4-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
           <path d="M 355 275 L 465 275 L 465 245" stroke="#854d0e" stroke-width="5" class="pipe-line"/>
           <path d="M 355 275 L 465 275 L 465 245" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="465" cy="275" r="4.5" fill="#854d0e" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-5 Cold Header Extension & Riser (Dynamic) -->
-        <g id="pipe_cold_b5_group" class="whru5-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
+        <g id="pipe_cold_b5_group" data-line="oil_mixed" class="whru5-element pipe-clickable pipe-bin" onclick="selectEquipment('pipe_boiler_inlet')">
           <path d="M 465 275 L 575 275 L 575 245" stroke="#854d0e" stroke-width="5" class="pipe-line"/>
           <path d="M 465 275 L 575 275 L 575 245" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="575" cy="275" r="4.5" fill="#854d0e" stroke="#ffffff" stroke-width="1.5"/>
@@ -991,7 +1012,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
         <!-- 3. Hot Oil Collection Manifold: Boiler Outlets -> Top Header (y=80) -> 3-Way Valve -->
         <!-- WHRU-1 Hot Riser & Base Top Header -->
-        <g id="pipe_hot_b1_group" class="pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')" title="Kızgın Yağ Sıcak Besleme Hattı (Tıkla & Düzenle)">
+        <g id="pipe_hot_b1_group" data-line="oil_sup" class="pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')" title="Kızgın Yağ Sıcak Besleme Hattı (Tıkla & Düzenle)">
           <path id="pipe_oil_sup_b1" d="M 135 105 L 135 80" stroke="#dc2626" stroke-width="5" class="pipe-line"/>
           <path d="M 135 105 L 135 80" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="135" cy="80" r="4.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
@@ -1000,28 +1021,28 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         </g>
 
         <!-- WHRU-2 Hot Riser (Dynamic) -->
-        <g id="pipe_hot_b2_group" class="whru2-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
+        <g id="pipe_hot_b2_group" data-line="oil_sup" class="whru2-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
           <path d="M 245 105 L 245 80" stroke="#dc2626" stroke-width="5" class="pipe-line"/>
           <path d="M 245 105 L 245 80" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="245" cy="80" r="4.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-3 Hot Riser (Dynamic) -->
-        <g id="pipe_hot_b3_group" class="whru3-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
+        <g id="pipe_hot_b3_group" data-line="oil_sup" class="whru3-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
           <path d="M 355 105 L 355 80" stroke="#dc2626" stroke-width="5" class="pipe-line"/>
           <path d="M 355 105 L 355 80" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="355" cy="80" r="4.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-4 Hot Riser (Dynamic) -->
-        <g id="pipe_hot_b4_group" class="whru4-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
+        <g id="pipe_hot_b4_group" data-line="oil_sup" class="whru4-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
           <path d="M 465 105 L 465 80" stroke="#dc2626" stroke-width="5" class="pipe-line"/>
           <path d="M 465 105 L 465 80" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="465" cy="80" r="4.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
         </g>
 
         <!-- WHRU-5 Hot Riser (Dynamic) -->
-        <g id="pipe_hot_b5_group" class="whru5-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
+        <g id="pipe_hot_b5_group" data-line="oil_sup" class="whru5-element pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')">
           <path d="M 575 105 L 575 80" stroke="#dc2626" stroke-width="5" class="pipe-line"/>
           <path d="M 575 105 L 575 80" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
           <circle cx="575" cy="80" r="4.5" fill="#dc2626" stroke="#ffffff" stroke-width="1.5"/>
@@ -1029,46 +1050,47 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
         <g class="pid-downstream">
         <!-- 4. 3-Way Valve straight outlet to Superheater Shell Inlet (Top Nozzle) -->
-        <path id="pipe_oil_to_sh" d="M 740 140 L 780 140 L 780 75 L 890 75 L 890 90" stroke="#dc2626" stroke-width="5" class="pipe-line pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')" title="Kızgın Yağ Besleme Hattı (Tıkla & Düzenle)"/>
-        <path id="pipe_oil_to_sh_flow" d="M 740 140 L 780 140 L 780 75 L 890 75 L 890 90" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')"/>
+        <path id="pipe_oil_to_sh" data-line="oil_sh_in" d="M 740 140 L 780 140 L 780 75 L 890 75 L 890 90" stroke="#dc2626" stroke-width="5" class="pipe-line pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')" title="Kızgın Yağ Besleme Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_oil_to_sh_flow" data-line="oil_sh_in" d="M 740 140 L 780 140 L 780 75 L 890 75 L 890 90" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-sup" onclick="selectEquipment('pipe_supply')"/>
 
         <!-- 5. 3-Way Valve By-Pass Line downward to mixer -->
-        <path id="pipe_bypass" d="M 720 160 L 720 460 L 820 460" stroke="#f59e0b" stroke-width="4" stroke-dasharray="4,4" class="pipe-line pipe-clickable pipe-byp" onclick="selectEquipment('pipe_bypass')" title="By-Pass Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_bypass" data-line="bypass" d="M 720 160 L 720 460 L 820 460" stroke="#f59e0b" stroke-width="4" stroke-dasharray="4,4" class="pipe-line pipe-clickable pipe-byp" onclick="selectEquipment('pipe_bypass')" title="By-Pass Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_bypass_flow" data-line="bypass" d="M 720 160 L 720 460 L 820 460" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow pipe-clickable pipe-byp" onclick="selectEquipment('pipe_bypass')"/>
 
         <!-- 6. Series Intermediate Oil Line: Superheater Bottom Shell Outlet -> Preheater U-Tube Inlet -->
-        <path id="pipe_oil_mid" d="M 980 185 L 980 280" stroke="#ea580c" stroke-width="5" class="pipe-line"/>
-        <path id="pipe_oil_mid_flow" d="M 980 185 L 980 280" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
+        <path id="pipe_oil_mid" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ea580c" stroke-width="5" class="pipe-line"/>
+        <path id="pipe_oil_mid_flow" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
 
         <!-- 7. Oil Return from Preheater to Mixer -->
-        <path id="pipe_oil_ret" d="M 860 350 L 820 350 L 820 460" stroke="#ca8a04" stroke-width="5" class="pipe-line pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')" title="Kızgın Yağ Dönüş / Emiş Hattı (Tıkla & Düzenle)"/>
-        <path id="pipe_oil_ret_flow" d="M 860 350 L 820 350 L 820 460" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')"/>
+        <path id="pipe_oil_ret" data-line="oil_ret" d="M 860 350 L 820 350 L 820 460" stroke="#ca8a04" stroke-width="5" class="pipe-line pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')" title="Kızgın Yağ Dönüş / Emiş Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_oil_ret_flow" data-line="oil_ret" d="M 860 350 L 820 350 L 820 460" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')"/>
 
         </g>
         <!-- 8. Mixed Oil from Mixer back to Circulation Pump -->
-        <path id="pipe_mixed_to_pump" d="M 820 460 L 350 460 L 350 450" stroke="#854d0e" stroke-width="5" class="pipe-line pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')" title="Kızgın Yağ Dönüş / Emiş Hattı (Tıkla & Düzenle)"/>
-        <path id="pipe_mixed_to_pump_flow" d="M 820 460 L 350 460 L 350 450" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')"/>
+        <path id="pipe_mixed_to_pump" data-line="oil_mixed" d="M 820 460 L 350 460 L 350 450" stroke="#854d0e" stroke-width="5" class="pipe-line pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')" title="Kızgın Yağ Dönüş / Emiş Hattı (Tıkla & Düzenle)"/>
+        <path id="pipe_mixed_to_pump_flow" data-line="oil_mixed" d="M 820 460 L 350 460 L 350 450" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')"/>
 
         <g class="pid-downstream">
         <!-- 9. Cyclopentane Closed Loop Lines -->
         <!-- Saturated vapor from Kettle Reboiler Dome to Superheater -->
-        <path id="pipe_cp_vap" d="M 935 260 L 935 220 L 830 220 L 830 138 L 860 138" stroke="#9333ea" stroke-width="5" class="pipe-line"/>
-        <path id="pipe_cp_vap_flow" d="M 935 260 L 935 220 L 830 220 L 830 138 L 860 138" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow"/>
+        <path id="pipe_cp_vap" data-line="cp_vap" d="M 935 260 L 935 220 L 830 220 L 830 138 L 860 138" stroke="#9333ea" stroke-width="5" class="pipe-line"/>
+        <path id="pipe_cp_vap_flow" data-line="cp_vap" d="M 935 260 L 935 220 L 830 220 L 830 138 L 860 138" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow"/>
 
         <!-- Superheated vapor from Superheater to Turbine -->
-        <path id="pipe_cp_sup" d="M 1010 138 L 1180 138" stroke="#c026d3" stroke-width="5" class="pipe-line"/>
-        <path id="pipe_cp_sup_flow" d="M 1010 138 L 1180 138" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow"/>
+        <path id="pipe_cp_sup" data-line="cp_sup" d="M 1010 138 L 1180 138" stroke="#c026d3" stroke-width="5" class="pipe-line"/>
+        <path id="pipe_cp_sup_flow" data-line="cp_sup" d="M 1010 138 L 1180 138" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow"/>
 
         <!-- Turbine exhaust low pressure vapor to Condenser -->
-        <path id="pipe_turb_to_cond" d="M 1215 180 L 1215 230" stroke="#a855f7" stroke-width="4.5" class="pipe-line"/>
-        <path id="pipe_turb_to_cond_flow" d="M 1215 180 L 1215 230" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
+        <path id="pipe_turb_to_cond" data-line="cp_exh" d="M 1215 180 L 1215 230" stroke="#a855f7" stroke-width="4.5" class="pipe-line"/>
+        <path id="pipe_turb_to_cond_flow" data-line="cp_exh" d="M 1215 180 L 1215 230" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
 
         <!-- Condenser liquid outlet to Feed Pump -->
-        <path id="pipe_cond_to_pump" d="M 1215 315 L 1215 350" stroke="#0284c7" stroke-width="4.5" class="pipe-line"/>
-        <path id="pipe_cond_to_pump_flow" d="M 1215 315 L 1215 350" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
+        <path id="pipe_cond_to_pump" data-line="cp_cond" d="M 1215 315 L 1215 350" stroke="#0284c7" stroke-width="4.5" class="pipe-line"/>
+        <path id="pipe_cond_to_pump_flow" data-line="cp_cond" d="M 1215 315 L 1215 350" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
 
         <!-- High pressure liquid feed from Feed Pump to Preheater -->
-        <path id="pipe_cp_to_ph" d="M 1200 370 L 1050 370 L 1050 350 L 1010 350" stroke="#0284c7" stroke-width="4.5" class="pipe-line"/>
-        <path id="pipe_cp_to_ph_flow" d="M 1200 370 L 1050 370 L 1050 350 L 1010 350" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
+        <path id="pipe_cp_to_ph" data-line="cp_liq" d="M 1200 370 L 1050 370 L 1050 350 L 1010 350" stroke="#0284c7" stroke-width="4.5" class="pipe-line"/>
+        <path id="pipe_cp_to_ph_flow" data-line="cp_liq" d="M 1200 370 L 1050 370 L 1050 350 L 1010 350" stroke="#ffffff" stroke-width="1.5" class="pipe-line pipe-flow"/>
 
         </g>
         <!-- ================= EQUIPMENT NODES ================= -->
@@ -1194,14 +1216,21 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <text id="lbl_turb_w" x="1207" y="209" text-anchor="middle" font-size="10.5" font-weight="700" fill="#9333ea">P = 820 kW</text>
         </g>
 
-        <!-- 11. ORC Condenser (Dynamic ACC A-Frame / Water Shell & Tube) -->
+        <!-- 11. ORC Condenser (Dynamic ACC / Water Shell & Tube) -->
         <g id="node_condenser" class="equipment-node" onclick="selectEquipment('condenser')">
           <rect x="1160" y="230" width="110" height="85" rx="6" fill="url(#gradCond)" stroke="#0284c7" stroke-width="2.2" filter="url(#shadow)"/>
-          <!-- ACC A-Frame Finned Tube Bundle + Axial Fan Visual (Default Active) -->
+          <!-- ACC Finned Tube Bundle (flat or A-frame, follows the 3D look) + Axial Fan Visual (Default Active) -->
           <g id="svg_cond_acc">
-            <polygon points="1175,274 1215,248 1255,274" fill="none" stroke="#0369a1" stroke-width="2.2" stroke-linejoin="round"/>
-            <line x1="1185" y1="268" x2="1215" y2="248" stroke="#0284c7" stroke-width="1.2" stroke-dasharray="2,2"/>
-            <line x1="1245" y1="268" x2="1215" y2="248" stroke="#0284c7" stroke-width="1.2" stroke-dasharray="2,2"/>
+            <g id="svg_acc_flat">
+              <rect x="1174" y="251" width="82" height="14" rx="1.5" fill="#e0f2fe" stroke="#0369a1" stroke-width="1.8"/>
+              <path d="M 1177 255.5 H 1253 M 1177 260.5 H 1253" stroke="#0284c7" stroke-width="1.4" stroke-dasharray="2,1.5"/>
+              <path d="M 1178 265 V 279 M 1252 265 V 279" stroke="#0369a1" stroke-width="1.6"/>
+            </g>
+            <g id="svg_acc_aframe" style="display:none;">
+              <polygon points="1175,274 1215,248 1255,274" fill="none" stroke="#0369a1" stroke-width="2.2" stroke-linejoin="round"/>
+              <line x1="1185" y1="268" x2="1215" y2="248" stroke="#0284c7" stroke-width="1.2" stroke-dasharray="2,2"/>
+              <line x1="1245" y1="268" x2="1215" y2="248" stroke="#0284c7" stroke-width="1.2" stroke-dasharray="2,2"/>
+            </g>
             <ellipse cx="1200" cy="279" rx="11" ry="4" fill="#38bdf8" stroke="#0369a1" stroke-width="1.2"/>
             <ellipse cx="1230" cy="279" rx="11" ry="4" fill="#38bdf8" stroke="#0369a1" stroke-width="1.2"/>
           </g>
@@ -1228,61 +1257,61 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         <!-- ================= FLUID LINE INFORMATION BADGES (Live Overlays) ================= -->
 
         <!-- 1. Hot Oil Supply Header Badge (Top Manifold Header) -->
-        <g id="badge_line_oil_sup" class="fluid-badge" transform="translate(522, 90)">
+        <g id="badge_line_oil_sup" data-line="oil_sup" class="fluid-badge" transform="translate(522, 90)">
           <rect width="150" height="36" rx="5" stroke="#dc2626"/>
           <text id="txt_oil_sup_fluid" text-anchor="middle" fill="#dc2626"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 1b. Superheater Oil Inlet Badge (After pipe loss / manual setting) -->
-        <g id="badge_line_sh_in" class="fluid-badge" transform="translate(785, 30)">
+        <g id="badge_line_sh_in" data-line="oil_sh_in" class="fluid-badge" transform="translate(785, 30)">
           <rect width="150" height="36" rx="5" stroke="#ea580c"/>
           <text id="txt_sh_in_fluid" text-anchor="middle" fill="#ea580c"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 2. Intermediate Oil Line Badge (Between SH and Evap) -->
-        <g id="badge_line_oil_mid" class="fluid-badge" transform="translate(990, 204)">
+        <g id="badge_line_oil_mid" data-line="oil_mid" class="fluid-badge" transform="translate(990, 204)">
           <rect width="150" height="36" rx="5" stroke="#ea580c"/>
           <text id="txt_oil_mid_fluid" text-anchor="middle" fill="#ea580c"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 3. Oil Return Line Badge (After Evaporator to Mixer) -->
-        <g id="badge_line_oil_ret" class="fluid-badge" transform="translate(832, 392)">
+        <g id="badge_line_oil_ret" data-line="oil_ret" class="fluid-badge" transform="translate(832, 392)">
           <rect width="150" height="36" rx="5" stroke="#ca8a04"/>
           <text id="txt_oil_ret_fluid" text-anchor="middle" fill="#ca8a04"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 4. Mixed Oil Return to Pump Line Badge -->
-        <g id="badge_line_oil_mixed" class="fluid-badge" transform="translate(650, 470)">
+        <g id="badge_line_oil_mixed" data-line="oil_mixed" class="fluid-badge" transform="translate(650, 470)">
           <rect width="150" height="36" rx="5" stroke="#854d0e"/>
           <text id="txt_oil_mixed_fluid" text-anchor="middle" fill="#854d0e"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 5. Cyclopentane Saturated Vapor (Evap Dome -> SH) -->
-        <g id="badge_line_cp_vap" class="fluid-badge" transform="translate(728, 226)">
+        <g id="badge_line_cp_vap" data-line="cp_vap" class="fluid-badge" transform="translate(728, 226)">
           <rect width="130" height="36" rx="5" stroke="#9333ea"/>
           <text id="txt_cp_vap_fluid" text-anchor="middle" fill="#9333ea"><tspan x="65" y="15"></tspan><tspan class="fluid-badge-sub" x="65" y="30"></tspan></text>
         </g>
 
         <!-- 6. Cyclopentane Superheated Vapor (SH -> Turbine) -->
-        <g id="badge_line_cp_sup" class="fluid-badge" transform="translate(1018, 92)">
+        <g id="badge_line_cp_sup" data-line="cp_sup" class="fluid-badge" transform="translate(1018, 92)">
           <rect width="150" height="36" rx="5" stroke="#c026d3"/>
           <text id="txt_cp_sup_fluid" text-anchor="middle" fill="#c026d3"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 7. Cyclopentane Turbine Exhaust to Condenser -->
-        <g id="badge_line_cp_exh" class="fluid-badge" transform="translate(1260, 184)">
+        <g id="badge_line_cp_exh" data-line="cp_exh" class="fluid-badge" transform="translate(1260, 184)">
           <rect width="160" height="36" rx="5" stroke="#a855f7"/>
           <text id="txt_cp_exh_fluid" text-anchor="middle" fill="#a855f7"><tspan x="80" y="15"></tspan><tspan class="fluid-badge-sub" x="80" y="30"></tspan></text>
         </g>
 
         <!-- 8. Cyclopentane Liquid Return to Preheater -->
-        <g id="badge_line_cp_liq" class="fluid-badge" transform="translate(1010, 392)">
+        <g id="badge_line_cp_liq" data-line="cp_liq" class="fluid-badge" transform="translate(1010, 392)">
           <rect width="150" height="36" rx="5" stroke="#0284c7"/>
           <text id="txt_cp_liq_fluid" text-anchor="middle" fill="#0284c7"><tspan x="75" y="15"></tspan><tspan class="fluid-badge-sub" x="75" y="30"></tspan></text>
         </g>
 
         <!-- 9. Condenser Cooling Water Badge -->
-        <g id="badge_line_cw" class="fluid-badge" transform="translate(1280, 248)">
+        <g id="badge_line_cw" data-line="coolant" class="fluid-badge" transform="translate(1280, 248)">
           <rect width="170" height="36" rx="5" stroke="#0284c7"/>
           <text id="txt_cw_fluid" text-anchor="middle" fill="#0284c7"><tspan x="85" y="15"></tspan><tspan class="fluid-badge-sub" x="85" y="30"></tspan></text>
         </g>
@@ -1698,7 +1727,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     function layoutSchematic() {
       const dx = 90 - (5 - Math.max(2, state.n_boilers)) * 110;
       document.querySelectorAll('.pid-downstream').forEach(g => g.setAttribute('transform', `translate(${dx}, 0)`));
-      const setD = (id, d) => ['', '_flow'].forEach(suffix => document.getElementById(id + suffix).setAttribute('d', d));
+      const setD = (id, d) => ['', '_flow', '_hit'].forEach(suffix => {
+        const el = document.getElementById(id + suffix); // the _hit copy exists only after initFlowView2D
+        if (el) el.setAttribute('d', d);
+      });
       setD('pipe_oil_sup_manifold', `M 135 80 L ${680 + dx} 80 L ${680 + dx} 140 L ${700 + dx} 140`);
       setD('pipe_mixed_to_pump', `M ${820 + dx} 460 L 350 460 L 350 450`);
       document.getElementById('schematic_svg').setAttribute('viewBox', `30 8 ${1435 + dx} 552`);
@@ -2813,8 +2845,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           bypassPipe.style.stroke = '#f59e0b';
           bypassPipe.style.strokeWidth = 3 + state.bypass_ratio * 4;
           bypassPipe.style.opacity = '1.0';
+          bypassPipe.style.strokeDasharray = 'none';
         } else {
           bypassPipe.style.opacity = '0.25';
+          bypassPipe.style.strokeDasharray = '';
         }
       }
 
@@ -2896,7 +2930,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         superheater: { Q_kW: q_sh / 1000.0, T_oil_in: t_oil_sh_in_final, T_cp_out: t_cp_sup },
         boiler: { Q_kW: q_ph / 1000.0, T_oil_out: t_oil_ph_out, T_sat: t_sat },
         turbine: { W_mech_kW: w_turb_mech_kw, W_el_kW: w_turb_kw, eta_is: turb_eta_is, dh_is_kJ: dh_is / 1000.0, pr: pr },
-        condenser: { Q_kW: q_cond / 1000.0, type: state.condenser_type, W_parasitic_kW: w_cond_parasitic_kw, T_coolant_in_C: isAirCond ? state.T_air_in : state.T_cw_in, m_cw_kg_s: mCool },
+        condenser: { Q_kW: q_cond / 1000.0, type: state.condenser_type, W_parasitic_kW: w_cond_parasitic_kw, T_coolant_in_C: tCool, T_coolant_out_C: tCool + dtCool, m_cw_kg_s: mCool },
         pump_oil: { W_kW: w_pump_kw, m_oil: state.m_oil, dp_bar: dp_bar },
         pump_cp: { W_kW: w_cp_pump_kw, m_cp: m_cp_actual, T_liq_C: t_cp_liq_in, dp_bar: Math.max(0.0, p_evap - p_cond_actual) },
         valve: { bypass_pct: state.bypass_ratio * 100.0, m_bypass_kg_s: m_bypass, m_active_kg_s: m_active },
@@ -2907,8 +2941,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         // Stream temperatures by pipe run, for the 3D pipe colours
         lines: {
           oil_sup: t_oil_sup, oil_sh_in: t_oil_sh_in_final, oil_mid: t_oil_sh_out, oil_ret: t_oil_ph_out, oil_mixed: t_oil_ret_mixed, bypass: t_oil_sh_in_final,
-          cp_vap: t_sat, cp_sup: t_cp_sup, cp_exh: t_cp_exh, cp_cond: t_c_sat, cp_liq: t_cp_liq_in
+          cp_vap: t_sat, cp_sup: t_cp_sup, cp_exh: t_cp_exh, cp_cond: t_c_sat, cp_liq: t_cp_liq_in, coolant: tCool, coolant_out: tCool + dtCool
         },
+        // Pressures shown on the line badges, for the pipe tooltips
+        lines_bar: {
+          oil_sup: Number(p_oil_sup_bar), oil_mid: Number(p_oil_mid_bar), oil_ret: Number(p_oil_ret_bar),
+          cp_vap: p_evap, cp_sup: p_evap, cp_exh: p_cond_actual, cp_cond: p_cond_actual, cp_liq: p_evap
+        },
+        fluids: { oil: oilName, orc: orcName, coolant: isAirCond ? 'Hava' : 'Su' },
         orc: { W_net_kW: w_net_kw, fluid: state.orc_fluid_sel, eta_cycle: (q_orc_total > 0 ? (w_net_kw / (q_orc_total / 1000.0)) : 0.0) }
       };
       window.latestCalcResult = plant3DTelemetry;

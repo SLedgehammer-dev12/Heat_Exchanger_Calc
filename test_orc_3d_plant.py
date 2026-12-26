@@ -1,5 +1,6 @@
 """Unit tests for the 3D Industrial Plant / Digital Twin Component."""
 
+import itertools
 import math
 import re
 import unittest
@@ -194,6 +195,9 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
         sh_to_turb = extract_pts("shToTurbWaypoints")
         turb_to_acc = extract_pts("turbToAccWaypoints")
+        # Düz soğutucunun buhar hattı ünitenin (x -23..7, z 25.6..38.4) üstünden geçmemeli
+        for (x1, _, z1), (x2, _, z2) in itertools.pairwise(extract_pts("turbToFlatAccWaypoints")):
+            self.assertTrue(min(x1, x2) - 0.65 > 7.0 or max(z1, z2) + 0.65 < 25.6)
         turb_to_water = extract_pts("turbToWaterCondWaypoints")
         cond_to_pump = extract_pts("condToPumpWaypoints")
 
@@ -242,6 +246,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
             "phToShVaporWaypoints",
             "shToTurbWaypoints",
             "turbToAccWaypoints",
+            "turbToFlatAccWaypoints",
             "turbToWaterCondWaypoints",
         ]
         for name in waypoint_names:

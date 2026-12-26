@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from orc_3d_plant_component import get_orc_3d_plant_js
 from orc_schematic_component import get_orc_schematic_html
 
 NODE = shutil.which("node")
@@ -187,3 +188,29 @@ def test_typed_gas_density_does_not_change_the_heat():
     assert out["cp"][0] > out["auto"] * 1.02
     assert out["cp"][1] is False  # konfigürasyonda girilen cp korunur
     assert out["sent"] and not out["autoSent"]
+
+
+def test_flow_view_follows_mass_flow_and_isolates_one_fluid():
+    out = run_page(
+        get_orc_3d_plant_js()
+        + """
+    selectEquipment = () => {};
+    const rates = m => { state.m_oil = m; recalculate(); return flowRate('oil_total', massFlows()); };
+    const seen = [];
+    window.focusFluid('vapour'); seen.push([...flowOff]);
+    window.focusFluid('liquid'); seen.push([...flowOff]);
+    window.focusFluid('liquid'); seen.push([...flowOff]);
+    window.toggleFluid('oil'); seen.push([...flowOff]);
+    window.focusFluid(null); seen.push([...flowOff]);
+    console.log(JSON.stringify({ slow: rates(16), fast: rates(48), bypass: flowRate('bypass', massFlows()), seen,
+                                 known: Object.keys(FLOW_LINES), given: Object.keys(window.latestCalcResult.lines) }));
+    """
+    )
+    assert out["fast"] == pytest.approx(3 * out["slow"])
+    assert out["bypass"] == 0
+    assert out["seen"] == [["oil", "liquid", "coolant"], ["oil", "vapour", "coolant"], [], ["oil"], []]
+    # Şemadaki ve 3D'deki her borunun adı, debisi ve sıcaklığı tanımlı olmalı
+    assert sorted(out["known"]) == sorted(out["given"])
+    html = get_orc_schematic_html()
+    drawn = set(re.findall(r'data-line="(\w+)"', html)) | set(re.findall(r"""pipeMat\(['"](\w+)['"]\)""", html))
+    assert drawn == set(out["known"])

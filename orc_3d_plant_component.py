@@ -53,8 +53,12 @@ def get_orc_3d_plant_container_html() -> str:
           <span id="lbl_3d_whru_count" style="display:inline-flex; align-items:center; font-size:11.5px; font-weight:700; color:#f8fafc; padding:0 4px;">🏭 WHRU: 2 Kazan</span>
           <button type="button" class="btn-3d-cam" onclick="window.change3DBoilerCount && window.change3DBoilerCount(1)" title="Atık Isı Baca Kazanı Ekle" aria-label="Kazan ekle">+</button>
           <span style="color:#475569; margin:0 2px;">|</span>
-          <button type="button" id="btn_3d_cond_air" class="btn-3d-cam" style="border-color:#38bdf8;" onclick="window.set3DCondenserType && window.set3DCondenserType('air')" title="Hava Soğutmalı Kondenser (A-Frame ACC)">💨 ACC (Hava)</button>
+          <button type="button" id="btn_3d_cond_air" class="btn-3d-cam" style="border-color:#38bdf8;" onclick="window.set3DCondenserType && window.set3DCondenserType('air')" title="Hava Soğutmalı Kondenser (ACC)">💨 ACC (Hava)</button>
           <button type="button" id="btn_3d_cond_water" class="btn-3d-cam" onclick="window.set3DCondenserType && window.set3DCondenserType('water')" title="Su Soğutmalı Yüzey Kondenseri & Soğutma Kulesi">💧 Kule (Su)</button>
+          <select id="sel_3d_acc_look" class="btn-3d-cam" aria-label="Hava soğutucu görünüşü" title="Hava soğutucu görünüşü (hesabı değiştirmez)" onchange="window.setAccLook(this.value)">
+            <option value="flat">Düz, fan altta</option>
+            <option value="aframe">A tipi</option>
+          </select>
           <span style="display: inline-flex; align-items: center; font-size: 11px; color: #cbd5e1; margin-left: 6px; font-weight: 500;">
             🖱️ Sol Tık: Döndür | Sağ Tık: Kaydır | Tekerlek: Zoom
           </span>
@@ -97,7 +101,9 @@ def get_orc_3d_plant_js() -> str:
   let boilers3D = [];
   let plinths3D = [];
   let boilerRisers3D = [];
-  let animatedParticles = [];
+  let flowStreams3D = [];
+  let airArrows3D = [];
+  let pipeMeshes3D = [];
   let accGroup = null;
   let waterCondenserGroup = null;
   let accFanRotors = [];
@@ -105,11 +111,12 @@ def get_orc_3d_plant_js() -> str:
   let coolingTowerMist = null;
   let accPipingGroup = null;
   let waterPipingGroup = null;
-  let accParticles = [];
-  let waterParticles = [];
+  let accLook = "flat"; // drawing only: "flat" = horizontal bundle, fans below; "aframe" = sloped bundles
+  let accLooks3D = {};
   let raycaster3D, mouse3D;
   let interactiveObjects = [];
   let hoveredObject = null;
+  let pointerDown3D = [0, 0];
   let lineMats3D = {};
   let turbineRotor = null;
   let fanRate3D = 1.0, turbineRate3D = 1.0; // 1 = the drawn speed at the flows and powers in FULL_SPEED_3D
@@ -117,6 +124,149 @@ def get_orc_3d_plant_js() -> str:
   const reduceMotion3D = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const FULL_SPEED_3D = { oil_active: 32, oil_total: 32, bypass: 32, cp: 9, coolant_water: 150, fan_kW: 130, turbine_kW: 900 };
   const TEMP_SCALE_3D = { min: 20, max: 350, cold: 0x2563eb, hot: 0xdc2626 }; // same ends as the legend bar
+
+  /* -------------------------------------------------------------------------
+   * 0. Fluid Flow View (shared by the 2D schematic and the 3D plant)
+   * ------------------------------------------------------------------------- */
+  const FLOW_LINES = {
+    oil_sup: { fluid: "oil", flow: "oil_total", name: "Sıcak yağ, kazan çıkışı" },
+    oil_sh_in: { fluid: "oil", flow: "oil_active", name: "Sıcak yağ, kızdırıcı girişi" },
+    oil_mid: { fluid: "oil", flow: "oil_active", name: "Yağ, kızdırıcı çıkışı" },
+    oil_ret: { fluid: "oil", flow: "oil_active", name: "Yağ, evaporatör çıkışı" },
+    oil_mixed: { fluid: "oil", flow: "oil_total", name: "Kazanlara dönen yağ" },
+    bypass: { fluid: "oil", flow: "bypass", name: "By-pass yağı" },
+    cp_vap: { fluid: "vapour", flow: "cp", name: "Doymuş buhar" },
+    cp_sup: { fluid: "vapour", flow: "cp", name: "Kızgın buhar" },
+    cp_exh: { fluid: "vapour", flow: "cp", name: "Türbin egzoz buharı" },
+    cp_cond: { fluid: "liquid", flow: "cp", name: "Kondensat" },
+    cp_liq: { fluid: "liquid", flow: "cp", name: "Besleme sıvısı" },
+    coolant: { fluid: "coolant", flow: "coolant_water", name: "Soğutucu akışkan, giriş" },
+    coolant_out: { fluid: "coolant", flow: "coolant_water", name: "Soğutucu akışkan, çıkış" }
+  };
+  const FLUIDS = ["oil", "vapour", "liquid", "coolant"];
+  let flowOff = new Set(); // fluids the user switched off
+
+  function massFlows() {
+    const res = window.latestCalcResult || {}, valve = res.valve || {};
+    return { oil_active: valve.m_active_kg_s, bypass: valve.m_bypass_kg_s, oil_total: (res.pump_oil || {}).m_oil,
+             cp: (res.pump_cp || {}).m_cp, coolant_water: (res.condenser || {}).m_cw_kg_s };
+  }
+
+  // 1 = the flow in FULL_SPEED_3D; also 1 while nothing is solved yet
+  function flowRate(flow, flows) {
+    return Number.isFinite(flows[flow]) ? Math.min(3, Math.max(0, flows[flow]) / FULL_SPEED_3D[flow]) : 1;
+  }
+
+  function refreshFlowView() {
+    const flows = massFlows();
+    document.querySelectorAll("#schematic_svg [data-line]").forEach(el => {
+      const info = FLOW_LINES[el.dataset.line], rate = flowRate(info.flow, flows);
+      el.classList.toggle("flow-off", flowOff.has(info.fluid));
+      (el.matches(".pipe-flow") ? [el] : el.querySelectorAll(".pipe-flow")).forEach(p => {
+        p.style.display = rate > 0.001 ? "" : "none";
+        const duration = `${Math.min(12, 1.2 / Math.max(rate, 0.01)).toFixed(2)}s`;
+        if (p.style.animationDuration !== duration) p.style.animationDuration = duration;
+      });
+    });
+    document.querySelectorAll(".flow-chip").forEach(b => b.setAttribute("aria-pressed", String(!flowOff.has(b.dataset.fluid))));
+    const all = document.getElementById("btn_flow_all");
+    if (all) all.style.display = flowOff.size ? "" : "none";
+    if (is3DInitialized) refreshFlowView3D(flows);
+  }
+
+  function refreshFlowView3D(flows) {
+    const isAir = accGroup.visible;
+    const lookSel = document.getElementById("sel_3d_acc_look");
+    if (lookSel) lookSel.style.display = isAir ? "" : "none";
+    flowStreams3D.forEach(st => {
+      st.rate = flowRate(st.flow, flows);
+      st.mesh.visible = st.rate > 0.001 && !flowOff.has(st.fluid) && (!st.mode || (st.mode === "air") === isAir) && (!st.look || st.look === accLook);
+    });
+    airArrows3D.forEach(a => { a.mesh.visible = !flowOff.has("coolant"); });
+    Object.entries(lineMats3D).forEach(([line, mat]) => {
+      const off = flowOff.has(FLOW_LINES[line].fluid);
+      mat.transparent = off;
+      mat.opacity = off ? 0.15 : 1;
+    });
+  }
+
+  window.toggleFluid = function(fluid) {
+    if (!flowOff.delete(fluid)) flowOff.add(fluid);
+    refreshFlowView();
+  };
+
+  // Show one fluid alone; the same choice again brings the others back
+  window.focusFluid = function(fluid) {
+    const others = FLUIDS.filter(f => f !== fluid);
+    const alone = !flowOff.has(fluid) && others.every(f => flowOff.has(f));
+    flowOff = new Set(alone || !fluid ? [] : others);
+    refreshFlowView();
+  };
+
+  function showFlowTip(line, x, y) {
+    let tip = document.getElementById("flow_tip");
+    if (!line) {
+      if (tip) tip.style.display = "none";
+      return;
+    }
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.id = "flow_tip";
+      tip.style.cssText = "position:fixed; z-index:60; pointer-events:none; padding:6px 10px; border-radius:6px; background:#0f172a; color:#f8fafc; border:1px solid #64748b; font-size:12px; line-height:1.45; white-space:pre;";
+      document.body.appendChild(tip);
+    }
+    const res = window.latestCalcResult || {}, info = FLOW_LINES[line];
+    const part = (v, digits, unit) => Number.isFinite(v) ? [`${v.toFixed(digits)} ${unit}`] : [];
+    const values = [...part(massFlows()[info.flow], 1, "kg/s"), ...part((res.lines || {})[line], 1, "°C"), ...part((res.lines_bar || {})[line], 1, "bar")];
+    const fluidName = (res.fluids || {})[info.fluid === "vapour" || info.fluid === "liquid" ? "orc" : info.fluid];
+    tip.textContent = [info.name + (fluidName ? ` (${fluidName})` : ""), values.join(" · ")].filter(Boolean).join(String.fromCharCode(10));
+    tip.style.display = "block";
+    tip.style.left = `${Math.max(4, Math.min(x + 14, window.innerWidth - tip.offsetWidth - 6))}px`;
+    tip.style.top = `${Math.max(4, y - tip.offsetHeight - 10)}px`;
+  }
+
+  // Pipes of the 2D schematic: a wide invisible copy makes the thin lines easy to hit
+  function initFlowView2D() {
+    const svg = document.getElementById("schematic_svg");
+    if (!svg) return;
+    svg.querySelectorAll("[data-line] path.pipe-line:not(.pipe-flow), path.pipe-line[data-line]:not(.pipe-flow)").forEach(p => {
+      const hit = p.cloneNode(false);
+      if (p.id) hit.id = p.id + "_hit";
+      hit.setAttribute("class", "pipe-hit");
+      hit.removeAttribute("style");
+      hit.removeAttribute("stroke-dasharray");
+      p.after(hit);
+    });
+    const lineAt = e => {
+      const el = e.target.matches("path") && e.target.closest("[data-line]");
+      return el ? el.dataset.line : null;
+    };
+    svg.addEventListener("pointermove", e => showFlowTip(lineAt(e), e.clientX, e.clientY));
+    svg.addEventListener("pointerleave", () => showFlowTip(null));
+    document.addEventListener("pointerdown", () => showFlowTip(null), true); // touch has no hover to end
+    svg.addEventListener("click", e => {
+      const line = lineAt(e);
+      if (!line) return;
+      window.focusFluid(FLOW_LINES[line].fluid);
+      showFlowTip(line, e.clientX, e.clientY);
+    });
+  }
+
+  // Changes the drawing of the air cooler only, never the calculation
+  window.setAccLook = function(look) {
+    accLook = look === "aframe" ? "aframe" : "flat";
+    ["flat", "aframe"].forEach(name => {
+      const symbol = document.getElementById("svg_acc_" + name);
+      if (symbol) symbol.style.display = name === accLook ? "" : "none";
+      if (accLooks3D[name]) accLooks3D[name].visible = name === accLook;
+    });
+    const select = document.getElementById("sel_3d_acc_look");
+    if (select) select.value = accLook;
+    refreshFlowView();
+    window.showPlantChange3D(window.latestPlantChange);
+    const card = document.getElementById("hud_3d_card"), sel = window.selected3DObject;
+    if (sel && sel.userData.type === "condenser" && card && card.style.display !== "none") show3DTelemetryHUD(sel.userData);
+  };
 
   function init3DPlant() {
     if (is3DInitialized) return;
@@ -206,7 +356,8 @@ def get_orc_3d_plant_js() -> str:
     plinths3D = [];
     boilerRisers3D = [];
     interactiveObjects = [];
-    animatedParticles = [];
+    flowStreams3D = [];
+    airArrows3D = [];
     plant3DGroup = new THREE.Group();
     scene3D.add(plant3DGroup);
 
@@ -215,6 +366,7 @@ def get_orc_3d_plant_js() -> str:
     buildPlantEquipment();
     buildOrthogonalPipingNetwork();
     buildParticleFlowStreams();
+    plant3DGroup.traverse(o => { if (o.isMesh && o.material.userData.line) pipeMeshes3D.push(o); });
 
     // Sync initial WHRU boiler count with 2D schematic / initialData
     const initBoilerCount = (window.latestCalcResult && window.latestCalcResult.boilers && window.latestCalcResult.boilers.length)
@@ -238,6 +390,12 @@ def get_orc_3d_plant_js() -> str:
 
     renderer3D.domElement.addEventListener("mousemove", on3DMouseMove, false);
     renderer3D.domElement.addEventListener("click", on3DMouseClick, false);
+    renderer3D.domElement.addEventListener("mouseleave", () => {
+      showFlowTip(null);
+      if (hoveredObject && hoveredObject.material && hoveredObject.material.emissive) hoveredObject.material.emissive.setHex(0x000000);
+      hoveredObject = null;
+    }, false);
+    container.addEventListener("pointerdown", e => { pointerDown3D = [e.clientX, e.clientY]; }, true);
     window.addEventListener("resize", on3DWindowResize, false);
     if (window.ResizeObserver && container) {
       try {
@@ -247,6 +405,7 @@ def get_orc_3d_plant_js() -> str:
     }
 
     is3DInitialized = true;
+    window.setAccLook(accLook);
     window.set3DCameraPreset("iso");
     if (window.current3DTheme === "dark") window.set3DTheme("dark");
     start3DAnimation();
@@ -403,6 +562,187 @@ def get_orc_3d_plant_js() -> str:
       vapShoe.position.set(26.0, 11.38, pz);
       plant3DGroup.add(vapShoe);
     });
+  }
+
+  // Horizontal bundle, forced draft: 3 bays with 2 fans each, tubes along z.
+  // shortcut: bay, fan and row counts are typical values, set them from the plant's layout drawing when it is available
+  function buildFlatAirCooler(data, gantryMat, yellowMat, steelMat, stainlessMat, motorMat) {
+    const g = new THREE.Group();
+    const plateMat = new THREE.MeshStandardMaterial({ color: 0xc3ccd6, metalness: 0.35, roughness: 0.5, side: THREE.DoubleSide });
+    const galvMat = new THREE.MeshStandardMaterial({ color: 0xa8b3c0, metalness: 0.45, roughness: 0.42 });
+    const ringMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.20, roughness: 0.45, side: THREE.DoubleSide });
+    const bladeMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, side: THREE.DoubleSide });
+    const V = (x, y, z) => new THREE.Vector3(x, y, z);
+    const turn = { x: [0, 0, Math.PI / 2], y: [0, 0, 0], z: [Math.PI / 2, 0, 0] };
+    const add = (geo, mat, x, y, z, axis) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.rotation.set(...turn[axis || "y"]);
+      m.castShadow = m.receiveShadow = true;
+      g.add(m);
+      return m;
+    };
+    const box = (w, h, d, mat, x, y, z) => add(new THREE.BoxGeometry(w, h, d), mat, x, y, z);
+    const rod = (radius, len, mat, x, y, z, axis) => add(new THREE.CylinderGeometry(radius, radius, len, 20), mat, x, y, z, axis);
+    // The same part at many places in one draw call
+    const many = (geo, mat, places, axis) => {
+      const mesh = new THREE.InstancedMesh(geo, mat, places.length), q = new THREE.Quaternion().setFromEuler(new THREE.Euler(...turn[axis || "y"]));
+      places.forEach((p, i) => mesh.setMatrixAt(i, new THREE.Matrix4().compose(V(...p), q, V(1, 1, 1))));
+      mesh.castShadow = mesh.receiveShadow = true;
+      g.add(mesh);
+    };
+    const brace = (a, b) => {
+      const d = b.clone().sub(a), m = rod(0.07, d.length(), gantryMat, 0, 0, 0);
+      m.position.copy(a).add(b).multiplyScalar(0.5);
+      m.quaternion.setFromUnitVectors(V(0, 1, 0), d.normalize());
+    };
+    const bays = [-10, 0, 10], ends = [-1, 1];
+
+    // Steel structure: H columns, beams, wind bracing
+    const columns = [-15, -5, 5, 15].flatMap(x => [[x, -6], [x, 6]]);
+    many(new THREE.BoxGeometry(1.3, 0.5, 1.3), plateMat, columns.map(([x, z]) => [x, 0.25, z]));
+    many(new THREE.BoxGeometry(0.42, 5.3, 0.06), gantryMat, columns.flatMap(([x, z]) => [[x, 3.1, z - 0.2], [x, 3.1, z + 0.2]]));
+    many(new THREE.BoxGeometry(0.06, 5.3, 0.4), gantryMat, columns.map(([x, z]) => [x, 3.1, z]));
+    many(new THREE.BoxGeometry(0.4, 0.46, 12.4), gantryMat, [-15, -5, 5, 15].map(x => [x, 5.6, 0]));
+    many(new THREE.BoxGeometry(30.4, 0.46, 0.4), gantryMat, [[0, 5.6, -6], [0, 5.6, 6]]);
+    [-6, 6].forEach(z => [[-15, -5], [5, 15]].forEach(([a, b]) => {
+      brace(V(a, 0.6, z), V(b, 5.3, z));
+      brace(V(b, 0.6, z), V(a, 5.3, z));
+    }));
+
+    // Fin pattern along the tubes
+    const c = document.createElement("canvas");
+    c.width = 64;
+    c.height = 8;
+    const p = c.getContext("2d");
+    p.fillStyle = "#e8edf2";
+    p.fillRect(0, 0, 64, 8);
+    p.fillStyle = "#6f7d8c";
+    for (let i = 0; i < 64; i += 8) p.fillRect(i, 0, 3, 8);
+    const fins = new THREE.CanvasTexture(c);
+    fins.wrapS = fins.wrapT = THREE.RepeatWrapping;
+    fins.rotation = Math.PI / 2;
+    fins.repeat.set(9, 1);
+    fins.anisotropy = 8;
+    const finMat = new THREE.MeshStandardMaterial({ map: fins, metalness: 0.45, roughness: 0.4 });
+
+    const floorShape = new THREE.Shape([[-4.8, -5.6], [4.8, -5.6], [4.8, 5.6], [-4.8, 5.6]].map(([x, y]) => new THREE.Vector2(x, y)));
+    [-2.8, 2.8].forEach(y => {
+      const hole = new THREE.Path();
+      hole.absarc(0, y, 2.45, 0, Math.PI * 2);
+      floorShape.holes.push(hole);
+    });
+    const floorGeo = new THREE.ShapeGeometry(floorShape, 32).rotateX(-Math.PI / 2);
+    const bellGeo = new THREE.LatheGeometry([[2.95, 0], [2.65, 0.15], [2.5, 0.4], [2.45, 0.8], [2.45, 1.3]].map(([x, y]) => new THREE.Vector2(x, y)), 40);
+    const bladeShape = new THREE.Shape([[0.3, -0.16], [0.9, -0.42], [2.35, -0.26], [2.35, 0.2], [0.9, 0.34], [0.3, 0.16]].map(([x, y]) => new THREE.Vector2(x, y)));
+    const bladeGeo = new THREE.ExtrudeGeometry(bladeShape, { depth: 0.05, bevelEnabled: false }).rotateX(-Math.PI / 2 + 0.35);
+
+    bays.forEach(bx => {
+      // Plenum: fan floor and stiffened side walls
+      add(floorGeo, plateMat, bx, 5.86, 0);
+      ends.forEach(e => {
+        box(9.6, 2.2, 0.08, plateMat, bx, 6.95, e * 5.6);
+        box(0.08, 2.2, 11.2, plateMat, bx + e * 4.8, 6.95, 0);
+        box(0.14, 1.5, 11.6, galvMat, bx + e * 4.7, 8.8, 0);
+        box(9.4, 1.6, 0.7, steelMat, bx, 8.85, e * 6.0); // header box
+      });
+      // Fans, fan rings and motors below the bundle
+      [-2.8, 2.8].forEach(z => {
+        add(bellGeo, ringMat, bx, 4.6, z);
+        box(9.6, 0.16, 0.3, gantryMat, bx, 4.25, z);
+        rod(0.42, 1.0, motorMat, bx, 3.65, z);
+        const rotor = new THREE.Group();
+        rotor.position.set(bx, 5.25, z);
+        rotor.add(new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.35, 20), galvMat));
+        const blades = new THREE.InstancedMesh(bladeGeo, bladeMat, 6);
+        for (let i = 0; i < 6; i++) blades.setMatrixAt(i, new THREE.Matrix4().makeRotationY(i * Math.PI / 3));
+        rotor.add(blades);
+        g.add(rotor);
+        accFanRotors.push(rotor);
+      });
+    });
+    many(new THREE.BoxGeometry(0.12, 1.4, 0.12), gantryMat, bays.flatMap(x => ends.flatMap(e => [[x + e * 4.75, 4.9, -2.8], [x + e * 4.75, 4.9, 2.8]])));
+    many(new THREE.BoxGeometry(0.12, 2.2, 0.1), galvMat, bays.flatMap(x => [-4, -2, 0, 2, 4].flatMap(d => ends.map(e => [x + d, 6.95, e * 5.68]))));
+    many(new THREE.BoxGeometry(9.3, 0.1, 0.16), galvMat, bays.flatMap(x => [-2.8, 0, 2.8].map(z => [x, 9.78, z])));
+
+    // Bundle: 4 staggered rows of finned tubes, header plugs opposite the tubes
+    const row17 = [...Array(17).keys()], plugs = [...Array(12).keys()];
+    many(new THREE.CylinderGeometry(0.235, 0.235, 11.2, 12), finMat,
+         bays.flatMap(x => [0, 1, 2, 3].flatMap(k => row17.map(i => [x - 4.4 + i * 0.54 + (k % 2) * 0.2, 8.3 + k * 0.4, 0]))), "z");
+    many(new THREE.CylinderGeometry(0.09, 0.09, 0.12, 10), stainlessMat,
+         bays.flatMap(x => ends.flatMap(e => plugs.flatMap(i => [0, 1, 2].map(k => [x - 4.1 + i * 0.75, 8.4 + k * 0.45, e * 6.4])))), "z");
+
+    // Every bay has its own inlet and outlet header, fed by a manifold beside the unit; nothing passes over the bundle
+    const ball = (radius, line, x, y, z) => add(new THREE.SphereGeometry(radius, 20, 14), pipeMat(line), x, y, z);
+    const header = (radius, len, line, x, y, z) => {
+      rod(radius, len, pipeMat(line), x, y, z, "x");
+      ends.forEach(e => ball(radius, line, x + e * len / 2, y, z));
+    };
+    const nozzles = bays.flatMap(x => [-3, 0, 3].map(d => x + d));
+    bays.forEach(x => {
+      header(0.5, 7.4, "cp_exh", x, 8.85, -7.7);
+      header(0.24, 7.4, "cp_cond", x, 7.5, 6.3);
+    });
+    many(new THREE.CylinderGeometry(0.3, 0.3, 1.3, 20), pipeMat("cp_exh"), nozzles.map(x => [x, 8.85, -7.0]), "z");
+    many(new THREE.CylinderGeometry(0.46, 0.46, 0.14, 20), steelMat, nozzles.map(x => [x, 8.85, -6.5]), "z");
+    many(new THREE.CylinderGeometry(0.42, 0.42, 1.9, 20), pipeMat("cp_exh"), bays.map(x => [x, 7.9, -7.7]));
+    many(new THREE.CylinderGeometry(0.14, 0.14, 0.6, 16), pipeMat("cp_cond"), nozzles.map(x => [x, 7.8, 6.3]));
+    many(new THREE.CylinderGeometry(0.2, 0.2, 1.1, 16), pipeMat("cp_cond"), bays.map(x => [x, 6.95, 6.3]));
+    // Vapour manifold on brackets, then the condensate manifold
+    rod(0.7, 28, pipeMat("cp_exh"), 4, 6.7, -7.7, "x");
+    ball(0.7, "cp_exh", -10, 6.7, -7.7);
+    many(new THREE.BoxGeometry(0.3, 0.3, 2.6), gantryMat, [-5, 5, 15].map(x => [x, 5.85, -7.3]));
+    rod(0.35, 26.6, pipeMat("cp_cond"), -3.3, 6.4, 6.3, "x");
+    ball(0.35, "cp_cond", 10, 6.4, 6.3);
+    ball(0.35, "cp_cond", -16.6, 6.4, 6.3);
+    rod(0.35, 0.5, pipeMat("cp_cond"), -16.6, 6.4, 6.05, "z");
+    ball(0.35, "cp_cond", -16.6, 6.4, 5.8);
+    rod(0.35, 1.1, pipeMat("cp_cond"), -16.6, 5.85, 5.8);
+
+    // Header walkway, handrail and ladder
+    const posts = [...Array(13).keys()].map(i => -15 + i * 2.5);
+    box(31, 0.1, 1.5, galvMat, 0, 7.4, 7.6);
+    posts.forEach(x => brace(V(x, 5.8, 6.2), V(x, 7.35, 8.2)));
+    many(new THREE.CylinderGeometry(0.05, 0.05, 1.1, 8), yellowMat, posts.map(x => [x, 7.95, 8.3]));
+    many(new THREE.CylinderGeometry(0.05, 0.05, 30.5, 8), yellowMat, [[0, 8.0, 8.3], [0, 8.5, 8.3]], "x");
+    many(new THREE.CylinderGeometry(0.05, 0.05, 8.4, 8), yellowMat, [[15.9, 4.3, 7.3], [15.9, 4.3, 7.9]]);
+    many(new THREE.CylinderGeometry(0.035, 0.035, 0.6, 8), yellowMat, [...Array(17).keys()].map(i => [15.9, 0.5 + i * 0.45, 7.6]), "z");
+
+    // Not drawn; takes the mouse and carries the change label for the whole unit
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(30, 6, 12.8), new THREE.MeshBasicMaterial({ visible: false }));
+    hull.position.set(0, 6.9, 0);
+    hull.userData = data;
+    g.add(hull);
+    interactiveObjects.push(hull);
+    return g;
+  }
+
+  // Cooling air: blue arrows into the fans, red arrows out of the bundle
+  function addAirArrows(group, fans, reach, hotFrom) {
+    const spots = fans.flatMap(([x, z]) => [...Array(7).keys()].map(i => [x + Math.sin(i * 2.4) * reach, z + Math.cos(i * 2.4) * reach, (i * 0.37) % 1]));
+    [[0x2563eb, 0.8, 3.6], [0xdc2626, hotFrom, hotFrom + 4.2]].forEach(([color, y0, y1]) => {
+      const mesh = new THREE.InstancedMesh(new THREE.ConeGeometry(0.3, 0.95, 10), new THREE.MeshBasicMaterial({ color, toneMapped: false }), spots.length);
+      mesh.frustumCulled = false;
+      group.add(mesh);
+      const arrows = { mesh, spots, y0, y1, progress: 0 };
+      airArrows3D.push(arrows);
+      placeAirArrows(arrows);
+    });
+  }
+
+  function placeAirArrows(a) {
+    const m = new THREE.Matrix4();
+    a.spots.forEach(([x, z, phase], i) => a.mesh.setMatrixAt(i, m.makeTranslation(x, a.y0 + (a.y1 - a.y0) * ((phase + a.progress) % 1), z)));
+    a.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  // One material per pipe run, coloured by the run's temperature in updatePlant3D
+  function pipeMat(line) {
+    if (!lineMats3D[line]) {
+      lineMats3D[line] = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.30, roughness: 0.32 });
+      lineMats3D[line].userData.line = line;
+    }
+    return lineMats3D[line];
   }
 
   /* -------------------------------------------------------------------------
@@ -649,6 +989,7 @@ def get_orc_3d_plant_js() -> str:
     // E1. Hava Soğutmalı Kondenser (A-Frame ACC & Gantry Taşıyıcı Konstrüksiyon)
     accGroup = new THREE.Group();
     accGroup.position.set(-8, 0, 32);
+    const aFrameGroup = new THREE.Group();
 
     const gantryMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.35, roughness: 0.38 });
     const safetyYellowMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4 });
@@ -660,47 +1001,47 @@ def get_orc_3d_plant_js() -> str:
         // Concrete Pedestal under Column Base
         const ped = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.6, 1.5), new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.80 }));
         ped.position.set(cx, 0.3, cz);
-        accGroup.add(ped);
+        aFrameGroup.add(ped);
 
         // Vertical Column (H-Beam / Steel Cylinder)
         const col = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 4.4, 16), gantryMat);
         col.position.set(cx, 2.8, cz);
         col.castShadow = true;
-        accGroup.add(col);
+        aFrameGroup.add(col);
       });
 
       // Transverse Structural Cross-Beam connecting column pair in Z
       const beamZ = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.45, 12.0), gantryMat);
       beamZ.position.set(cx, 4.8, 0);
-      accGroup.add(beamZ);
+      aFrameGroup.add(beamZ);
 
       // Diagonal Cross-Bracing between column pair in Z
       const brace1 = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 12.5, 8), gantryMat);
       brace1.rotation.x = 0.36;
       brace1.position.set(cx, 2.8, 0);
-      accGroup.add(brace1);
+      aFrameGroup.add(brace1);
       const brace2 = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 12.5, 8), gantryMat);
       brace2.rotation.x = -0.36;
       brace2.position.set(cx, 2.8, 0);
-      accGroup.add(brace2);
+      aFrameGroup.add(brace2);
     });
 
     // Longitudinal Perimeter Gantry Girders in X
     [-5.8, 5.8].forEach(cz => {
       const beamX = new THREE.Mesh(new THREE.BoxGeometry(32.0, 0.45, 0.4), gantryMat);
       beamX.position.set(0, 4.8, cz);
-      accGroup.add(beamX);
+      aFrameGroup.add(beamX);
 
       // Longitudinal X-Bracing between bays
       [-7, 7].forEach(bx => {
         const braceX1 = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 14.5, 8), gantryMat);
         braceX1.rotation.z = 0.32;
         braceX1.position.set(bx, 2.8, cz);
-        accGroup.add(braceX1);
+        aFrameGroup.add(braceX1);
         const braceX2 = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 14.5, 8), gantryMat);
         braceX2.rotation.z = -0.32;
         braceX2.position.set(bx, 2.8, cz);
-        accGroup.add(braceX2);
+        aFrameGroup.add(braceX2);
       });
     });
 
@@ -708,71 +1049,71 @@ def get_orc_3d_plant_js() -> str:
     const fanDeck = new THREE.Mesh(new THREE.BoxGeometry(32.0, 0.15, 12.8), new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.30, roughness: 0.45 }));
     fanDeck.position.set(0, 5.0, 0);
     fanDeck.receiveShadow = true;
-    accGroup.add(fanDeck);
+    aFrameGroup.add(fanDeck);
 
     // Safety Perimeter Handrails around Fan Deck
     [-6.2, 6.2].forEach(rz => {
       const topRail = new THREE.Mesh(new THREE.BoxGeometry(32.0, 0.06, 0.06), safetyYellowMat);
       topRail.position.set(0, 6.1, rz);
-      accGroup.add(topRail);
+      aFrameGroup.add(topRail);
       const midRail = new THREE.Mesh(new THREE.BoxGeometry(32.0, 0.04, 0.04), safetyYellowMat);
       midRail.position.set(0, 5.6, rz);
-      accGroup.add(midRail);
+      aFrameGroup.add(midRail);
       for (let sx = -15; sx <= 15; sx += 3.0) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.1, 8), safetyYellowMat);
         post.position.set(sx, 5.55, rz);
-        accGroup.add(post);
+        aFrameGroup.add(post);
       }
     });
 
     // Vertical Access Ladder with Safety Cage
     const ladder = new THREE.Mesh(new THREE.BoxGeometry(0.6, 5.0, 0.1), safetyYellowMat);
     ladder.position.set(15.8, 2.5, 5.8);
-    accGroup.add(ladder);
+    aFrameGroup.add(ladder);
 
     // Apex Steam Distribution Header
     const steamHeader = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.85, 30.0, 24), steelShellMat);
     steamHeader.rotation.z = Math.PI / 2;
     steamHeader.position.set(0, 12.0, 0);
     steamHeader.castShadow = true;
-    accGroup.add(steamHeader);
+    aFrameGroup.add(steamHeader);
 
     // Header 2:1 Dished Heads on Ends & East Steam Inlet Nozzle (World: x=7.0, y=12.0, z=32.0)
     [-15.0, 15.0].forEach(hx => {
       const dHead = new THREE.Mesh(new THREE.SphereGeometry(0.85, 16, 12), steelShellMat);
       dHead.scale.set(hx > 0 ? 0.4 : -0.4, 1, 1);
       dHead.position.set(hx, 12.0, 0);
-      accGroup.add(dHead);
+      aFrameGroup.add(dHead);
     });
     const accSteamInNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.68, 0.8, 20), stainlessMat);
     accSteamInNoz.rotation.z = Math.PI / 2;
     accSteamInNoz.position.set(15.2, 12.0, 0);
-    accGroup.add(accSteamInNoz);
+    aFrameGroup.add(accSteamInNoz);
 
     // Two Sloped A-Frame Finned Tube Banks
     const bank1 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat);
     bank1.rotation.x = 0.65;
     bank1.position.set(0, 8.5, -3.2);
     bank1.castShadow = true;
-    accGroup.add(bank1);
+    aFrameGroup.add(bank1);
 
     const bank2 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat);
     bank2.rotation.x = -0.65;
     bank2.position.set(0, 8.5, 3.2);
     bank2.castShadow = true;
-    accGroup.add(bank2);
+    aFrameGroup.add(bank2);
 
     // Bottom Condensate Drain Headers (Extended to West Outlet Manifold at local x = -16.6 -> World x = -24.6)
     [-5.8, 5.8].forEach(cz => {
       const condHeader = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 31.6, 16), steelShellMat);
       condHeader.rotation.z = Math.PI / 2;
       condHeader.position.set(-0.8, 5.3, cz);
-      accGroup.add(condHeader);
+      aFrameGroup.add(condHeader);
 
       const accCondNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.5, 16), stainlessMat);
       accCondNoz.rotation.z = Math.PI / 2;
       accCondNoz.position.set(-16.6, 5.3, cz);
-      accGroup.add(accCondNoz);
+      aFrameGroup.add(accCondNoz);
     });
 
     // 3 Forced-Draft Axial Fans Mounted Horizontally on the Fan Deck
@@ -781,20 +1122,20 @@ def get_orc_3d_plant_js() -> str:
       // Fixed Aerodynamic Bellmouth Cowl / Shroud Ring
       const cowl = new THREE.Mesh(new THREE.CylinderGeometry(3.3, 3.3, 1.2, 28, 1, true), darkExhaustMat);
       cowl.position.set(fx, 5.0, 0);
-      accGroup.add(cowl);
+      aFrameGroup.add(cowl);
 
       // Motor Support Spider Spokes
       for (let s = 0; s < 4; s++) {
         const spoke = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.12, 0.12), gantryMat);
         spoke.rotation.y = (s * Math.PI) / 4;
         spoke.position.set(fx, 4.4, 0);
-        accGroup.add(spoke);
+        aFrameGroup.add(spoke);
       }
 
       // Stationary Electric Motor
       const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.85, 16), motorBlueMat);
       motor.position.set(fx, 4.4, 0);
-      accGroup.add(motor);
+      aFrameGroup.add(motor);
 
       // Rotating Rotor Group (Centric Local Axis)
       const fanRotor = new THREE.Group();
@@ -817,15 +1158,19 @@ def get_orc_3d_plant_js() -> str:
         fanRotor.add(bladeGrp);
       }
 
-      accGroup.add(fanRotor);
+      aFrameGroup.add(fanRotor);
       accFanRotors.push(fanRotor);
     });
 
-    accGroup.userData = { id: "node_condenser", name: "Hava Soğutmalı Kondenser (A-Frame ACC)", type: "condenser" };
+    accGroup.userData = { id: "node_condenser", name: "Hava Soğutmalı Kondenser (ACC)", type: "condenser" };
     plant3DGroup.add(accGroup);
     interactiveObjects.push(bank1, bank2);
     bank1.userData = accGroup.userData;
     bank2.userData = accGroup.userData;
+    accLooks3D = { flat: buildFlatAirCooler(accGroup.userData, gantryMat, safetyYellowMat, steelShellMat, stainlessMat, motorBlueMat), aframe: aFrameGroup };
+    addAirArrows(accLooks3D.flat, [-10, 0, 10].flatMap(x => [[x, -2.8], [x, 2.8]]), 2.0, 10.2);
+    addAirArrows(aFrameGroup, [[-10, 0], [0, 0], [10, 0]], 2.6, 12.8);
+    accGroup.add(accLooks3D.flat, aFrameGroup);
 
     // E2. Su Soğutmalı Yüzey Kondenseri ve Sulu Soğutma Kulesi
     waterCondenserGroup = new THREE.Group();
@@ -1005,13 +1350,13 @@ def get_orc_3d_plant_js() -> str:
 
     // Circulating Cooling Water Pipes between Tower and Condenser (Orthogonal with Elbows)
     // CW Supply (Cold, Dark Blue): from Tower basin (x = -0.8, y = 1.9, z = 0.8) to C-101 cwInNoz (x = 18.1, y = 1.9, z = 0.8)
-    const cwSupplyPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 18.9, 16), motorBlueMat);
+    const cwSupplyPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 18.9, 16), pipeMat("coolant"));
     cwSupplyPipe.rotation.z = Math.PI / 2;
     cwSupplyPipe.position.set(8.65, 1.9, 0.8);
     waterCondenserGroup.add(cwSupplyPipe);
 
     // CW Return (Warm, Cyan): from C-101 cwOutNoz (x = 18.1, y = 2.9, z = -0.8) -> riser at x = 16.0 -> Tower header (x = -0.8, y = 7.0, z = -0.8)
-    const cwRetMat = new THREE.MeshStandardMaterial({ color: 0x06b6d4, metalness: 0.30, roughness: 0.38 });
+    const cwRetMat = pipeMat("coolant_out");
     const cwRetHoriz1 = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 1.5, 16), cwRetMat);
     cwRetHoriz1.rotation.z = Math.PI / 2;
     cwRetHoriz1.position.set(17.35, 2.9, -0.8);
@@ -1129,8 +1474,6 @@ def get_orc_3d_plant_js() -> str:
    * 4. Traditional Plant Orthogonal Piping System (Düz Boru, Dirsek, U-Turn, Flanş)
    * ------------------------------------------------------------------------- */
   function buildOrthogonalPipingNetwork() {
-    // One material per pipe run, coloured by the run's temperature in updatePlant3D
-    const pipeMat = line => lineMats3D[line] || (lineMats3D[line] = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.30, roughness: 0.32 }));
     const flangeMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.38, roughness: 0.28 });
     const valveMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, metalness: 0.32, roughness: 0.35 });
     const stainlessMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, metalness: 0.35, roughness: 0.28 });
@@ -1447,7 +1790,20 @@ def get_orc_3d_plant_js() -> str:
       new THREE.Vector3(32.5, 12.0, 32.0),   // Coaxial vertical riser to overhead steam manifold elevation
       new THREE.Vector3(7.0, 12.0, 32.0)     // Coaxial entry into ACC east apex steam header nozzle (accSteamInNoz)
     ];
-    buildOrthogonalRun(turbToAccWaypoints, 0.65, pipeMat('cp_exh'), accPipingGroup);
+    // Düz soğutucu: buhar hattı ünitenin üstünden geçmez, kuzey yanındaki ana kolektöre iner
+    const turbToFlatAccWaypoints = [
+      new THREE.Vector3(32.5, 6.2, 32.0),    // Turbine LP exhaust diffuser top nozzle (turbExhaustNoz)
+      new THREE.Vector3(32.5, 9.0, 32.0),    // Vertical riser, below the HP steam line
+      new THREE.Vector3(10.0, 9.0, 32.0),    // West run, stops short of the cooler's east side
+      new THREE.Vector3(10.0, 9.0, 24.3),    // North, clear of the bundle
+      new THREE.Vector3(10.0, 6.7, 24.3)     // Drop to the vapour manifold
+    ];
+    [[turbToAccWaypoints, "aframe"], [turbToFlatAccWaypoints, "flat"]].forEach(([waypoints, look]) => {
+      const duct = new THREE.Group();
+      duct.position.copy(accGroup.position).negate(); // waypoints are in plant coordinates
+      accLooks3D[look].add(duct);
+      buildOrthogonalRun(waypoints, 0.65, pipeMat('cp_exh'), duct);
+    });
 
     // K2. Su Soğutmalı: Türbin LP Egzoz Difüzörü (x=32.5) -> Yüzey Kondenseri C-101 Buhar Giriş Kubbesi (x=14.0)
     const turbToWaterCondWaypoints = [
@@ -1469,216 +1825,75 @@ def get_orc_3d_plant_js() -> str:
   }
 
   /* -------------------------------------------------------------------------
-   * 5. Animated 3D Flow Particle Streams (Ortogonal Hatları İzleyen Akışkan)
+   * 5. Animated 3D Flow Rings (Ortogonal Hatları İzleyen Akışkan)
    * ------------------------------------------------------------------------- */
-  // Dot in the fluid's colour with a white rim, so it stands out on a pipe of any temperature colour
-  function flowDotTexture(color) {
-    const c = document.createElement("canvas");
-    c.width = c.height = 32;
-    const g = c.getContext("2d");
-    g.arc(16, 16, 11, 0, 2 * Math.PI);
-    g.fillStyle = "#" + color.toString(16).padStart(6, "0");
-    g.fill();
-    g.lineWidth = 5;
-    g.strokeStyle = "#ffffff";
-    g.stroke();
-    const texture = new THREE.CanvasTexture(c);
-    texture.encoding = THREE.sRGBEncoding;
-    return texture;
+  function buildParticleFlowStreams() {
+    // Rings around the pipes that move with the fluid. Path points are [x, y, z, pipe radius from here on]; radius 0 = inside equipment
+    const red = 0xef4444, yellow = 0xeab308, violet = 0xc084fc, cyan = 0x06b6d4;
+    [
+      // Yağ
+      { fluid: "oil", flow: "oil_total", color: red, path: [[-45, 11.2, -12, 0.7], [14, 11.2, -12, 0.42], [16.5, 11.2, -12], [16.5, 9.5, -12]] },
+      { fluid: "oil", flow: "oil_active", color: red, path: [
+        [16.5, 9.5, -12, 0.42], [16.5, 7.8, -12], [16.5, 7.8, -21], [24.5, 7.8, -21], [24.5, 7.8, -18],
+        [24.5, 6.5, -18, 0], [28, 1.5, -18, 0.4], [28, 0.4, -18], [28, 0.4, -13.5], [41.5, 0.4, -13.5], [41.5, 8.6, -13.5], [41.5, 8.6, -18], [41.5, 7.4, -18]] },
+      { fluid: "oil", flow: "oil_active", color: yellow, path: [
+        [48, 1.5, -18, 0.42], [48, 0.4, -18], [48, 0.4, -6.5], [28, 0.4, -6.5], [28, 1.8, -6.5], [28, 1.8, -2]] },
+      { fluid: "oil", flow: "oil_total", color: yellow, path: [
+        [28, 1.8, -2, 0.42], [31.8, 1.8, -2, 0],
+        [33, 2.6, -2, 0.42], [33, 4.2, -2], [33, 4.2, -24], [14, 4.2, -24, 0.7], [-45, 4.2, -24]] },
+      { fluid: "oil", flow: "bypass", color: 0xf59e0b, path: [[16.5, 9.5, -12, 0.38], [16.5, 9.5, -2], [16.5, 1.8, -2], [28, 1.8, -2]] },
+      // Buhar
+      { fluid: "vapour", flow: "cp", color: 0x9333ea, path: [
+        [45, 7.8, -18, 0.38], [45, 9.8, -18], [45, 9.8, -21.5], [33.8, 9.8, -21.5], [33.8, 3.6, -21.5], [33.8, 3.6, -18], [32.2, 3.6, -18]] },
+      { fluid: "vapour", flow: "cp", color: violet, path: [
+        [20.5, 5.6, -18, 0.38], [20.5, 11.8, -18], [20.5, 11.8, -6], [26, 11.8, -6], [26, 11.8, 2], [29.5, 11.8, 2], [29.5, 11.8, 6], [26, 11.8, 6],
+        [26, 11.8, 26], [34.5, 11.8, 26], [34.5, 7.2, 26], [34.5, 7.2, 32], [34.5, 5.6, 32]] },
+      { fluid: "vapour", flow: "cp", color: violet, mode: "air", look: "flat", path: [
+        [32.5, 6.2, 32, 0.65], [32.5, 9, 32], [10, 9, 32], [10, 9, 24.3], [10, 6.7, 24.3, 0.7], [-18, 6.7, 24.3]] },
+      { fluid: "vapour", flow: "cp", color: violet, mode: "air", look: "aframe", path: [[32.5, 6.2, 32, 0.65], [32.5, 12, 32], [7, 12, 32, 0.85], [-22, 12, 32]] },
+      { fluid: "vapour", flow: "cp", color: violet, mode: "water", path: [[32.5, 6.2, 32, 0.65], [32.5, 8.2, 32], [14, 8.2, 32], [14, 4.4, 32]] },
+      // Sıvı
+      { fluid: "liquid", flow: "cp", color: cyan, mode: "air", look: "flat", path: [
+        [2, 6.4, 38.3, 0.35], [-24.6, 6.4, 38.3], [-24.6, 6.4, 37.8], [-24.6, 5.3, 37.8, 0.3], [-24.6, 5.3, 24], [-24.6, 1.5, 24], [-15.8, 1.5, 24], [-15.8, 1.5, 13.5]] },
+      { fluid: "liquid", flow: "cp", color: cyan, mode: "air", look: "aframe", path: [
+        [-24.6, 5.3, 37.8, 0.3], [-24.6, 5.3, 24], [-24.6, 1.5, 24], [-15.8, 1.5, 24], [-15.8, 1.5, 13.5]] },
+      { fluid: "liquid", flow: "cp", color: cyan, mode: "water", path: [[14, 1.5, 31.2, 0.3], [14, 1.5, 24], [-15.8, 1.5, 24], [-15.8, 1.5, 13.5]] },
+      { fluid: "liquid", flow: "cp", color: cyan, path: [[-15.8, 2.3, 12, 0.3], [-15.8, 3.5, 12], [36.5, 3.5, 12], [36.5, 3.5, -18], [38.5, 3.5, -18]] },
+      // Soğutma suyu: kuleden kondensere ve geri
+      { fluid: "coolant", flow: "coolant_water", color: 0x7dd3fc, mode: "water", path: [[-8.8, 1.9, 32.8, 0.35], [10.1, 1.9, 32.8]] },
+      { fluid: "coolant", flow: "coolant_water", color: 0x7dd3fc, mode: "water", path: [[10.1, 2.9, 31.2, 0.35], [8, 2.9, 31.2], [8, 7, 31.2], [-8.8, 7, 31.2]] }
+    ].forEach(cfg => {
+      const up = new THREE.Vector3(0, 1, 0), segs = [];
+      let radius = 0, length = 0;
+      cfg.path.slice(0, -1).forEach((p, i) => {
+        if (p.length > 3) radius = p[3];
+        const from = new THREE.Vector3(p[0], p[1], p[2]), dir = new THREE.Vector3(...cfg.path[i + 1].slice(0, 3)).sub(from), len = dir.length();
+        dir.normalize();
+        const wide = radius && Math.max(0.5, radius * 1.4);
+        segs.push({ from, dir, len, turn: new THREE.Quaternion().setFromUnitVectors(up, dir), scale: new THREE.Vector3(wide, radius ? 1 : 0, wide) });
+        length += len;
+      });
+      const count = Math.max(2, Math.round(length / 5));
+      const mesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.72, 1, 1.3, 18), new THREE.MeshBasicMaterial({ color: cfg.color, toneMapped: false }), count);
+      mesh.frustumCulled = false;
+      plant3DGroup.add(mesh);
+      const stream = { ...cfg, mesh, segs, count, spacing: length / count, offset: 0, rate: 1 };
+      flowStreams3D.push(stream);
+      placeFlowRings(stream);
+    });
   }
 
-  function buildParticleFlowStreams() {
-    accParticles = [];
-    waterParticles = [];
-
-    const streamConfigs = [
-      // 1. Sıcak Yağ İletim Akışı (Kazanlar -> SH -> PH) [Ortak]
-      { mode: "common", flow: "oil_active", color: 0xef4444, count: 32, path: [
-        new THREE.Vector3(-45, 11.2, -12),
-        new THREE.Vector3(16.5, 11.2, -12),
-        new THREE.Vector3(16.5, 7.8, -12),
-        new THREE.Vector3(16.5, 7.8, -21.0),
-        new THREE.Vector3(24.5, 7.8, -21.0),
-        new THREE.Vector3(24.5, 7.8, -18.0),
-        new THREE.Vector3(24.5, 6.5, -18.0),
-        new THREE.Vector3(28.0, 1.5, -18.0),
-        new THREE.Vector3(28.0, 0.4, -18.0),
-        new THREE.Vector3(28.0, 0.4, -13.5),
-        new THREE.Vector3(41.5, 0.4, -13.5),
-        new THREE.Vector3(41.5, 8.6, -13.5),
-        new THREE.Vector3(41.5, 8.6, -18.0),
-        new THREE.Vector3(41.5, 7.4, -18.0)
-      ], speed: 0.0032 },
-
-      // 2. Dönüş Yağı Akışı (PH -> Pompa Emiş / Upstream -> Pompa Basma / Downstream -> Alt Manifold) [Ortak]
-      { mode: "common", flow: "oil_total", color: 0xeab308, count: 28, path: [
-        new THREE.Vector3(48.0, 1.5, -18.0),
-        new THREE.Vector3(48.0, 0.4, -18.0),
-        new THREE.Vector3(48.0, 0.4, -6.5),
-        new THREE.Vector3(28.0, 0.4, -6.5),
-        new THREE.Vector3(28.0, 1.8, -6.5),
-        new THREE.Vector3(28.0, 1.8, -2.0),
-        new THREE.Vector3(31.8, 1.8, -2.0),
-        new THREE.Vector3(33.0, 2.6, -2.0),
-        new THREE.Vector3(33.0, 4.2, -2.0),
-        new THREE.Vector3(33.0, 4.2, -24.0),
-        new THREE.Vector3(-45.0, 4.2, -24.0)
-      ], speed: 0.0030 },
-
-      // 3A. Siklopentan Kızgın Buhar: SH -> U-Turn -> Türbin HP Giriş -> LP Egzoz -> ACC (Hava Soğutmalı)
-      { mode: "air", flow: "cp", color: 0xc084fc, count: 28, path: [
-        new THREE.Vector3(20.5, 5.6, -18.0),
-        new THREE.Vector3(20.5, 11.8, -18.0),
-        new THREE.Vector3(20.5, 11.8, -6.0),
-        new THREE.Vector3(26.0, 11.8, -6.0),
-        new THREE.Vector3(26.0, 11.8, 2.0),
-        new THREE.Vector3(29.5, 11.8, 2.0),
-        new THREE.Vector3(29.5, 11.8, 6.0),
-        new THREE.Vector3(26.0, 11.8, 6.0),
-        new THREE.Vector3(26.0, 11.8, 26.0),
-        new THREE.Vector3(34.5, 11.8, 26.0),
-        new THREE.Vector3(34.5, 7.2, 26.0),
-        new THREE.Vector3(34.5, 7.2, 32.0),
-        new THREE.Vector3(34.5, 5.6, 32.0),
-        new THREE.Vector3(32.5, 6.2, 32.0),
-        new THREE.Vector3(32.5, 12.0, 32.0),
-        new THREE.Vector3(7.0, 12.0, 32.0),
-        new THREE.Vector3(-22.0, 12.0, 32.0)
-      ], speed: 0.0045 },
-
-      // 3B. Siklopentan Kızgın Buhar: SH -> U-Turn -> Türbin HP Giriş -> LP Egzoz -> Yüzey Kondenseri (Su Soğutmalı)
-      { mode: "water", flow: "cp", color: 0xc084fc, count: 26, path: [
-        new THREE.Vector3(20.5, 5.6, -18.0),
-        new THREE.Vector3(20.5, 11.8, -18.0),
-        new THREE.Vector3(20.5, 11.8, -6.0),
-        new THREE.Vector3(26.0, 11.8, -6.0),
-        new THREE.Vector3(26.0, 11.8, 2.0),
-        new THREE.Vector3(29.5, 11.8, 2.0),
-        new THREE.Vector3(29.5, 11.8, 6.0),
-        new THREE.Vector3(26.0, 11.8, 6.0),
-        new THREE.Vector3(26.0, 11.8, 26.0),
-        new THREE.Vector3(34.5, 11.8, 26.0),
-        new THREE.Vector3(34.5, 7.2, 26.0),
-        new THREE.Vector3(34.5, 7.2, 32.0),
-        new THREE.Vector3(34.5, 5.6, 32.0),
-        new THREE.Vector3(32.5, 6.2, 32.0),
-        new THREE.Vector3(32.5, 8.2, 32.0),
-        new THREE.Vector3(14.0, 8.2, 32.0),
-        new THREE.Vector3(14.0, 4.4, 32.0)
-      ], speed: 0.0045 },
-
-      // 4A. Siklopentan Sıvı Kondensat: ACC Kondensat Manifoldu -> CP Pompa (P-102) -> Evaporatör (PH)
-      { mode: "air", flow: "cp", color: 0x06b6d4, count: 24, path: [
-        new THREE.Vector3(-24.6, 5.3, 37.8),
-        new THREE.Vector3(-24.6, 5.3, 24.0),
-        new THREE.Vector3(-24.6, 1.5, 24.0),
-        new THREE.Vector3(-15.8, 1.5, 24.0),
-        new THREE.Vector3(-15.8, 1.5, 13.5),
-        new THREE.Vector3(-15.8, 2.3, 12.0),
-        new THREE.Vector3(-15.8, 3.5, 12.0),
-        new THREE.Vector3(36.5, 3.5, 12.0),
-        new THREE.Vector3(36.5, 3.5, -18.0),
-        new THREE.Vector3(38.5, 3.5, -18.0)
-      ], speed: 0.0028 },
-
-      // 4B. Siklopentan Sıvı Kondensat: Yüzey Kondenseri -> CP Pompa -> Evaporatör
-      { mode: "water", flow: "cp", color: 0x06b6d4, count: 22, path: [
-        new THREE.Vector3(14.0, 1.5, 31.2),
-        new THREE.Vector3(14.0, 1.5, 24.0),
-        new THREE.Vector3(-15.8, 1.5, 24.0),
-        new THREE.Vector3(-15.8, 1.5, 13.5),
-        new THREE.Vector3(-15.8, 2.3, 12.0),
-        new THREE.Vector3(-15.8, 3.5, 12.0),
-        new THREE.Vector3(36.5, 3.5, 12.0),
-        new THREE.Vector3(36.5, 3.5, -18.0),
-        new THREE.Vector3(38.5, 3.5, -18.0)
-      ], speed: 0.0028 },
-
-      // 5. Doymuş Buhar Akışı: Evaporatör (PH) -> Superheater (SH) [Ortak]
-      { mode: "common", flow: "cp", color: 0x9333ea, count: 20, path: [
-        new THREE.Vector3(45.0, 7.8, -18.0),
-        new THREE.Vector3(45.0, 9.8, -18.0),
-        new THREE.Vector3(45.0, 9.8, -21.5),
-        new THREE.Vector3(33.8, 9.8, -21.5),
-        new THREE.Vector3(33.8, 3.6, -21.5),
-        new THREE.Vector3(33.8, 3.6, -18.0),
-        new THREE.Vector3(32.2, 3.6, -18.0)
-      ], speed: 0.0038 },
-
-      // 6. Soğutma Suyu (CW): Kule Havuzundan Yüzey Kondenserine Soğuk Besleme
-      { mode: "water", flow: "coolant_water", color: 0x3b82f6, count: 18, path: [
-        new THREE.Vector3(-8.8, 1.9, 32.8),
-        new THREE.Vector3(10.1, 1.9, 32.8)
-      ], speed: 0.0035 },
-
-      // 7. Soğutma Suyu (CW): Yüzey Kondenserinden Kuleye Ilık Dönüş
-      { mode: "water", flow: "coolant_water", color: 0x38bdf8, count: 18, path: [
-        new THREE.Vector3(10.1, 2.9, 31.2),
-        new THREE.Vector3(8.0, 2.9, 31.2),
-        new THREE.Vector3(8.0, 7.0, 31.2),
-        new THREE.Vector3(-8.8, 7.0, 31.2)
-      ], speed: 0.0035 },
-
-      // 8. By-Pass Yağı: V-101 -> Pompa Emişi
-      { mode: "common", flow: "bypass", color: 0xf59e0b, count: 14, path: [
-        new THREE.Vector3(16.5, 9.5, -12.0),
-        new THREE.Vector3(16.5, 9.5, -2.0),
-        new THREE.Vector3(16.5, 1.8, -2.0),
-        new THREE.Vector3(28.0, 1.8, -2.0)
-      ], speed: 0.0060 }
-    ];
-
-    streamConfigs.forEach(cfg => {
-      // Connect orthogonal waypoints using linear line segments
-      const curve = new THREE.CurvePath();
-      for (let i = 0; i < cfg.path.length - 1; i++) {
-        curve.add(new THREE.LineCurve3(cfg.path[i], cfg.path[i + 1]));
-      }
-
-      const points = curve.getPoints(cfg.count);
-      const pGeo = new THREE.BufferGeometry();
-      const posArray = new Float32Array(cfg.count * 3);
-      points.forEach((pt, i) => {
-        posArray[i * 3] = pt.x;
-        posArray[i * 3 + 1] = pt.y;
-        posArray[i * 3 + 2] = pt.z;
-      });
-      pGeo.setAttribute("position", new THREE.BufferAttribute(posArray, 3));
-
-      const pMat = new THREE.PointsMaterial({
-        map: flowDotTexture(cfg.color),
-        size: 2.4,
-        transparent: true,
-        toneMapped: false,
-        fog: false,
-        depthTest: false // the pipes are solid, so dots on their centre line would be hidden
-      });
-
-      const pSystem = new THREE.Points(pGeo, pMat);
-      pSystem.frustumCulled = false;
-      plant3DGroup.add(pSystem);
-
-      const pEntry = {
-        system: pSystem,
-        curve: curve,
-        count: cfg.count,
-        speed: cfg.speed,
-        flow: cfg.flow,
-        rate: 1.0,
-        progress: 0.0,
-        mode: cfg.mode
-      };
-
-      animatedParticles.push(pEntry);
-      if (cfg.mode === "air") accParticles.push(pEntry);
-      if (cfg.mode === "water") waterParticles.push(pEntry);
-    });
-
-    const initCondPart = (typeof initialData !== "undefined" && initialData && (initialData.condenser_type || (initialData.condenser && initialData.condenser.type))) ||
-                         (window.latestCalcResult && window.latestCalcResult.condenser && window.latestCalcResult.condenser.type) || "air";
-    const isAirInitPart = (initCondPart === "air" || initCondPart === "acc" || initCondPart === "hava" || initCondPart === "air_cooled");
-    accParticles.forEach(p => { p.system.visible = isAirInitPart; });
-    waterParticles.forEach(p => { p.system.visible = !isAirInitPart; });
+  // Rings are alike, so moving each one by less than a spacing looks like endless flow
+  function placeFlowRings(st) {
+    const m = new THREE.Matrix4(), at = new THREE.Vector3();
+    let k = 0, start = 0;
+    for (let i = 0; i < st.count; i++) {
+      const d = st.offset + i * st.spacing;
+      while (k < st.segs.length - 1 && d > start + st.segs[k].len) start += st.segs[k++].len;
+      const seg = st.segs[k];
+      st.mesh.setMatrixAt(i, m.compose(at.copy(seg.from).addScaledVector(seg.dir, d - start), seg.turn, seg.scale));
+    }
+    st.mesh.instanceMatrix.needsUpdate = true;
   }
 
   /* -------------------------------------------------------------------------
@@ -1730,22 +1945,19 @@ def get_orc_3d_plant_js() -> str:
       coolingTowerMist.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Fluid Particles Flow Along Orthogonal Plant Curves
-    animatedParticles.forEach(p => {
-      if (!p.system.visible) return;
-      p.progress = (p.progress + p.speed * p.rate) % 1.0;
-      const positions = p.system.geometry.attributes.position.array;
-      for (let i = 0; i < p.count; i++) {
-        const u = (p.progress + i / p.count) % 1.0;
-        const pt = p.curve.getPointAt(u);
-        if (pt) {
-          positions[i * 3] = pt.x;
-          positions[i * 3 + 1] = pt.y;
-          positions[i * 3 + 2] = pt.z;
-        }
-      }
-      p.system.geometry.attributes.position.needsUpdate = true;
+    // Flow rings along the pipes, cooling air through the fans
+    flowStreams3D.forEach(st => {
+      if (!st.mesh.visible) return;
+      st.offset = (st.offset + 0.12 * st.rate) % st.spacing;
+      placeFlowRings(st);
     });
+    if (accGroup && accGroup.visible) {
+      airArrows3D.forEach(a => {
+        if (!a.mesh.visible || !a.mesh.parent.visible) return;
+        a.progress = (a.progress + 0.012 * fanRate3D) % 1;
+        placeAirArrows(a);
+      });
+    }
   }
 
   function start3DAnimation() {
@@ -1781,12 +1993,13 @@ def get_orc_3d_plant_js() -> str:
     mouse3D.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     raycaster3D.setFromCamera(mouse3D, camera3D);
-    const visibleTargets = interactiveObjects.filter(isObjectVisibleInHierarchy);
+    const visibleTargets = interactiveObjects.concat(pipeMeshes3D).filter(isObjectVisibleInHierarchy);
     const intersects = raycaster3D.intersectObjects(visibleTargets, false);
 
     if (intersects.length > 0) {
       renderer3D.domElement.style.cursor = "pointer";
       const hit = intersects[0].object;
+      showFlowTip(hit.material.userData.line, event.clientX, event.clientY);
       if (hoveredObject !== hit) {
         if (hoveredObject && hoveredObject.material && hoveredObject.material.emissive) {
           hoveredObject.material.emissive.setHex(0x000000);
@@ -1798,6 +2011,7 @@ def get_orc_3d_plant_js() -> str:
       }
     } else {
       renderer3D.domElement.style.cursor = "grab";
+      showFlowTip(null);
       if (hoveredObject && hoveredObject.material && hoveredObject.material.emissive) {
         hoveredObject.material.emissive.setHex(0x000000);
       }
@@ -1806,16 +2020,23 @@ def get_orc_3d_plant_js() -> str:
   }
 
   function on3DMouseClick(event) {
+    if (Math.hypot(event.clientX - pointerDown3D[0], event.clientY - pointerDown3D[1]) > 4) return; // end of a camera drag
     const rect = renderer3D.domElement.getBoundingClientRect();
     mouse3D.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     mouse3D.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     raycaster3D.setFromCamera(mouse3D, camera3D);
-    const visibleTargets = interactiveObjects.filter(isObjectVisibleInHierarchy);
+    const visibleTargets = interactiveObjects.concat(pipeMeshes3D).filter(isObjectVisibleInHierarchy);
     const intersects = raycaster3D.intersectObjects(visibleTargets, false);
 
     if (intersects.length > 0) {
       const obj = intersects[0].object;
+      const line = obj.material.userData.line;
+      if (line) {
+        window.focusFluid(FLOW_LINES[line].fluid);
+        showFlowTip(line, event.clientX, event.clientY);
+        return;
+      }
       const data = obj.userData || {};
       window.selected3DObject = obj;
       show3DTelemetryHUD(data);
@@ -1918,15 +2139,13 @@ def get_orc_3d_plant_js() -> str:
       if (isAir) {
         const pwrPar = condData.W_parasitic_kW !== undefined ? condData.W_parasitic_kW.toFixed(1) : "–";
         const tAirIn = condData.T_coolant_in_C !== undefined ? condData.T_coolant_in_C.toFixed(1) : "–";
+        const tAirOut = Number.isFinite(condData.T_coolant_out_C) ? condData.T_coolant_out_C.toFixed(1) : "–";
+        const mAir = condData.m_cw_kg_s !== undefined ? condData.m_cw_kg_s.toFixed(1) : "–";
         html = `
           <div><b>Isıl Kapasite:</b> <span style="color:#38bdf8;font-weight:700;">${qCond} kW</span></div>
-          <div><b>Kondenser Tipi:</b> A-Frame Hava Soğutmalı Kondenser (ACC)</div>
-          <div><b>Fan Düzeni:</b> 3 Adet Zorlamalı Çekme (Forced Draft) Fanı</div>
-          <div><b>Fan Kanatları:</b> Her Biri 6 Kanatlı Aerodinamik Pervane</div>
+          <div><b>Kondenser Tipi:</b> Hava Soğutmalı, ${accLook === "flat" ? "düz eşanjör, fan altta" : "A tipi"}</div>
           <div><b>Fan Güç Tüketimi:</b> ${pwrPar} kW (Parazitik)</div>
-          <div><b>Çevre Havası Girişi:</b> ${tAirIn} °C</div>
-          <div><b>Taşıyıcı Yapı:</b> Ağır Çelik Gantry & Çapraz Rüzgar Kirişleri</div>
-          <div><b>Boru Bağlantısı:</b> Tepe Buhar Dağıtım Kollektörü & Taban Drenajı</div>
+          <div><b>Hava:</b> ${tAirIn} → ${tAirOut} °C, ${mAir} kg/s</div>
         `;
       } else {
         const mCw = condData.m_cw_kg_s !== undefined ? condData.m_cw_kg_s.toFixed(1) : "–";
@@ -2018,6 +2237,7 @@ def get_orc_3d_plant_js() -> str:
       : ((typeof calcResult.n_boilers === "number") ? calcResult.n_boilers : (window.currentBoilerCount || 2));
     window.currentBoilerCount = bCount;
     window.sync3DBoilerCount(bCount);
+    refreshFlowView();
     if (!is3DInitialized) return;
 
     // Dynamic Condenser Specialization (ACC vs Water-Cooled Cooling Tower; Default: ACC / "air")
@@ -2028,10 +2248,9 @@ def get_orc_3d_plant_js() -> str:
     if (waterCondenserGroup) waterCondenserGroup.visible = !isAir;
     if (accPipingGroup) accPipingGroup.visible = isAir;
     if (waterPipingGroup) waterPipingGroup.visible = !isAir;
-    if (accParticles) accParticles.forEach(p => { p.system.visible = isAir; });
-    if (waterParticles) waterParticles.forEach(p => { p.system.visible = !isAir; });
+    refreshFlowView();
 
-    // Pipe colour follows temperature, particle speed follows mass flow, rotor speed follows power
+    // Pipe colour follows temperature, ring speed follows mass flow, rotor speed follows power
     const lines = calcResult.lines || {}, valve = calcResult.valve || {};
     const T = TEMP_SCALE_3D;
     Object.entries(lineMats3D).forEach(([line, mat]) => {
@@ -2039,13 +2258,6 @@ def get_orc_3d_plant_js() -> str:
       const x = Math.max(0, Math.min(1, (lines[line] - T.min) / (T.max - T.min)));
       if (line === "bypass" && !(valve.m_bypass_kg_s > 0.01)) mat.color.setHex(0x94a3b8);
       else mat.color.setHex(T.cold).lerp(new THREE.Color(T.hot), x);
-    });
-    const flows = { oil_active: valve.m_active_kg_s, bypass: valve.m_bypass_kg_s, oil_total: (calcResult.pump_oil || {}).m_oil,
-                    cp: (calcResult.pump_cp || {}).m_cp, coolant_water: (calcResult.condenser || {}).m_cw_kg_s };
-    animatedParticles.forEach(p => {
-      if (!Number.isFinite(flows[p.flow])) return;
-      p.rate = Math.min(3, flows[p.flow] / FULL_SPEED_3D[p.flow]);
-      p.system.visible = p.rate > 0.001 && (p.mode === "common" || (p.mode === "air") === isAir);
     });
     const wFan = (calcResult.condenser || {}).W_parasitic_kW, wTurb = (calcResult.turbine || {}).W_el_kW;
     if (Number.isFinite(wFan)) fanRate3D = Math.min(2, Math.cbrt(Math.max(0, wFan) / FULL_SPEED_3D.fan_kW)); // fan power grows with speed cubed
@@ -2065,7 +2277,7 @@ def get_orc_3d_plant_js() -> str:
     if (btn3DAir) btn3DAir.style.borderColor = isAir ? "#38bdf8" : "rgba(71, 85, 105, 0.8)";
     if (btn3DWater) btn3DWater.style.borderColor = !isAir ? "#38bdf8" : "rgba(71, 85, 105, 0.8)";
 
-    const activeHudObj = hoveredObject || window.selected3DObject;
+    const activeHudObj = hoveredObject && hoveredObject.userData.type ? hoveredObject : window.selected3DObject;
     if (activeHudObj && activeHudObj.userData) {
       show3DTelemetryHUD(activeHudObj.userData);
     }
@@ -2244,6 +2456,7 @@ def get_orc_3d_plant_js() -> str:
     }
   };
 
+  initFlowView2D();
   if (window.currentBoilerCount) {
     window.sync3DBoilerCount(window.currentBoilerCount);
   }
