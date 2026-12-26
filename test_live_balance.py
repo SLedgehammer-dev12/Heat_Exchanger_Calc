@@ -55,8 +55,7 @@ def solve(*cases):
 
 
 def energy_gap_kw(r):
-    loss = r["m_active"] * r["oil_op"]["cp"] * r["delta_t_loss_final"]
-    return (r["q_boiler"] - loss - r["q_orc_total"]) / 1000 + r["w_pump_kw"]
+    return (r["q_boiler"] - r["q_pipe_loss"] - r["q_orc_total"]) / 1000 + r["w_pump_kw"]
 
 
 def test_design_point_keeps_the_given_pressures():
@@ -214,3 +213,29 @@ def test_flow_view_follows_mass_flow_and_isolates_one_fluid():
     html = get_orc_schematic_html()
     drawn = set(re.findall(r'data-line="(\w+)"', html)) | set(re.findall(r"""pipeMat\(['"](\w+)['"]\)""", html))
     assert drawn == set(out["known"])
+
+
+def test_oil_properties_follow_the_temperature_of_each_section():
+    base, cooler, bypass, typed = solve(
+        {},
+        {"set": {"b_T_flue_in": 350.0}},
+        {"set": {"bypass_ratio": 0.4, "delta_T_pipe_loss": 5.0}},
+        {"set": {"oil_manual": ["oil_rho", "oil_mu"], "oil_rho": 900.0, "oil_mu": 0.001}},
+    )
+    for r in (base, cooler, bypass, typed):
+        assert r["converged"]
+        assert abs(energy_gap_kw(r)) < 0.7
+        oil = r["oil"]
+        assert oil["cold"]["t"] == pytest.approx(r["t_oil_ret_mixed"], abs=0.01)
+        assert oil["cold"]["t"] < oil["bin"]["t"] < oil["boiler"]["t"] < oil["hot"]["t"]
+        # Pompa gücü pompa girişindeki yoğunlukla, bütün bölümlerin toplam kaybından
+        assert r["w_pump_kw"] == pytest.approx(32.0 / oil["cold"]["rho"] * r["dp_bar"] * 100.0 / 0.75, rel=1e-3)
+    # Eastman tablosu: 250 °C'de 848 kg/m³ ve 0,567 mPa·s; sıcak yağ daha hafif ve akıcıdır
+    assert base["oil"]["cold"]["rho"] == pytest.approx(850, abs=3)
+    assert base["oil"]["hot"]["rho"] < base["oil"]["cold"]["rho"]
+    assert base["oil"]["hot"]["mu"] < base["oil"]["cold"]["mu"]
+    # Tasarım noktasında verilen kayıplar korunur; aynı debide soğuyan yağın direnci değişir
+    assert base["max_dp"] == pytest.approx(0.35, rel=1e-3)
+    assert base["dp_hx_bar"] == pytest.approx(0.35, rel=1e-3)
+    assert cooler["max_dp"] != pytest.approx(0.35, rel=1e-4)
+    assert {typed["oil"][k]["rho"] for k in ("cold", "hot", "sh")} == {900.0}

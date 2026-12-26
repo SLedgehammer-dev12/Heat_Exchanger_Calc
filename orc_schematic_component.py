@@ -25,7 +25,10 @@ def _oil_tables() -> dict[str, dict]:
     tables = {}
     for name in ("Therminol 66", "Dowtherm A"):
         rows = [materialize_fluid_data(get_fluid_data(name), t0 + i * dt) for i in range(21)]
-        columns = {short: [row[key] for row in rows] for short, key in (("rho", "density"), ("cp", "cp"), ("mu", "mu"))}
+        columns = {
+            short: [row[key] for row in rows]
+            for short, key in (("rho", "density"), ("cp", "cp"), ("mu", "mu"), ("k", "k_cond"))
+        }
         tables[name] = {"t0": t0, "dt": dt, **columns}
     return tables
 
@@ -392,6 +395,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     .pipe-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
     .flow-off { opacity: 0.12 !important; }
     .flow-off.pipe-flow, .flow-off .pipe-flow { visibility: hidden; }
+    .oil-table { width: 100%; margin-top: 8px; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; color: #0f172a; }
+    .oil-table caption { text-align: left; font-weight: 700; color: #0f3a5d; padding-bottom: 4px; }
+    .oil-table th, .oil-table td { padding: 3px 2px; text-align: right; font-weight: 500; border-bottom: 1px solid #e2e8f0; }
+    .oil-table th:first-child { text-align: left; }
+    .oil-table thead th { color: #475569; }
+    .oil-table tfoot th, .oil-table tfoot td { font-weight: 700; border-bottom: none; }
+    .oil-note { margin: 6px 0 0 0; font-size: 11px; color: #475569; line-height: 1.4; }
     .flow-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 8px 0; font-size: 12px; color: #475569; }
     .flow-bar button { font: inherit; font-weight: 600; padding: 2px 10px; border: 1px solid #94a3b8; border-radius: 12px; background: #ffffff; color: #0f172a; cursor: pointer; }
     .flow-chip::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 50%; background: var(--fluid); }
@@ -1802,18 +1812,53 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // Oil properties at a temperature; a value the user typed stays as typed
     function oilProps(tempC, s = state) {
       const oil = THERMAL_OILS[s.oil_fluid_sel] || {};
-      const out = { rho: s.oil_rho || 880.0, cp: s.oil_cp || 2300.0, mu: s.oil_mu || 0.00085 };
+      const out = { t: tempC, rho: s.oil_rho || 880.0, cp: s.oil_cp || 2300.0, mu: s.oil_mu || 0.00085, k: s.oil_k || 0.115 };
       const isTyped = k => s.oil_manual.includes('oil_' + k) || s.oil_typed.includes(k);
       const table = OIL_TABLES[s.oil_fluid_sel];
       if (table) {
         const x = Math.max(0.0, Math.min(table.cp.length - 1.001, (tempC - table.t0) / table.dt));
         const i = Math.floor(x);
-        ['rho', 'cp', 'mu'].forEach(k => { if (!isTyped(k)) out[k] = table[k][i] * Math.pow(table[k][i + 1] / table[k][i], x - i); });
+        ['rho', 'cp', 'mu', 'k'].forEach(k => { if (!isTyped(k)) out[k] = table[k][i] * Math.pow(table[k][i + 1] / table[k][i], x - i); });
       } else if (oil.cp_slope && !isTyped('cp')) {
         out.cp = oil.cp_base + oil.cp_slope * Math.max(0.0, Math.min(360.0, tempC));
       }
       return out;
     }
+
+    // Oil properties at the pump inlet, as the property fields show them
+    function shownOil() {
+      const oil = oilProps(window.latestCalcResult ? window.latestCalcResult.operating_point.T_oil_return_C : 250.0);
+      return { rho: Math.round(oil.rho), cp: Math.round(oil.cp), mu: +oil.mu.toFixed(5), k: +oil.k.toFixed(4) };
+    }
+
+    function refreshOilFields() {
+      Object.entries(shownOil()).forEach(([k, v]) => ['num_oil_', 'rng_oil_'].forEach(id => {
+        const field = document.getElementById(id + k);
+        if (field && field !== document.activeElement) field.value = v;
+      }));
+    }
+
+    // Mean cp between two temperatures, from the oil's enthalpy: sections that meet at the same temperature then
+    // carry exactly the same heat, whatever cp each of them uses
+    function oilCpMean(t1, t2, s = state) {
+      if (Math.abs(t1 - t2) < 0.01) return oilProps((t1 + t2) / 2.0, s).cp;
+      const lo = Math.min(t1, t2), hi = Math.max(t1, t2);
+      const nodes = [lo];
+      for (let t = Math.floor(lo / 20.0) * 20.0 + 20.0; t < hi; t += 20.0) nodes.push(t);
+      nodes.push(hi);
+      let heat = 0.0;
+      for (let i = 1; i < nodes.length; i++) {
+        const a = nodes[i - 1], b = nodes[i];
+        heat += (b - a) * (oilProps(a, s).cp + 4.0 * oilProps((a + b) / 2.0, s).cp + oilProps(b, s).cp) / 6.0;
+      }
+      return heat / (hi - lo);
+    }
+
+    // Oil-side film and pressure loss against the design point, for the oil at its new temperature (flow is scaled apart)
+    const oilFilmRatio = (oil, ref, flowExp) => ref
+      ? Math.pow(oil.k / ref.k, 2.0 / 3.0) * Math.pow(oil.cp / ref.cp, 1.0 / 3.0) * Math.pow(ref.mu / oil.mu, flowExp - 1.0 / 3.0) : 1.0;
+    // shortcut: turbulent flow (dp ~ m^1.85), below about 100 °C the real loss is higher
+    const oilLossRatio = (oil, ref) => ref ? (ref.rho / oil.rho) * Math.pow(oil.mu / ref.mu, 0.15) : 1.0;
 
     // LMTD cross-flow / counterflow solver (supports Custom & HT formulation)
     function calcHxLMTD(c_hot, c_cold, ua, t_h_in, t_c_in, isHt = false, s = state) {
@@ -2265,13 +2310,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       evap: { oil: 0.70, oilExp: 0.55, otherExp: 0.0 }, // oil side governs, boiling side kept
       pre: { oil: 0.50, oilExp: 0.55, otherExp: 0.8 }
     };
-    function uaRatio(film, oilRatio, otherRatio) {
+    function uaRatio(film, oilRatio, otherRatio, oilFilm = 1.0) {
       const r = x => Math.max(0.01, x);
-      return 1.0 / (film.oil / Math.pow(r(oilRatio), film.oilExp) + (1.0 - film.oil) / Math.pow(r(otherRatio), film.otherExp));
+      return 1.0 / (film.oil / (Math.pow(r(oilRatio), film.oilExp) * oilFilm) + (1.0 - film.oil) / Math.pow(r(otherRatio), film.otherExp));
     }
 
     let designState = null; // plant values at the design point
     const MAX_PASSES = 1000;
+    const OIL_PUMP_INLET_BAR = 4.0; // assumed: expansion tank pressure at the pump inlet, only for the pressures shown
 
     // Solves the whole plant as one loop: every pass feeds the boilers, oil circuit, pump, exchangers, turbine and
     // condenser with the previous pass's results, until temperatures, pressures and the energy balance stop changing.
@@ -2329,17 +2375,22 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const t_sat = orcFluidTsat(p_evap, s.orc_fluid_sel);
         const h_fg = orcFluidHfg(t_sat, s.orc_fluid_sel);
         const oil_op = oilProps((t_oil_sup + t_oil_ret_mixed) / 2.0, s);
-        const cp_oil = oil_op.cp;
+        // Oil temperatures along the loop, from the previous pass where this one has not reached yet
+        const t_mid = (t_oil_sup + t_oil_ret_mixed) / 2.0;
+        const { t_oil_sh_out: t_sh_prev = t_mid, t_oil_evap_out: t_evap_prev = t_mid, t_oil_ph_out: t_ph_prev = t_oil_ret_mixed } = r;
+        const oil_ref = design ? design.oil : {};
 
         // Boilers; the circulation pump's work has already warmed the returning oil
-        const t_boiler_in = t_oil_ret_mixed + (s.m_oil > 0 ? w_pump_kw * 1000.0 / (s.m_oil * cp_oil) : 0.0);
+        const t_boiler_in = t_oil_ret_mixed + (s.m_oil > 0 ? w_pump_kw * 1000.0 / (s.m_oil * oilProps(t_oil_ret_mixed, s).cp) : 0.0);
+        const cp_boiler = oilCpMean(t_boiler_in, t_oil_sup, s);
+        const oil_boiler = oilProps((t_boiler_in + t_oil_sup) / 2.0, s);
         let q_boiler = 0.0, sum_m_t_oil = 0.0, t_oil_max = 0.0;
         for (let i = 0; i < s.n_boilers; i++) {
           const b = s.boilers[i];
           const m_oil_i = s.m_oil * boiler_split[i];
-          const ua = b.UA * 1000.0 * (design ? uaRatio(UA_FILMS.boiler, m_oil_i / design.m_oil_boiler[i], b.m_flue / design.m_flue[i]) : 1.0);
+          const ua = b.UA * 1000.0 * (design ? uaRatio(UA_FILMS.boiler, m_oil_i / design.m_oil_boiler[i], b.m_flue / design.m_flue[i], oilFilmRatio(oil_boiler, oil_ref.boiler, UA_FILMS.boiler.oilExp)) : 1.0);
           const c_f_i = b.m_flue * flueCp((b.T_flue_in + boiler_t_fg_out[i]) / 2.0);
-          const c_o_i = m_oil_i * cp_oil;
+          const c_o_i = m_oil_i * cp_boiler;
           // Oil hotter than the gas (nothing takes the heat at full bypass) gives heat back to it
           const q_i = b.T_flue_in >= t_boiler_in
             ? calcHx(c_f_i, c_o_i, ua, b.T_flue_in, t_boiler_in, s).q
@@ -2359,38 +2410,44 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           : Math.max(Math.min(new_t_oil_sup, s.T_air_in ?? 30.0), new_t_oil_sup - (s.delta_T_pipe_loss || 0.0));
 
         // Superheater -> evaporator -> preheater for a given vapour flow
-        const c_oil_active = m_active * cp_oil;
+        const c_oil_sh = m_active * oilCpMean(t_oil_sh_in, t_sh_prev, s);
+        const c_oil_evap = m_active * oilCpMean(t_sh_prev, t_evap_prev, s);
+        const c_oil_pre = m_active * oilCpMean(t_evap_prev, t_ph_prev, s);
+        const oil_sh = oilProps((t_oil_sh_in + t_sh_prev) / 2.0, s);
+        const oil_evap = oilProps((t_sh_prev + t_evap_prev) / 2.0, s);
+        const oil_pre = oilProps((t_evap_prev + t_ph_prev) / 2.0, s);
         const counterflow = (ntu, cr) => (cr < 1.0)
           ? (1.0 - Math.exp(-ntu * (1.0 - cr))) / (1.0 - cr * Math.exp(-ntu * (1.0 - cr)))
           : ntu / (1.0 + ntu);
-        const scaleUa = (film, m_vap) => design ? uaRatio(film, m_active / design.m_active, m_vap / design.m_vap) : 1.0;
+        const scaleUa = (name, m_vap, oil) => design
+          ? uaRatio(UA_FILMS[name], m_active / design.m_active, m_vap / design.m_vap, oilFilmRatio(oil, oil_ref[name], UA_FILMS[name].oilExp)) : 1.0;
         const solveOrcExchangers = (m_vap) => {
           const c_cp_v = m_vap * cp_cp_vap;
-          const c_min_sh = Math.min(c_oil_active, c_cp_v);
-          const ua_sh = s.UA_sh * 1000.0 * scaleUa(UA_FILMS.sh, m_vap);
-          const eps_sh = Math.min(0.88, counterflow(ua_sh / c_min_sh, c_min_sh / Math.max(c_oil_active, c_cp_v)));
+          const c_min_sh = Math.min(c_oil_sh, c_cp_v);
+          const ua_sh = s.UA_sh * 1000.0 * scaleUa('sh', m_vap, oil_sh);
+          const eps_sh = Math.min(0.88, counterflow(ua_sh / c_min_sh, c_min_sh / Math.max(c_oil_sh, c_cp_v)));
           const q_sh = eps_sh * c_min_sh * Math.max(0.0, t_oil_sh_in - t_sat);
           const t_cp_sup = t_sat + q_sh / c_cp_v;
-          const t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_active;
+          const t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_sh;
 
           // Evaporator (pool boiling)
           const q_evap_dem = m_vap * h_fg;
-          const ua_evap = s.UA_ph * 0.65 * 1000.0 * scaleUa(UA_FILMS.evap, m_vap);
-          const eps_evap = Math.min(0.95, 1.0 - Math.exp(-ua_evap / c_oil_active));
-          const q_evap = Math.min(q_evap_dem, eps_evap * c_oil_active * Math.max(0.0, t_oil_sh_out - t_sat));
-          const t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_active;
+          const ua_evap = s.UA_ph * 0.65 * 1000.0 * scaleUa('evap', m_vap, oil_evap);
+          const eps_evap = Math.min(0.95, 1.0 - Math.exp(-ua_evap / c_oil_evap));
+          const q_evap = Math.min(q_evap_dem, eps_evap * c_oil_evap * Math.max(0.0, t_oil_sh_out - t_sat));
+          const t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_evap;
 
           // Liquid preheater
           const c_cp_l = m_vap * cp_cp_liq;
           const q_pre_dem = c_cp_l * Math.max(0.0, t_sat - t_cp_liq_in);
-          const c_min_pre = Math.min(c_oil_active, c_cp_l);
-          const ua_pre = s.UA_ph * 0.35 * 1000.0 * scaleUa(UA_FILMS.pre, m_vap);
-          const eps_pre = Math.min(0.92, counterflow(ua_pre / c_min_pre, c_min_pre / Math.max(c_oil_active, c_cp_l)));
+          const c_min_pre = Math.min(c_oil_pre, c_cp_l);
+          const ua_pre = s.UA_ph * 0.35 * 1000.0 * scaleUa('pre', m_vap, oil_pre);
+          const eps_pre = Math.min(0.92, counterflow(ua_pre / c_min_pre, c_min_pre / Math.max(c_oil_pre, c_cp_l)));
           const q_pre = Math.min(q_pre_dem, eps_pre * c_min_pre * Math.max(0.0, t_oil_evap_out - t_cp_liq_in));
           return {
             served: q_evap >= q_evap_dem - 1e-6 && q_pre >= q_pre_dem - 1e-6,
             m_vap, q_sh, q_evap, q_pre, t_cp_sup, t_oil_sh_out, t_oil_evap_out,
-            t_oil_ph_out: t_oil_evap_out - q_pre / c_oil_active
+            t_oil_ph_out: t_oil_evap_out - q_pre / c_oil_pre
           };
         };
 
@@ -2415,27 +2472,37 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const m_cp_actual = orc.m_vap;
         const q_ph = orc.q_evap + orc.q_pre;
         const q_orc_total = orc.q_sh + q_ph;
-        const q_pipe_loss = m_active * cp_oil * (new_t_oil_sup - t_oil_sh_in);
-        const new_t_ret = (1.0 - s.bypass_ratio) * orc.t_oil_ph_out + s.bypass_ratio * new_t_oil_sup;
+        const q_pipe_loss = m_active * oilCpMean(new_t_oil_sup, t_oil_sh_in, s) * (new_t_oil_sup - t_oil_sh_in);
+        // Mixed return: the temperature whose heat content is the mean of the two streams
+        const h_byp = s.bypass_ratio * (new_t_oil_sup - orc.t_oil_ph_out) * oilCpMean(new_t_oil_sup, orc.t_oil_ph_out, s);
+        let new_t_ret = orc.t_oil_ph_out + s.bypass_ratio * (new_t_oil_sup - orc.t_oil_ph_out);
+        for (let k = 0; k < 4; k++) new_t_ret = orc.t_oil_ph_out + h_byp / oilCpMean(new_t_ret, orc.t_oil_ph_out, s);
 
         // Oil circuit pressure loss and pump power, with the oil at its own temperature in each line
         let max_dp = 0.0, min_dp = 999.0;
         for (let i = 0; i < s.n_boilers; i++) {
           const m_i = s.m_oil * boiler_split[i];
-          boiler_dp[i] = (m_i > 0) ? 0.35 * Math.pow(m_i / (32.0 / s.n_boilers), 1.85) : 0.0;
+          boiler_dp[i] = (m_i > 0) ? 0.35 * Math.pow(m_i / (32.0 / s.n_boilers), 1.85) * oilLossRatio(oil_boiler, oil_ref.boiler) : 0.0;
           max_dp = Math.max(max_dp, boiler_dp[i]);
           min_dp = Math.min(min_dp, boiler_dp[i]);
         }
         const oil_hot = oilProps(new_t_oil_sup, s);
+        const oil_supply = oilProps((new_t_oil_sup + t_oil_sh_in) / 2.0, s);
         const oil_cold = oilProps(new_t_ret, s);
+        const oil_bin = oilProps(t_boiler_in, s); // after the pump
         const pipeLoss = (p, m, oil) => calcPipeDarcy(p.di_mm, p.length_m, m, oil.rho, oil.mu, p.roughness_mm);
-        const res_supply = pipeLoss(s.pipes.supply, m_active, oil_hot);
-        const res_bin = pipeLoss(s.pipes.boiler_inlet, s.m_oil, oil_cold);
+        const res_supply = pipeLoss(s.pipes.supply, m_active, oil_supply);
+        const res_bin = pipeLoss(s.pipes.boiler_inlet, s.m_oil, oil_bin);
         const res_ret = pipeLoss(s.pipes.return_line, s.m_oil, oil_cold);
         const res_byp = pipeLoss(s.pipes.bypass, m_bypass, oil_hot);
         const dp_pipes_sum_bar = res_supply.dp_bar + res_bin.dp_bar + res_ret.dp_bar + (s.bypass_ratio > 0.01 ? res_byp.dp_bar * s.bypass_ratio : 0.0);
         const dp_static_bar = (oil_cold.rho * 9.81 * (s.static_elevation_m ?? 8.0)) / 1e5;
-        const dp_hx_bar = (s.hx_dp_bar ?? 0.35) * Math.pow(Math.max(0.05, m_active / 32.0), 1.85);
+        // shortcut: the given exchanger loss is shared equally by superheater and evaporator/preheater, until each has its own
+        const dp_hx_half = 0.5 * (s.hx_dp_bar ?? 0.35) * Math.pow(Math.max(0.05, m_active / 32.0), 1.85);
+        const oil_ph = oilProps((t_sh_prev + t_ph_prev) / 2.0, s);
+        const dp_sh_bar = dp_hx_half * oilLossRatio(oil_sh, oil_ref.sh);
+        const dp_ph_bar = dp_hx_half * oilLossRatio(oil_ph, oil_ref.ph);
+        const dp_hx_bar = dp_sh_bar + dp_ph_bar;
         // shortcut: closed circulation loop static elevation head cancels out between riser and downcomer
         const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar;
         const new_w_pump_kw = ((s.m_oil / oil_cold.rho) * dp_bar * 1e5) / (s.pump_eff || 0.75) / 1000.0;
@@ -2472,9 +2539,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         r = {
           p_cond_actual, t_cp_liq_in, t_sat, cp_cp_vap, oil_op, m_active, m_bypass, q_boiler, q_sh: orc.q_sh, q_ph, q_orc_total,
           t_oil_sh_in_final: t_oil_sh_in, delta_t_loss_final: new_t_oil_sup - t_oil_sh_in, t_cp_sup: orc.t_cp_sup,
-          t_oil_sh_out: orc.t_oil_sh_out, t_oil_ph_out: orc.t_oil_ph_out, delta_t_pinch: orc.t_oil_evap_out - t_sat, m_cp_actual,
+          t_oil_sh_out: orc.t_oil_sh_out, t_oil_evap_out: orc.t_oil_evap_out, t_oil_ph_out: orc.t_oil_ph_out, q_pipe_loss, delta_t_pinch: orc.t_oil_evap_out - t_sat, m_cp_actual,
           t_oil_max, max_dp, min_dp, dp_diff: s.n_boilers > 1 ? max_dp - min_dp : 0.0,
-          res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_bar,
+          res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_bar,
+          oil: { cold: oil_cold, bin: oil_bin, boiler: oil_boiler, hot: oil_hot, supply: oil_supply, sh: oil_sh, evap: oil_evap, pre: oil_pre, ph: oil_ph },
           pr, dh_is, w_turb_mech_kw, w_turb_kw, w_cp_pump_kw, q_cond, eta_carnot, balance_kw,
           t_oil_sup: new_t_oil_sup, t_oil_ret_mixed: new_t_ret, p_evap, t_c_sat, w_pump_kw: new_w_pump_kw
         };
@@ -2506,12 +2574,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // flows, inlet temperatures and UA values are those of the last design calculation
     function solveDesignPoint() {
       const d = { ...designState };
-      ['orc_fluid_sel', 'oil_fluid_sel', 'oil_manual', 'oil_typed', 'oil_rho', 'oil_cp', 'oil_mu', 'condenser_type', 'P_evap_bar', 'P_cond_bar', 'whru_solver_method']
+      ['orc_fluid_sel', 'oil_fluid_sel', 'oil_manual', 'oil_typed', 'oil_rho', 'oil_cp', 'oil_mu', 'oil_k', 'condenser_type', 'P_evap_bar', 'P_cond_bar', 'whru_solver_method']
         .forEach(k => { d[k] = state[k]; });
       const r = solvePlant(d);
       if (!(r.m_cp_actual > 0.01)) return null; // no vapour at the design point: nothing to rate the plant against
       return {
-        m_vap: r.m_cp_actual, t_cp_sup: r.t_cp_sup, q_cond: r.q_cond, tCool: r.tCool, m_active: r.m_active,
+        m_vap: r.m_cp_actual, t_cp_sup: r.t_cp_sup, q_cond: r.q_cond, tCool: r.tCool, m_active: r.m_active, oil: r.oil,
         m_oil_boiler: r.boiler_split.map(x => d.m_oil * (x > 0 ? x : 1.0 / d.n_boilers)), m_flue: d.boilers.map((b, i) => (i < d.n_boilers ? b : d.boilers[0]).m_flue)
       };
     }
@@ -2684,7 +2752,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         p_evap, p_cond_actual, t_c_sat, t_sat, t_cp_liq_in, cp_cp_vap, oil_op, m_active, m_bypass, passes, converged, balance_kw,
         q_boiler, q_sh, q_ph, q_orc_total, q_cond, m_cp_actual, t_cp_sup, delta_t_pinch,
         t_oil_sup, t_oil_ret_mixed, t_oil_sh_in_final, delta_t_loss_final, t_oil_sh_out, t_oil_ph_out, t_oil_max,
-        max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_bar,
+        max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_bar, oil,
         pr, dh_is, turb_eta_is, turb_eta_gen, eta_carnot, w_turb_mech_kw, w_turb_kw, w_pump_kw, w_cp_pump_kw, w_cond_parasitic_kw,
         isAirCond, tCool, dtCool, mCool, condInfeasible, boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp
       } = solved;
@@ -2806,10 +2874,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       setTxt('lbl_cp_pump_w', 'W = ' + w_cp_pump_kw.toFixed(1) + ' kW');
 
       // ================= DIRECT FLUID LINE BADGE UPDATES =================
-      const dp_factor = Math.pow(Math.max(0.1, state.m_oil / 32.0), 1.85);
-      const p_oil_sup_bar = (4.0 + 2.5 * dp_factor).toFixed(1);
-      const p_oil_mid_bar = (4.0 + 1.8 * dp_factor).toFixed(1);
-      const p_oil_ret_bar = (4.0 + 0.2 * dp_factor).toFixed(1);
+      // Oil pressures along the loop: the assumed pump inlet pressure plus the losses still ahead of the oil
+      const p_ret = OIL_PUMP_INLET_BAR + res_ret.dp_bar;
+      const p_oil_ret_bar = p_ret.toFixed(2);
+      const p_oil_mid_bar = (p_ret + dp_ph_bar).toFixed(2);
+      const p_oil_sup_bar = (p_ret + dp_hx_bar + res_supply.dp_bar).toFixed(2);
 
       const t_cp_exh = (m_cp_actual > 0.05 && w_turb_kw > 0)
         ? Math.max(t_c_sat + 2.0, t_cp_sup - ((w_turb_mech_kw * 1000.0) / (m_cp_actual * cp_cp_vap)))
@@ -2898,6 +2967,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         dp_pipes_sum_bar: dp_pipes_sum_bar,
         dp_static_bar: dp_static_bar,
         dp_hx_bar: dp_hx_bar,
+        dp_sh_bar: dp_sh_bar,
+        dp_ph_bar: dp_ph_bar,
+        oil: oil,
         v_oil: v_oil,
         re_oil: re_oil,
         f_darcy: f_darcy,
@@ -2936,7 +3008,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         valve: { bypass_pct: state.bypass_ratio * 100.0, m_bypass_kg_s: m_bypass, m_active_kg_s: m_active },
         operating_point: {
           converged: converged, passes: passes, energy_gap_kW: balance_kw, P_evap_bar: p_evap, P_cond_bar: p_cond_actual,
-          T_oil_supply_C: t_oil_sup, T_oil_return_C: t_oil_ret_mixed, oil_cp: oil_op.cp, oil_rho: oil_op.rho, oil_mu: oil_op.mu
+          T_oil_supply_C: t_oil_sup, T_oil_return_C: t_oil_ret_mixed, oil_cp: oil_op.cp, oil_rho: oil_op.rho, oil_mu: oil_op.mu,
+          sections: oilSections({ ...solved, res_supply, res_bin, res_ret, res_byp })
         },
         // Stream temperatures by pipe run, for the 3D pipe colours
         lines: {
@@ -2952,6 +3025,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         orc: { W_net_kW: w_net_kw, fluid: state.orc_fluid_sel, eta_cycle: (q_orc_total > 0 ? (w_net_kw / (q_orc_total / 1000.0)) : 0.0) }
       };
       window.latestCalcResult = plant3DTelemetry;
+      refreshOilFields();
 
       if (typeof window.updatePlant3D === "function") {
         try {
@@ -2979,6 +3053,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       let title = '';
       let badge = '';
       let rows = [];
+      let extra = '';
 
       const bMatch = eq.match(/^boiler_?([1-5])?$/);
       if (bMatch || eq === 'boiler') {
@@ -3148,13 +3223,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         badge = `${data.w_pump_kw.toFixed(1)} kW`;
         rows = [
           { label: 'Pompa Tüketimi (W_pompa):', val: `${data.w_pump_kw.toFixed(1)} kW`, color: '#ea580c' },
-          { label: 'Döngü Akışkanı:', val: `${state.oil_fluid_sel} (ρ=${data.oil_op.rho.toFixed(0)} kg/m³, μ=${(data.oil_op.mu * 1000).toFixed(2)} mPa·s)`, color: '#0f3a5d' },
-          { label: 'Hatlar Sürtünme Kaybı (ΣΔP_hat):', val: `${data.dp_pipes_sum_bar.toFixed(3)} bar`, color: '#0284c7' },
-          { label: 'Kazan Demetleri Kaybı (ΔP_kazan):', val: `${data.max_dp.toFixed(3)} bar`, color: '#475569' },
-          { label: 'Eşanjörler Direnç Kaybı (ΔP_eşanjör):', val: `${data.dp_hx_bar.toFixed(3)} bar`, color: '#475569' },
-          { label: 'Statik Kot Farkı (ΔP_statik):', val: `${data.dp_static_bar.toFixed(3)} bar (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#0f172a' },
-          { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${data.dp_bar.toFixed(3)} bar`, color: '#0f172a' }
+          { label: 'Pompa Girişindeki Yağ:', val: `${data.oil.cold.t.toFixed(1)} °C, ρ=${data.oil.cold.rho.toFixed(0)} kg/m³, μ=${(data.oil.cold.mu * 1000).toFixed(2)} mPa·s`, color: '#0f3a5d' },
+          { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${data.dp_bar.toFixed(3)} bar`, color: '#0f172a' },
+          { label: 'Statik Kot Farkı (kapalı devre, toplama girmez):', val: `${data.dp_static_bar.toFixed(3)} bar (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#475569' }
         ];
+        extra = oilSectionTable(data);
       }
 
       hud.innerHTML = `
@@ -3171,8 +3244,37 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               </div>
             `).join('')}
           </div>
+          ${extra}
         </div>
       `;
+    }
+
+    // Every section of the oil loop in flow order: the oil at its own temperature, its pressure loss, its share of the pump power
+    function oilSections(d) {
+      const kwPerBar = state.m_oil / d.oil.cold.rho * 1e5 / (state.pump_eff || 0.75) / 1000.0;
+      const bypass_dp = state.bypass_ratio > 0.01 ? d.res_byp.dp_bar * state.bypass_ratio : 0.0;
+      return [
+        ['Kazan giriş hattı', d.oil.bin, d.res_bin.v, d.res_bin.dp_bar],
+        ['Kazanlar', d.oil.boiler, null, d.max_dp],
+        ['Kazan çıkış hattı', d.oil.supply, d.res_supply.v, d.res_supply.dp_bar],
+        ['Kızdırıcı', d.oil.sh, null, d.dp_sh_bar],
+        ['Evaporatör, ön ısıtıcı', d.oil.ph, null, d.dp_ph_bar],
+        ...(bypass_dp > 0 ? [['By-pass hattı', d.oil.hot, d.res_byp.v, bypass_dp]] : []),
+        ['Dönüş hattı', d.oil.cold, d.res_ret.v, d.res_ret.dp_bar]
+      ].map(([name, oil, v, dp_bar]) => ({ name, T_C: oil.t, rho: oil.rho, mu: oil.mu, cp: oil.cp, v, dp_bar, W_kW: dp_bar * kwPerBar }));
+    }
+
+    function oilSectionTable(d) {
+      const rows = oilSections(d);
+      const total = k => rows.reduce((a, x) => a + x[k], 0.0);
+      return `
+        <table class="oil-table">
+          <caption>Hat hat yağ özellikleri, basınç kaybı ve pompa gücündeki payı</caption>
+          <thead><tr><th scope="col">Bölüm</th><th scope="col">°C</th><th scope="col">kg/m³</th><th scope="col">mPa·s</th><th scope="col">m/s</th><th scope="col">bar</th><th scope="col">kW</th></tr></thead>
+          <tbody>${rows.map(x => `<tr><th scope="row">${x.name}</th><td>${x.T_C.toFixed(0)}</td><td>${x.rho.toFixed(0)}</td><td>${(x.mu * 1000).toFixed(2)}</td><td>${x.v === null ? '-' : x.v.toFixed(2)}</td><td>${x.dp_bar.toFixed(3)}</td><td>${x.W_kW.toFixed(2)}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><th scope="row">Toplam</th><td colspan="4"></td><td>${total('dp_bar').toFixed(3)}</td><td>${total('W_kW').toFixed(2)}</td></tr></tfoot>
+        </table>
+        <p class="oil-note">Vana, dirsek ve filtre kayıpları dahil değil. Şemadaki yağ basınçları pompa girişinde ${OIL_PUMP_INLET_BAR.toFixed(1)} bar kabulüyle hesaplanır.</p>`;
     }
 
     // Equipment Inspector selection & rendering
@@ -3484,8 +3586,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               <button class="btn-balance-action" onclick="autoBalanceBoilerFlows()">⚖️ Otomatik Dengele (%${(100/state.n_boilers).toFixed(0)} Eşit Paylaştır)</button>
             </div>
           ` : ''}
-          ${makeParamControl('oil_cp', 'Kızgın Yağ Özgül Isı (Cp,oil)', 1500, 3000, 10, state.oil_cp, 'J/kgK')}
-          ${makeParamControl('oil_rho', 'Kızgın Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, state.oil_rho, 'kg/m³')}
+          ${makeParamControl('oil_cp', 'Kızgın Yağ Özgül Isı (Cp,oil)', 1500, 3000, 10, shownOil().cp, 'J/kgK')}
+          ${makeParamControl('oil_rho', 'Kızgın Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, shownOil().rho, 'kg/m³')}
         `;
 
         let actionsHtml = `
@@ -3752,10 +3854,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               ${oilOptions.map(opt => `<option value="${opt.val}" ${state.oil_fluid_sel === opt.val ? 'selected' : ''}>${opt.label}</option>`).join('')}
             </select>
           </div>
-          ${makeParamControl('oil_rho', 'Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, state.oil_rho, 'kg/m³')}
-          ${makeParamControl('oil_cp', 'Özgül Isı (Cp,oil)', 1500, 3000, 10, state.oil_cp, 'J/kgK')}
-          ${makeParamControl('oil_mu', 'Dinamik Viskozite (μ_oil)', 0.0002, 0.0100, 0.0001, state.oil_mu, 'Pa.s')}
-          ${makeParamControl('oil_k', 'Isıl İletkenlik (k_oil)', 0.08, 0.20, 0.005, state.oil_k, 'W/mK')}
+          ${makeParamControl('oil_rho', 'Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, shownOil().rho, 'kg/m³')}
+          ${makeParamControl('oil_cp', 'Özgül Isı (Cp,oil)', 1500, 3000, 10, shownOil().cp, 'J/kgK')}
+          ${makeParamControl('oil_mu', 'Dinamik Viskozite (μ_oil)', 0.0002, 0.0100, 0.0001, shownOil().mu, 'Pa.s')}
+          ${makeParamControl('oil_k', 'Isıl İletkenlik (k_oil)', 0.08, 0.20, 0.005, shownOil().k, 'W/mK')}
+          <p class="oil-note">${OIL_TABLES[state.oil_fluid_sel]
+            ? 'Bu alanlar pompa girişindeki değeri gösterir, her hatta sıcaklığa göre yeniden hesaplanır. Elle değiştirilen değer bütün hatlarda sabit kalır, yağ cinsini yeniden seçince otomatik hesaba döner.'
+            : 'Bu yağın sıcaklık tablosu yok: yoğunluk, viskozite ve ısıl iletkenlik bütün hatlarda sabit alınır.'}</p>
         `;
 
         let hydControlsHtml = `
@@ -3835,7 +3940,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       pump_oil_power: {
         title: "🔄 Kızgın Yağ Sirkülasyon Pompası Güç Tüketimi (W_yağ_pompa) Hesaplaması",
         formula: "W_yağ_pompa [kW] = [ (m_yağ / ρ_yağ) × (ΔP_toplam × 10⁵) ] / (η_pompa × 1000)  |  ΔP_hat = f × (L_eq / D_i) × (ρ_yağ × v² / 2)",
-        desc: "Kızgın yağ döngüsünde Therminol 66 akışkanını dolaştıran sirkülasyon pompasının elektrik tüketimidir. Fiziksel hesaplama adımları: 1) Akış Hızı: v = 4×m_yağ / (π×Di²×ρ_yağ) [m/s]. 2) Reynolds Sayısı: Re = ρ_yağ×v×Di / μ_yağ. 3) Darcy Sürtünme Faktörü: f = Swamee-Jain(Re, ε/Di) çelik boru pürüzlülüğü ε=0.045 mm. 4) Hat Basınç Kaybı: ΔP_hat = f×(Leq/Di)×(ρ_yağ×v²/2) [Pa]. 5) Toplam Direnç: ΔP_toplam = ΔP_hat × (1 - 0.3×Bypass) + ΔP_kazan. 6) Pompa Gücü: Hacimsel debi (V = m_yağ / ρ_yağ) ve pompa verimi (%75) ile kW cinsinden elektrik tüketimi hesaplanır."
+        desc: "Kızgın yağ döngüsünde Therminol 66 akışkanını dolaştıran sirkülasyon pompasının elektrik tüketimidir. Fiziksel hesaplama adımları: 1) Akış Hızı: v = 4×m_yağ / (π×Di²×ρ_yağ) [m/s]. 2) Reynolds Sayısı: Re = ρ_yağ×v×Di / μ_yağ. 3) Darcy Sürtünme Faktörü: f = Swamee-Jain(Re, ε/Di) çelik boru pürüzlülüğü ε=0.045 mm. 4) Hat Basınç Kaybı: ΔP_hat = f×(Leq/Di)×(ρ_yağ×v²/2) [Pa]. Her hatta yağın kendi sıcaklığındaki yoğunluk ve viskozite kullanılır. 5) Toplam Direnç: ΔP_toplam = ΔP_hatlar + ΔP_kazan + ΔP_eşanjörler. 6) Pompa Gücü: Pompa girişindeki yoğunlukla hacimsel debi (V = m_yağ / ρ_giriş) ve pompa verimi ile kW cinsinden elektrik tüketimi hesaplanır."
       },
       cp_pump_power: {
         title: "💧 Siklopentan Sıvı Besleme Pompası Tüketimi (W_cp_pompa) Hesaplaması",
