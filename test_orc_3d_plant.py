@@ -343,7 +343,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
     def test_3d_site_roads_and_personnel(self):
         js = orc_3d_plant_component.get_orc_3d_plant_js()
-        for call in ("buildSiteGround(slabMat);", "buildWorkers();", "placeWalker(w);"):
+        for call in ("buildSiteGround();", "buildWorkers();", "placeWalker(w);"):
             self.assertIn(call, js)
         # Personelin yürüdüğü her hat boyalı yaya yolunun ya da geçidin üstünde kalır
         numbers = r"-?\d+(?:\.\d+)?"
@@ -368,6 +368,25 @@ class TestOrc3DPlantComponent(unittest.TestCase):
                 for i in range(101):
                     x, z = x0 + (x1 - x0) * i / 100, z0 + (z1 - z0) * i / 100
                     self.assertTrue(any(a <= x <= c and b <= z <= d for a, b, c, d in rects), (x, z))
+
+    def test_3d_compressor_halls_and_grid_connection(self):
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        for call in ("buildCompressorUnits();", "buildSubstation();", "showHalls3D();", "layWalkerRounds();"):
+            self.assertIn(call, js)
+        places = [float(v) for v in re.search(r"const whruXCoords = \[(.*?)\]", js).group(1).split(",")]
+        pitch = float(re.search(r"const UNIT_PITCH = (\d+)", js).group(1))
+        hall = re.search(r"HALL = \{ x: ([\d.]+), z0: (-?\d+), z1: (-?\d+)", js)
+        half, north, south = (float(v) for v in hall.groups())
+        # Her kazanın arkasında bir bina: aralık sabit, binalar arasında en az 5 m boşluk kalır
+        self.assertEqual({b - a for a, b in zip(places, places[1:], strict=False)}, {pitch})
+        self.assertGreaterEqual(pitch - 2 * half, 5)
+        # Binalar kuzey yolu ile boru köprüsünün arasında durur; şalt sahası son binaya değmez
+        self.assertGreater(north, -63)
+        self.assertLess(south, -26)
+        x0, z0, x1, _ = (float(v) for v in re.search(r"const SUBSTATION = \[(.*?)\]", js).group(1).split(","))
+        self.assertGreater(x0, places[-1] + half)
+        self.assertGreater(z0, -63)
+        self.assertLess(x1, 56)
 
 
 if __name__ == "__main__":

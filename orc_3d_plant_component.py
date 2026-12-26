@@ -46,6 +46,9 @@ def get_orc_3d_plant_container_html() -> str:
           <button type="button" class="btn-3d-cam" onclick="window.set3DCameraPreset && window.set3DCameraPreset('front')" title="Ön Cephe (Elevation)">🏢 Ön Cephe</button>
           <button type="button" class="btn-3d-cam" onclick="window.set3DCameraPreset && window.set3DCameraPreset('turbine')" title="ORC Türbin & Jeneratör">⚡ Türbin Odak</button>
           <button type="button" class="btn-3d-cam" onclick="window.set3DCameraPreset && window.set3DCameraPreset('condenser')" title="Kondenser & Soğutma Kulesi Odak">❄️ Kondenser Odak</button>
+          <button type="button" class="btn-3d-cam" onclick="window.set3DCameraPreset && window.set3DCameraPreset('units')" title="Turbo Kompresör Üniteleri">🌀 Kompresörler</button>
+          <button type="button" class="btn-3d-cam" onclick="window.set3DCameraPreset && window.set3DCameraPreset('grid')" title="Trafo ve Şebeke Bağlantısı">🔌 Şebeke</button>
+          <button type="button" id="btn_3d_halls" class="btn-3d-cam" onclick="window.toggle3DHalls && window.toggle3DHalls()" title="Kompresör binalarını şeffaf ya da kapalı göster">🏢 Binalar: Şeffaf</button>
           <button type="button" class="btn-3d-cam" onclick="window.reset3DCamera && window.reset3DCamera()" title="Kamerayı Varsayılana Sıfırla">🔄 Sıfırla</button>
           <button type="button" id="btn_3d_theme" class="btn-3d-cam" onclick="window.toggle3DTheme && window.toggle3DTheme()" title="Koyu / Açık 3D Tema">🌙 Koyu Tema</button>
           <span style="color:#475569; margin:0 2px;">|</span>
@@ -101,6 +104,11 @@ def get_orc_3d_plant_js() -> str:
   let boilers3D = [];
   let plinths3D = [];
   let boilerRisers3D = [];
+  let places3D = []; // what stands at each boiler place: rack, header length, exhaust duct, turbo compressor, hall
+  let headerEnds3D = null;
+  let hallShells3D = [], hallsOpaque3D = false;
+  let gasTurbines3D = [];
+  let cameraPreset3D = "iso";
   let flowStreams3D = [];
   let airArrows3D = [];
   let pipeMeshes3D = [];
@@ -321,7 +329,8 @@ def get_orc_3d_plant_js() -> str:
       controls3D.dampingFactor = 0.08;
       controls3D.maxPolarAngle = Math.PI / 2 - 0.03; // Don't go below ground
       controls3D.minDistance = 15;
-      controls3D.maxDistance = 240;
+      controls3D.maxDistance = 340;
+      controls3D.addEventListener("start", () => { cameraPreset3D = null; });
       controls3D.target.set(0, 10, 0);
     }
 
@@ -337,15 +346,11 @@ def get_orc_3d_plant_js() -> str:
     const sunLight = new THREE.DirectionalLight(0xfffbeb, 1.45);
     sunLight.position.set(55, 85, 50);
     sunLight.castShadow = true;
-    sunLight.shadow.mapSize.width = 1024;
-    sunLight.shadow.mapSize.height = 1024;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
     sunLight.shadow.camera.near = 10;
-    sunLight.shadow.camera.far = 220;
-    sunLight.shadow.camera.left = -70;
-    sunLight.shadow.camera.right = 70;
-    sunLight.shadow.camera.top = 70;
-    sunLight.shadow.camera.bottom = -70;
-    scene3D.add(sunLight);
+    sunLight.shadow.camera.far = 260;
+    scene3D.add(sunLight, sunLight.target);
 
     const blueFillLight = new THREE.DirectionalLight(0xe0f2fe, 0.85);
     blueFillLight.position.set(-55, 60, -45);
@@ -361,6 +366,8 @@ def get_orc_3d_plant_js() -> str:
     boilers3D = [];
     plinths3D = [];
     boilerRisers3D = [];
+    hallShells3D = [];
+    gasTurbines3D = [];
     interactiveObjects = [];
     flowStreams3D = [];
     airArrows3D = [];
@@ -370,6 +377,8 @@ def get_orc_3d_plant_js() -> str:
     buildConcreteFoundation();
     buildPipeRacksAndSupports();
     buildPlantEquipment();
+    buildCompressorUnits();
+    buildSubstation();
     buildOrthogonalPipingNetwork();
     buildParticleFlowStreams();
     buildWorkers();
@@ -430,11 +439,11 @@ def get_orc_3d_plant_js() -> str:
       metalness: 0.05,
     });
     const mainSlab = new THREE.Mesh(slabGeo, slabMat);
-    mainSlab.position.y = -0.6;
     mainSlab.receiveShadow = true;
     plant3DGroup.add(mainSlab);
 
-    buildSiteGround(slabMat);
+    mainSlab3D = mainSlab;
+    buildSiteMaterials(slabMat);
 
     // Ekipman Beton Kaideleri (Elevated Plinths / Pedestals)
     const plinthMat = new THREE.MeshStandardMaterial({
@@ -444,7 +453,6 @@ def get_orc_3d_plant_js() -> str:
     });
 
     // WHRU Kazan Kaideleri (1..5) - Dairesel/Pahlı Yükseltilmiş Beton Pabuçlar
-    const whruXCoords = [-52, -37, -22, -7, 8];
     whruXCoords.forEach((x, idx) => {
       const plinthGeo = new THREE.CylinderGeometry(4.8, 5.2, 0.8, 24);
       const plinth = new THREE.Mesh(plinthGeo, plinthMat);
@@ -493,18 +501,28 @@ def get_orc_3d_plant_js() -> str:
     plant3DGroup.add(turbPlinth);
   }
 
-  // Layout of the site on the slab, in plant metres [x0, z0, x1, z1]; checked against the equipment footprint
+  // Boiler places, each behind its own turbo compressor hall. With n boilers the n places nearest the oil equipment are used,
+  // so the pipe rack, the halls and the west road end where the units end
+  const whruXCoords = [-80, -58, -36, -14, 8];
+  const UNIT_PITCH = 22;
+  let unitCount3D = 4;
+  const firstPlace = () => whruXCoords.length - unitCount3D;
+
+  // Layout of the site on the slab for four units, in plant metres [x0, z0, x1, z1]; checked against the equipment footprint
   const SITE_ROADS = [
-    [-74, -44, -67, 52], [61, -44, 68, 52],                        // west, east
-    [-67, -44, 61, -37], [-67, 45, 61, 52], [-67, 1.7, 61, 7.7],   // north, south, between boilers and condenser
-    [-480, 45, -74, 52]                                            // access road from outside
+    [-77, -70, -70, 52], [61, -70, 68, 52],                        // west, east
+    [-70, -70, 61, -63], [-70, 45, 61, 52], [-70, 1.7, 61, 7.7],   // north, south, between boilers and condenser
+    [-480, 45, -77, 52]                                            // access road from outside
   ];
   const SITE_WALKWAYS = [
-    [-67, 8.0, 61, 9.4], [-60, -6.4, 14, -5.0],                    // along the middle road, boiler front
+    [-70, 8.0, 61, 9.4], [-60, -6.4, 14, -5.0],                    // along the middle road, boiler front
     [-32, -5.0, -30.6, 1.7], [10, -5.0, 11.4, 1.7],                // boiler front to the crossings
-    [-32, 9.4, -30.6, 45], [50, 9.4, 51.4, 45], [56, -37, 57.4, 1.7] // air cooler, turbine, evaporator
+    [-32, 9.4, -30.6, 45], [50, 9.4, 51.4, 45], [56, -63, 57.4, 1.7] // air cooler, turbine, evaporator
   ];
   const SITE_CROSSINGS = [-31.3, 10.7, 56.7]; // x, over the middle road
+  // The west side moves with the number of units; the air cooler needs the room of three
+  const siteX = x => x <= -58 ? x - UNIT_PITCH * (Math.max(3, unitCount3D) - 4) : x;
+  const CABLE_TRENCH = [[46, 34.5, 60, 35.5], [59, -46, 60, 34.5], [54, -46, 59, -45]]; // generator to switchgear
 
   // Tileable surface: base colour, soft patches, grain. size = metres per tile
   function groundTexture(base, patches, grain, size, draw) {
@@ -538,31 +556,42 @@ def get_orc_3d_plant_js() -> str:
   }
 
   // Concrete slab, asphalt roads, painted walkways and the land around the plant
-  function buildSiteGround(slabMat) {
-    const kit = partKit();
+  let siteMats = null, siteGroup = null, mainSlab3D = null;
+  function buildSiteMaterials(slabMat) {
     const surface = (map, light, dark, roughness) => {
       const mat = new THREE.MeshStandardMaterial({ map, color: light, roughness, metalness: 0 });
       themeGrounds.push([mat, light, dark]);
       return mat;
     };
-    const shape = pts => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z)))).rotateX(-Math.PI / 2);
-    const rect = ([x0, z0, x1, z1], mat, y) => kit.add(shape([[x0, z1], [x1, z1], [x1, z0], [x0, z0]]), mat, 0, y, 0);
-
     // Cast in 5 m panels with sealed joints
     const concrete = surface(groundTexture("#c9c8c2", ["120, 116, 106", "235, 233, 226", "96, 92, 84"], 26, 20, (ctx, n) => {
       ctx.fillStyle = "rgba(70, 68, 62, 0.75)";
       [0, 1, 2, 3].forEach(i => { ctx.fillRect(i * n / 4, 0, 2, n); ctx.fillRect(0, i * n / 4, n, 2); });
     }), 0x85857f, 0x3a4048, 0.92);
-    rect([-82.5, -57.5, 82.5, 57.5], concrete, 0.01);
     themeGrounds.push([slabMat, 0x74746f, 0x2b3037]); // its sides form the kerb
 
     const land = surface(groundTexture("#8b9a5e", ["92, 112, 52", "160, 150, 98", "70, 92, 44"], 44, 14), 0x656c4a, 0x1c2620, 1);
-    rect([-900, -900, 900, 900], land, -0.25);
 
     const asphalt = surface(groundTexture("#5b5d60", ["40, 41, 44", "120, 121, 122"], 46, 6), 0x4c4e52, 0x30343a, 0.95);
-    SITE_ROADS.forEach(r => rect(r, asphalt, 0.03));
+    const gravel = surface(groundTexture("#8d8b86", ["70, 68, 64", "170, 168, 160"], 90, 4), 0x7d7d78, 0x3b4047, 1);
+    const paint = (light, dark) => surface(null, light, dark, 0.8);
+    siteMats = { concrete, land, asphalt, gravel, white: paint(0xc4c4be, 0x9aa0a6), yellow: paint(0xc48a00, 0xa07a08), green: paint(0x1c5434, 0x24503a), cover: paint(0x3a3d40, 0x59616b) };
+  }
+
+  function buildSiteGround() {
+    const { concrete, land, asphalt, gravel, white, yellow, green, cover } = siteMats;
+    const kit = partKit();
+    const shape = pts => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z)))).rotateX(-Math.PI / 2);
+    const rect = ([x0, z0, x1, z1], mat, y) => kit.add(shape([[x0, z1], [x1, z1], [x1, z0], [x0, z0]]), mat, 0, y, 0);
+    const west = siteX(-85.5), roads = SITE_ROADS.map(([x0, z0, x1, z1]) => [siteX(x0), z0, siteX(x1), z1]);
+    mainSlab3D.scale.set((82.5 - west) / 165, 1, 141 / 115);
+    mainSlab3D.position.set((82.5 + west) / 2, -0.6, -13);
+    rect([west, -83.5, 82.5, 57.5], concrete, 0.01);
+    rect([-900, -900, 900, 900], land, -0.25);
+    rect(SUBSTATION, gravel, 0.02);
+    roads.forEach(r => rect(r, asphalt, 0.03));
     // Rounded inner corners where the roads meet
-    [[-67, 1, [[-37, 1], [1.7, -1], [7.7, 1], [45, -1]]], [61, -1, [[-37, 1], [1.7, -1], [7.7, 1], [45, -1]]]].forEach(([x, sx, corners]) => {
+    [[siteX(-70), 1, [[-63, 1], [1.7, -1], [7.7, 1], [45, -1]]], [61, -1, [[-63, 1], [1.7, -1], [7.7, 1], [45, -1]]]].forEach(([x, sx, corners]) => {
       corners.forEach(([z, sz]) => {
         const r = 3, arc = [];
         for (let i = 0; i <= 8; i++) {
@@ -573,11 +602,9 @@ def get_orc_3d_plant_js() -> str:
       });
     });
 
-    const paint = (light, dark) => surface(null, light, dark, 0.8);
-    const white = paint(0xc4c4be, 0x9aa0a6), yellow = paint(0xc48a00, 0xa07a08), green = paint(0x1c5434, 0x24503a);
     const strip = (x0, z0, x1, z1, mat, y) => rect([Math.min(x0, x1), Math.min(z0, z1), Math.max(x0, x1), Math.max(z0, z1)], mat, y);
     const atCrossing = x => SITE_CROSSINGS.some(cx => Math.abs(x - cx) < 4);
-    SITE_ROADS.forEach(([x0, z0, x1, z1], i) => {
+    roads.forEach(([x0, z0, x1, z1], i) => {
       const alongX = x1 - x0 > z1 - z0, a0 = alongX ? Math.max(x0, -200) : z0, a1 = alongX ? x1 : z1, mid = alongX ? (z0 + z1) / 2 : (x0 + x1) / 2;
       for (let a = a0 + 5; a < a1 - 6; a += 7) { // dashed centre line, left out at the crossings
         if (i === 4 && atCrossing(a + 1.5)) continue;
@@ -588,15 +615,26 @@ def get_orc_3d_plant_js() -> str:
     SITE_CROSSINGS.forEach(x => {
       for (let z = 2.1; z < 7.4; z += 1.0) strip(x - 1.5, z, x + 1.5, z + 0.5, white, 0.05);
     });
-    SITE_WALKWAYS.forEach(([x0, z0, x1, z1]) => {
+    SITE_WALKWAYS.map(([x0, z0, x1, z1]) => [siteX(x0), z0, x1, z1]).forEach(([x0, z0, x1, z1]) => {
       strip(x0, z0, x1, z1, green, 0.03);
       if (x1 - x0 > z1 - z0) [z0, z1 - 0.12].forEach(z => strip(x0, z, x1, z + 0.12, yellow, 0.04));
       else [x0, x1 - 0.12].forEach(x => strip(x, z0, x + 0.12, z1, yellow, 0.04));
     });
 
-    const site = kit.bake();
-    site.children.forEach(m => { m.castShadow = false; });
-    plant3DGroup.add(site);
+    // Covered cable trench from the generator to the switchgear room
+    CABLE_TRENCH.forEach(([x0, z0, x1, z1]) => {
+      strip(x0, z0, x1, z1, cover, 0.06);
+      const alongX = x1 - x0 > z1 - z0;
+      for (let a = alongX ? x0 : z0; a < (alongX ? x1 : z1); a += 1.2) alongX ? strip(a, z0, a + 0.05, z1, white, 0.065) : strip(x0, a, x1, a + 0.05, white, 0.065);
+    });
+
+    if (siteGroup) {
+      plant3DGroup.remove(siteGroup);
+      siteGroup.children.forEach(m => m.geometry.dispose());
+    }
+    siteGroup = kit.bake();
+    siteGroup.children.forEach(m => { m.castShadow = false; });
+    plant3DGroup.add(siteGroup);
   }
 
   /* -------------------------------------------------------------------------
@@ -606,13 +644,14 @@ def get_orc_3d_plant_js() -> str:
   const WORKER_ROUNDS = [
     [[-60, 8.7], [58, 8.7]],
     [[-31.3, 43], [-31.3, -5.7], [10.7, -5.7], [10.7, 8.7]],
-    [[50.7, 43], [50.7, 8.7], [56.7, 8.7], [56.7, -34]],
+    [[50.7, 43], [50.7, 8.7], [56.7, 8.7], [56.7, -60]],
     [[-58, -5.7], [12, -5.7]]
   ];
   // Workers at the equipment: x, z, the point they look at, tablet in hand
   const WORKERS_AT_WORK = [
-    [38.2, -1.4, 34, -2, true], [40, -10.8, 44, -18, true], [-19.8, 12, -15, 12, true], [-44.5, -4.2, -46, -12, false],
-    [-28.4, 31, -20, 32, false], [48.6, 30, 48.6, 31.4, true], [48.6, 31.4, 48.6, 30, false]
+    [38.2, -1.4, 34, -2, true], [40, -10.8, 44, -18, true], [-19.8, 12, -15, 12, true], [2.6, -4.2, 8, -12, false],
+    [-28.4, 31, -20, 32, false], [48.6, 30, 48.6, 31.4, true], [48.6, 31.4, 48.6, 30, false],
+    [43, -31, 42, -42, true], [17.6, -35, 17.5, -39, false]
   ];
 
   // One person, about 1.8 m tall; colours are baked into the vertices so all share one material
@@ -674,14 +713,20 @@ def get_orc_3d_plant_js() -> str:
     });
     WORKER_ROUNDS.forEach((path, i) => {
       const w = buildWorker(vests[(i + 1) % 2], helmets[(i + 1) % 3], mat);
-      const legs = path.slice(1).map(([x, z], k) => ({ from: path[k], to: [x, z], len: Math.hypot(x - path[k][0], z - path[k][1]) }));
-      const length = legs.reduce((sum, l) => sum + l.len, 0);
       crew.add(w);
-      const walker = { mesh: w, legs, length, at: length * (0.25 + 0.4 * i) };
-      walkers3D.push(walker);
-      placeWalker(walker);
+      walkers3D.push({ mesh: w, path, start: 0.25 + 0.4 * i });
     });
     plant3DGroup.add(crew);
+  }
+
+  function layWalkerRounds() {
+    walkers3D.forEach(w => {
+      const path = w.path.map(([x, z]) => [siteX(x), z]);
+      w.legs = path.slice(1).map((to, k) => ({ from: path[k], to, len: Math.hypot(to[0] - path[k][0], to[1] - path[k][1]) }));
+      w.length = w.legs.reduce((sum, l) => sum + l.len, 0);
+      w.at = w.length * w.start;
+      placeWalker(w);
+    });
   }
 
   function placeWalker(w) {
@@ -710,41 +755,50 @@ def get_orc_3d_plant_js() -> str:
       roughness: 0.40,
     });
 
-    // Pipe Rack 1: WHRU Kazanları Önünde Boylu Boyunca Uzanan Çelik Boru Köprüsü (x = -58.5 .. +13.5)
-    const rackXPositions = [-58.5, -44.5, -29.5, -14.5, 0.5, 13.5]; // between the boilers, clear of their platforms
-    rackXPositions.forEach(rx => {
+    // Pipe Rack 1: WHRU Kazanları Önünde Boylu Boyunca Uzanan Çelik Boru Köprüsü (her ünite yerinde iki çerçeve)
+    const rackXPositions = [-87.5, -72.5, -65.5, -50.5, -43.5, -28.5, -21.5, -6.5, 0.5, 13.5]; // either side of each boiler, clear of its platforms
+    places3D = whruXCoords.map(() => {
+      const place = new THREE.Group();
+      plant3DGroup.add(place);
+      return place;
+    });
+    rackXPositions.forEach((rx, i) => {
+      const place = places3D[Math.floor(i / 2)];
       // Dikey H-Kolonlar (Vertical Columns)
       [-26, -10].forEach(rz => {
         const col = new THREE.Mesh(new THREE.BoxGeometry(0.5, 12.0, 0.5), steelMat);
         col.position.set(rx, 6.0, rz);
         col.castShadow = true;
-        plant3DGroup.add(col);
+        place.add(col);
       });
 
       // Yatay I-Kiriş Taşıyıcı Traversler (Horizontal Transom Beams)
       const beamLow = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 16.5), steelMat);
       beamLow.position.set(rx, 4.2, -18);
-      plant3DGroup.add(beamLow);
+      place.add(beamLow);
 
       const beamHigh = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 16.5), steelMat);
       beamHigh.position.set(rx, 11.2, -18);
-      plant3DGroup.add(beamHigh);
+      place.add(beamHigh);
 
       // Boru Pabuçları (Pipe Shoes)
       const shoe1 = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.25, 0.7), steelMat);
       shoe1.position.set(rx, 4.45, -24);
-      plant3DGroup.add(shoe1);
+      place.add(shoe1);
 
       const shoe2 = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.25, 0.7), steelMat);
       shoe2.position.set(rx, 11.45, -12);
-      plant3DGroup.add(shoe2);
+      place.add(shoe2);
     });
 
     // Boyuna Bağlantı Kirişleri (Longitudinal Stringers)
     [-26, -10].forEach(rz => {
-      const longBeam = new THREE.Mesh(new THREE.BoxGeometry(72, 0.45, 0.45), steelMat);
-      longBeam.position.set(-22.5, 11.2, rz);
-      plant3DGroup.add(longBeam);
+      places3D.forEach((place, i) => {
+        const x0 = rackXPositions[2 * i], x1 = i < 4 ? rackXPositions[2 * i + 2] : rackXPositions[9];
+        const longBeam = new THREE.Mesh(new THREE.BoxGeometry(x1 - x0, 0.45, 0.45), steelMat);
+        longBeam.position.set((x0 + x1) / 2, 11.2, rz);
+        place.add(longBeam);
+      });
     });
 
     // Intermediate Pipe Rack: Kuzey-Güney Ana Buhar Köprüsü (x = 26.0 hattını iki yandan destekleyen portal)
@@ -996,6 +1050,246 @@ def get_orc_3d_plant_js() -> str:
   }
 
   /* -------------------------------------------------------------------------
+   * 3b. Turbo Compressor Units, Halls and Grid Connection (drawing only)
+   * ------------------------------------------------------------------------- */
+  // Round bar between two points [x, y, z]
+  function strut(kit, a, b, r, mat) {
+    const from = new THREE.Vector3(...a), dir = new THREE.Vector3(...b).sub(from), len = dir.length();
+    const geo = new THREE.CylinderGeometry(r, r, len, 6).applyMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize())));
+    kit.add(geo, mat, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2);
+  }
+
+  // Gas turbine driving a pipeline gas compressor; its exhaust feeds the boiler in front of the hall. x from the boiler axis, z in plant metres
+  function buildCompressorUnits() {
+    const std = (color, metalness, roughness) => new THREE.MeshStandardMaterial({ color, metalness, roughness });
+    const clad = std(0xd5dce3, 0.40, 0.42), steel = std(0x64748b, 0.35, 0.40), dark = std(0x1e293b, 0.05, 0.85), blue = std(0x0369a1, 0.30, 0.40);
+    const bright = std(0xf1f5f9, 0.35, 0.28), hot = std(0x8a7f76, 0.40, 0.45), gasYellow = std(0xeab308, 0.20, 0.45), green = std(0x15803d, 0.25, 0.45), floor = std(0x8b929a, 0.05, 0.85);
+    const u = partKit(), HALL = { x: 7.5, z0: -54, z1: -34, eave: 9.6, ridge: 11.6 };
+
+    // Exhaust duct: turbine collector, hall wall, diverter with bypass stack, boiler
+    u.box(2.9, 2.9, 1.6, clad, 0, 6.4, -21.9);
+    u.box(2.4, 2.4, 6.6, clad, 0, 6.4, -25.9);
+    u.box(2.6, 2.6, 0.75, dark, 0, 6.4, -23.4); // fabric expansion joint
+    [-22.75, -25.2, -27.2, -29.1, -32.4, -36, -39.5].forEach(z => u.box(2.75, 2.75, 0.14, steel, 0, 6.4, z));
+    u.box(3.0, 3.0, 3.0, clad, 0, 6.4, -30.7);
+    u.box(0.6, 1.0, 0.6, blue, 1.8, 6.4, -30.7); // diverter drive
+    u.rod(1.15, 9.0, clad, 0, 12.4, -30.7);
+    [8.1, 11.5, 15].forEach(y => u.rod(1.25, 0.16, steel, 0, y, -30.7));
+    u.rod(1.22, 0.3, dark, 0, 16.95, -30.7);
+    [-29.5, -31.9].forEach(z => [-1.3, 1.3].forEach(x => { u.box(0.26, 4.9, 0.26, steel, x, 2.45, z); u.box(0.7, 0.1, 0.7, steel, x, 0.06, z); }));
+    [-1.3, 1.3].forEach(x => strut(u, [x, 0.3, -29.5], [x, 4.7, -31.9], 0.07, steel));
+    u.box(2.4, 2.4, 9.9, clad, 0, 6.4, -37.1);
+    u.box(2.6, 2.6, 2.6, clad, 0, 6.4, -43.3);
+    u.box(2.2, 1.6, 2.2, dark, 0, 4.5, -43.3);
+
+    // Turbine train on its skid, from the south: compressor, shaft, exhaust collector, gas turbine, air plenum
+    u.box(15.4, 0.12, 20.4, floor, 0, 0.06, -44);
+    [-1.5, 1.5].forEach(x => u.box(0.4, 0.7, 17, steel, x, 0.47, -44.3));
+    for (let z = -52.4; z < -35; z += 2.4) u.box(3.4, 0.5, 0.35, steel, 0, 0.47, z);
+    u.rod(1.25, 3.4, green, 0, 2.6, -38.9, "z");
+    [-40.5, -37.3].forEach(z => { u.rod(1.5, 0.28, green, 0, 2.6, z, "z"); u.bolts(1.36, 18, dark, 0, 2.6, z, "z", 0.07, 0.42); });
+    u.rod(0.7, 0.6, steel, 0, 2.6, -36.9, "z");
+    [-39.9, -37.9].forEach(z => u.box(2.2, 1.0, 0.4, steel, 0, 1.2, z));
+    u.rod(0.45, 1.7, gasYellow, 0, 2.6, -41.4, "z"); // coupling guard
+    u.rod(1.75, 2.0, hot, 0, 2.6, -43.3, "z");
+    [-44.35, -42.25].forEach(z => u.rod(1.85, 0.14, steel, 0, 2.6, z, "z"));
+    [-43.3, -47.2, -50.2].forEach(z => u.box(1.8, 1.1, 0.4, steel, 0, 1.2, z));
+    for (let i = 0; i < 10; i++) { // fuel lines around the combustor
+      const a = 2 * Math.PI * i / 10;
+      strut(u, [1.62 * Math.cos(a), 2.6 + 1.62 * Math.sin(a), -47.0], [1.2 * Math.cos(a), 2.6 + 1.2 * Math.sin(a), -48.6], 0.07, bright);
+    }
+    u.box(3.0, 3.6, 1.8, clad, 0, 2.6, -52.0);
+    u.box(2.2, 2.6, 1.6, clad, 0, 5.4, -52.0);
+    u.box(2.4, 2.4, 4.8, clad, 0, 6.8, -53.6);
+    // Lube oil console and control cabinets
+    u.box(1.8, 1.4, 3.4, blue, 4.9, 0.85, -48.5);
+    [-49.5, -48.5].forEach(z => u.rod(0.28, 1.1, bright, 4.9, 2.1, z));
+    u.box(0.9, 2.2, 4.8, bright, -6.2, 1.25, -48.5);
+    // Air filter house behind the hall, with weather louvres
+    u.box(6.4, 5.0, 3.4, bright, 0, 7.0, -57.6);
+    for (let y = 5.0; y < 9.4; y += 0.55) { u.box(6.1, 0.12, 0.3, steel, 0, y, -59.4); [-3.3, 3.3].forEach(x => u.box(0.25, 0.12, 3.0, steel, x, y, -57.6)); }
+    [-2.9, 2.9].forEach(x => [-56.2, -59.0].forEach(z => u.box(0.3, 4.5, 0.3, steel, x, 2.25, z)));
+    // Pipeline gas in and out, underground outside the hall
+    [-1, 1].forEach(e => {
+      u.rod(0.45, 8.6, gasYellow, e * 5.5, 2.6, -38.9, "x");
+      u.add(new THREE.SphereGeometry(0.45, 16, 12), gasYellow, e * 9.8, 2.6, -38.9);
+      u.rod(0.45, 2.6, gasYellow, e * 9.8, 1.3, -38.9);
+      [1.6, 8.0, 9.2].forEach(x => u.rod(0.7, 0.2, steel, e * x, 2.6, -38.9, "x"));
+      u.add(new THREE.SphereGeometry(0.72, 18, 14), blue, e * 8.6, 2.6, -38.9);
+      u.rod(0.12, 0.9, steel, e * 8.6, 3.6, -38.9);
+      u.rod(0.4, 0.6, blue, e * 8.6, 4.2, -38.9);
+      u.box(0.5, 1.7, 0.5, steel, e * 8.6, 0.9, -38.9);
+    });
+    // Portal frames, crane, roller door
+    [HALL.z1 - 0.2, -41.2, -47.6, HALL.z0 + 0.2].forEach(z => {
+      [-1, 1].forEach(e => {
+        u.box(0.35, HALL.eave, 0.4, steel, e * 7.2, HALL.eave / 2, z);
+        strut(u, [e * 7.2, HALL.eave - 0.2, z], [0, HALL.ridge - 0.2, z], 0.17, steel);
+      });
+    });
+    [-1, 1].forEach(e => u.box(0.3, 0.4, 19.4, steel, e * 6.7, 8.2, -44));
+    u.box(13.2, 0.55, 0.6, gasYellow, 0, 8.6, -49.5);
+    u.box(1.0, 0.7, 1.1, dark, 2.4, 8.55, -49.5);
+    u.box(3.8, 4.4, 0.12, blue, 4.9, 2.2, HALL.z1 + 0.08);
+    for (let y = 0.5; y < 4.4; y += 0.5) u.box(3.8, 0.05, 0.05, dark, 4.9, y, HALL.z1 + 0.16);
+    [-51, -44, -37].forEach(z => { u.rod(0.45, 0.8, bright, 0, HALL.ridge + 0.45, z); u.rod(0.75, 0.14, steel, 0, HALL.ridge + 0.9, z); });
+    const detail = u.bake();
+
+    // Hall skin: drawn see-through until the user closes it
+    const c = document.createElement("canvas");
+    c.width = 64; c.height = 8;
+    const p = c.getContext("2d");
+    p.fillStyle = "#dfe6ee"; p.fillRect(0, 0, 64, 8);
+    p.fillStyle = "#b4c0ce"; p.fillRect(0, 0, 14, 8);
+    const ribs = new THREE.CanvasTexture(c);
+    ribs.wrapS = ribs.wrapT = THREE.RepeatWrapping;
+    ribs.repeat.set(1.4, 1);
+    const skin = partKit(), skinMat = new THREE.MeshStandardMaterial({ map: ribs, color: 0xc3d0de, metalness: 0.15, roughness: 0.6, side: THREE.DoubleSide });
+    const gable = new THREE.Shape([[-HALL.x, 0], [HALL.x, 0], [HALL.x, HALL.eave], [0, HALL.ridge], [-HALL.x, HALL.eave]].map(q => new THREE.Vector2(...q)));
+    [HALL.z0, HALL.z1].forEach(z => skin.add(new THREE.ShapeGeometry(gable), skinMat, 0, 0, z));
+    const depth = HALL.z1 - HALL.z0, plane = (w, h) => new THREE.PlaneGeometry(w, h), metres = (g, w, h) => {
+      const uv = g.attributes.uv;
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * w, uv.getY(i) * h);
+      return g;
+    };
+    const rise = HALL.ridge - HALL.eave, slope = Math.hypot(HALL.x + 0.4, rise), tilt = Math.atan2(rise, HALL.x);
+    [-1, 1].forEach(e => {
+      skin.add(metres(plane(depth, HALL.eave), depth, HALL.eave).rotateY(e * Math.PI / 2), skinMat, e * HALL.x, HALL.eave / 2, -44);
+      skin.add(metres(plane(depth + 0.8, slope), depth, slope).rotateX(-Math.PI / 2).rotateY(Math.PI / 2).rotateZ(-e * tilt), skinMat, e * HALL.x / 2, (HALL.eave + HALL.ridge) / 2 + 0.1, -44);
+    });
+    const shellGeo = skin.bake().children[0].geometry;
+
+    // Gas turbine casing, the part that takes the mouse: bellmouth, axial compressor, combustor, turbine
+    const casing = new THREE.LatheGeometry([[0, 0], [1.25, 0], [1.0, 0.7], [1.05, 1.6], [0.85, 2.6], [0.95, 2.9], [1.45, 3.2], [1.5, 4.6], [1.15, 5.0], [1.2, 6.0], [1.5, 6.7], [0, 6.7]].map(q => new THREE.Vector2(...q)), 40).rotateX(Math.PI / 2);
+    places3D.forEach((place, i) => {
+      const unit = new THREE.Group();
+      unit.position.x = whruXCoords[i];
+      const turbine = new THREE.Mesh(casing, std(0xe2a93b, 0.35, 0.38));
+      turbine.position.set(0, 2.6, -51.1);
+      turbine.castShadow = true;
+      const shell = new THREE.Mesh(shellGeo, skinMat.clone());
+      [turbine, shell].forEach(m => { m.userData = { type: "gas_turbine", place: i, boilerIndex: i + 1 }; });
+      unit.add(detail.clone(), turbine, shell);
+      place.add(unit);
+      gasTurbines3D.push(turbine);
+      hallShells3D.push(shell);
+      interactiveObjects.push(turbine, shell);
+    });
+    showHalls3D();
+  }
+
+  function showHalls3D() {
+    hallShells3D.forEach(m => {
+      Object.assign(m.material, { transparent: !hallsOpaque3D, opacity: hallsOpaque3D ? 1 : 0.24, depthWrite: hallsOpaque3D });
+      m.material.needsUpdate = true;
+      m.castShadow = m.receiveShadow = hallsOpaque3D;
+    });
+    const btn = document.getElementById("btn_3d_halls");
+    if (btn) btn.textContent = hallsOpaque3D ? "🏢 Binalar: Kapalı" : "🏢 Binalar: Şeffaf";
+  }
+  window.toggle3DHalls = function() {
+    hallsOpaque3D = !hallsOpaque3D;
+    showHalls3D();
+  };
+
+  // Switchgear room, step-up transformer, switchyard and overhead line to the grid
+  const SUBSTATION = [28, -60, 54, -33]; // x0, z0, x1, z1
+  function buildSubstation() {
+    const std = (color, metalness, roughness) => new THREE.MeshStandardMaterial({ color, metalness, roughness });
+    const steel = std(0x94a3b8, 0.40, 0.45), tank = std(0x5f7a6b, 0.25, 0.45), porcelain = std(0x8a4b2d, 0.10, 0.35), concrete = std(0x94a3b8, 0.05, 0.85);
+    const wall = std(0xe5e7eb, 0.10, 0.70), roof = std(0x475569, 0.20, 0.60), door = std(0x0369a1, 0.20, 0.50), wire = std(0x374151, 0.40, 0.40), warn = std(0xfacc15, 0.10, 0.50);
+    const k = partKit(), [x0, z0, x1, z1] = SUBSTATION, phases = [-2.2, 0, 2.2], X = 40;
+    const insulator = (x, y, z, h) => {
+      k.rod(0.09, h, porcelain, x, y + h / 2, z);
+      for (let q = 0.1; q < h; q += 0.17) k.rod(0.21, 0.06, porcelain, x, y + q, z);
+      k.rod(0.1, 0.14, steel, x, y + h, z);
+    };
+
+    // Switchgear room, where the generator cable arrives
+    k.box(5.4, 0.5, 9.4, concrete, 50.6, 0.25, -45.5);
+    k.box(5.0, 3.4, 9.0, wall, 50.6, 2.2, -45.5);
+    k.box(5.6, 0.25, 9.6, roof, 50.6, 4.0, -45.5);
+    [-48, -43].forEach(z => k.box(0.08, 2.3, 1.3, door, 48.06, 1.65, z));
+    [-46.4, -44.7].forEach(z => k.box(0.08, 0.6, 1.1, roof, 48.06, 2.9, z));
+    [-1.3, 1.3].forEach(d => k.box(0.9, 0.9, 0.7, steel, 50.6 + d, 3.0, -40.8));
+
+    // Step-up transformer: pit, tank, radiators, conservator, bushings, low voltage bus duct
+    k.box(8.4, 0.35, 6.6, concrete, X, 0.18, -41.5);
+    k.box(4.6, 2.8, 2.4, tank, X, 2.0, -41.5);
+    k.box(4.9, 0.16, 2.7, tank, X, 3.45, -41.5);
+    [-1, 1].forEach(e => { for (let x = -1.8; x <= 1.81; x += 0.36) k.box(0.08, 2.2, 0.9, tank, X + x, 2.0, -41.5 + e * 1.75); });
+    k.rod(0.45, 2.8, tank, X + 1.2, 4.7, -40.6, "x");
+    [0.2, 2.2].forEach(x => k.rod(0.07, 0.9, steel, X + x, 3.95, -40.6));
+    phases.forEach(d => insulator(X + d * 0.75, 3.5, -42.2, 1.5));
+    k.box(6.2, 0.6, 0.8, steel, 45.2, 2.9, -41.5);
+    k.box(0.05, 0.5, 0.5, warn, X + 2.36, 2.3, -41.5);
+
+    // One switching bay: arresters, breaker, disconnector, then the line gantry
+    phases.forEach(d => {
+      const x = X + d;
+      [[-46, 1.2], [-49, 1.6], [-51.6, 1.2], [-53, 1.2]].forEach(([z, h]) => { k.box(0.3, 2.4, 0.3, steel, x, 1.2, z); insulator(x, 2.4, z, h); });
+      k.rod(0.28, 1.5, steel, x, 4.3, -49);
+      strut(k, [X + d * 0.75, 5.0, -42.2], [x, 3.6, -46], 0.05, wire);
+      strut(k, [x, 3.6, -46], [x, 4.9, -49], 0.05, wire);
+      strut(k, [x, 4.9, -49], [x, 3.6, -51.6], 0.05, wire);
+      strut(k, [x, 3.6, -51.6], [x, 3.6, -53], 0.07, steel); // disconnector blade
+      strut(k, [x, 3.6, -53], [x, 9.1, -57], 0.05, wire);
+    });
+    // Lattice post: four legs with cross bracing
+    const lattice = (x, z, w0, w1, h, n) => {
+      const at = (i, t) => { const w = (w0 + (w1 - w0) * t) / 2; return [x + [w, w, -w, -w][i % 4], h * t, z + [w, -w, -w, w][i % 4]]; };
+      for (let i = 0; i < 4; i++) {
+        strut(k, at(i, 0), at(i, 1), 0.02 + w0 * 0.028, steel);
+        for (let j = 0; j < n; j++) {
+          strut(k, at(i, j / n), at(i + 1, (j + 1) / n), 0.02 + w0 * 0.012, steel);
+          strut(k, at(i, (j + 1) / n), at(i + 1, (j + 1) / n), 0.02 + w0 * 0.012, steel);
+        }
+      }
+    };
+    [X - 4.6, X + 4.6].forEach(x => lattice(x, -57, 0.9, 0.6, 10.5, 7));
+    [-0.25, 0.25].forEach(z => [9.6, 10.2].forEach(y => k.box(9.6, 0.1, 0.1, steel, X, y, -57 + z)));
+    for (let x = X - 4.4; x < X + 4.4; x += 0.8) strut(k, [x, 9.6, -56.75], [x + 0.8, 10.2, -56.75], 0.04, steel);
+
+    // Towers outside the site, conductors hanging between them
+    const towers = [[46, -112], [62, -200], [84, -300], [110, -410]];
+    towers.forEach(([x, z]) => {
+      lattice(x, z, 5.0, 1.0, 26, 8);
+      [19, 22.5].forEach((y, i) => { const w = i ? 3.6 : 5.0; k.box(2 * w, 0.22, 0.5, steel, x, y, z); [-1, 1].forEach(e => strut(k, [x + e * w, y, z], [x, y + 1.7, z], 0.09, steel)); });
+      [[-4.7, 19], [4.7, 19], [3.3, 22.5]].forEach(([d, y]) => k.rod(0.16, 1.7, porcelain, x + d, y - 0.9, z));
+    });
+    [[-2.2, -4.7, 19], [0, 3.3, 22.5], [2.2, 4.7, 19]].forEach(([gantry, d, y]) => {
+      const pts = [[X + gantry, 9.4, -57], ...towers.map(([x, z]) => [x + d, y - 1.8, z])];
+      pts.slice(1).forEach((b, i) => {
+        const a = pts[i], sag = i ? 4.5 : 2.0, at = t => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t - 4 * sag * t * (1 - t), a[2] + (b[2] - a[2]) * t];
+        for (let j = 0; j < 14; j++) strut(k, at(j / 14), at((j + 1) / 14), 0.07, wire);
+      });
+    });
+
+    // Fence with a gate on the south side
+    const mesh = new THREE.MeshStandardMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false });
+    const fence = (ax, az, bx, bz) => {
+      const len = Math.hypot(bx - ax, bz - az), n = Math.round(len / 3);
+      for (let i = 0; i <= n; i++) k.rod(0.05, 2.3, steel, ax + (bx - ax) * i / n, 1.15, az + (bz - az) * i / n);
+      [0.2, 2.2].forEach(y => strut(k, [ax, y, az], [bx, y, bz], 0.035, steel));
+      k.add(new THREE.PlaneGeometry(len, 2.0).rotateY(ax === bx ? Math.PI / 2 : 0), mesh, (ax + bx) / 2, 1.2, (az + bz) / 2);
+    };
+    fence(x0, z0, x1, z0); fence(x0, z0, x0, z1); fence(x1, z0, x1, z1); fence(x0, z1, 36, z1); fence(41, z1, x1, z1);
+    [36.9, 40.1].forEach(x => k.box(0.6, 0.5, 0.04, warn, x > 38 ? 42.4 : 34.6, 1.5, z1 + 0.06));
+
+    const yard = k.bake();
+    yard.children.forEach(m => { if (m.material === mesh || m.material === wire) m.castShadow = false; });
+    plant3DGroup.add(yard);
+    // Simple bodies that take the mouse, so the whole transformer and the room open the grid card
+    [[5.6, 5.6, 5.2, X, 2.8, -41.5], [5.6, 4.2, 9.6, 50.6, 2.1, -45.5], [8, 8, 12, X, 4, -51.5]].forEach(([w, h, d, x, y, z]) => {
+      const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({ visible: false }));
+      body.position.set(x, y, z);
+      body.userData = { type: "grid", name: "Trafo ve Şebeke Bağlantısı" };
+      plant3DGroup.add(body);
+      interactiveObjects.push(body);
+    });
+  }
+
+  /* -------------------------------------------------------------------------
    * 3. Industrial Plant Equipment Models (Gerçekçi 3D Ekipmanlar)
    * ------------------------------------------------------------------------- */
   function buildPlantEquipment() {
@@ -1045,18 +1339,6 @@ def get_orc_3d_plant_js() -> str:
     bk.rod(1.62, 0.14, steelShellMat, 0, 13.82, 0);
     bk.rod(1.5, 0.3, darkExhaustMat, 0, 20.6, 0);
     bk.rod(1.25, 0.04, jointMat, 0, 20.77, 0); // dark stack mouth
-    // Flue gas duct from the south: stiffeners, fabric expansion joint, damper, legs
-    bk.box(2.9, 2.9, 1.6, plainCladMat, 0, 2.9, 3.9);
-    bk.box(2.4, 2.4, 5.6, plainCladMat, 0, 2.9, 7.2);
-    [4.75, 6.3, 7.3, 9.0, 9.95].forEach(z => bk.box(2.75, 2.75, 0.14, steelShellMat, 0, 2.9, z));
-    bk.box(2.6, 2.6, 0.75, jointMat, 0, 2.9, 5.55);
-    bk.box(2.1, 2.1, 0.06, jointMat, 0, 2.9, 10.02); // open end towards the gas turbine, which is not drawn
-    bk.rod(0.09, 3.2, stainlessMat, 0.2, 2.9, 8.2, "x");
-    bk.box(0.5, 0.8, 0.5, motorBlueMat, 1.7, 2.9, 8.2);
-    [6.3, 9.0].forEach(z => [-1.1, 1.1].forEach(x => {
-      bk.box(0.22, 1.6, 0.22, steelShellMat, x, 0.8, z);
-      bk.box(0.6, 0.08, 0.6, steelShellMat, x, 0.05, z);
-    }));
     // Platforms: around the casing and at the stack sampling ports
     [[3.65, 4.8, 8.4], [1.42, 2.4, 16.4]].forEach(([r0, r1, y]) => {
       bk.add(new THREE.RingGeometry(r0, r1, 40).rotateX(-Math.PI / 2), gratingMat, 0, y, 0);
@@ -1088,7 +1370,6 @@ def get_orc_3d_plant_js() -> str:
     });
     const boilerDetail = bk.bake();
 
-    const whruXCoords = [-52, -37, -22, -7, 8];
     whruXCoords.forEach((x, idx) => {
       const boilerGrp = new THREE.Group();
       boilerGrp.position.set(x, 0, -18);
@@ -1938,17 +2219,21 @@ def get_orc_3d_plant_js() -> str:
 
     // A. Manifoldlar (Headers)
     // 1. Üst Sıcak Yağ Toplama Manifoldu (Hot Collection Header - High Elevation Y = 11.2)
-    addStraightSpool([-52, 11.2, -12], [14, 11.2, -12], 0.70, pipeMat('oil_sup'));
-    addFlangePair([-52, 11.2, -12], new THREE.Vector3(-1, 0, 0), 0.70);
-    addFlangePair([14, 11.2, -12], new THREE.Vector3(1, 0, 0), 0.70);
-
     // 2. Alt Soğuk Yağ Dağıtım Manifoldu (Cold Distribution Header - Mid Elevation Y = 4.2)
-    addStraightSpool([-52, 4.2, -24], [14, 4.2, -24], 0.70, pipeMat('oil_mixed'));
-    addFlangePair([-52, 4.2, -24], new THREE.Vector3(-1, 0, 0), 0.70);
-    addFlangePair([14, 4.2, -24], new THREE.Vector3(1, 0, 0), 0.70);
+    // One length per boiler place; the west end flanges move to the last boiler in use
+    whruXCoords.forEach((x, i) => {
+      const x1 = i < 4 ? whruXCoords[i + 1] : 14;
+      addStraightSpool([x, 11.2, -12], [x1, 11.2, -12], 0.70, pipeMat('oil_sup'), places3D[i]);
+      addStraightSpool([x, 4.2, -24], [x1, 4.2, -24], 0.70, pipeMat('oil_mixed'), places3D[i]);
+    });
+    headerEnds3D = new THREE.Group();
+    plant3DGroup.add(headerEnds3D);
+    [[11.2, -12], [4.2, -24]].forEach(([y, z]) => {
+      addFlangePair([0, y, z], new THREE.Vector3(-1, 0, 0), 0.70, headerEnds3D);
+      addFlangePair([14, y, z], new THREE.Vector3(1, 0, 0), 0.70);
+    });
 
     // B. Kazan Bağlantı Branşmanları (WHRU Boilers 1..5 Risers & Drops)
-    const whruXCoords = [-52, -37, -22, -7, 8];
     whruXCoords.forEach((x, idx) => {
       const riserGroup = new THREE.Group();
 
@@ -2167,7 +2452,7 @@ def get_orc_3d_plant_js() -> str:
     const red = 0xef4444, yellow = 0xeab308, violet = 0xc084fc, cyan = 0x06b6d4;
     [
       // Yağ
-      { fluid: "oil", flow: "oil_total", color: red, path: [[-45, 11.2, -12, 0.7], [14, 11.2, -12, 0.42], [16.5, 11.2, -12], [16.5, 9.5, -12]] },
+      { fluid: "oil", flow: "oil_total", color: red, path: [["west", 11.2, -12, 0.7], [14, 11.2, -12, 0.42], [16.5, 11.2, -12], [16.5, 9.5, -12]] },
       { fluid: "oil", flow: "oil_active", color: red, path: [
         [16.5, 9.5, -12, 0.42], [16.5, 7.8, -12], [16.5, 7.8, -21], [24.5, 7.8, -21], [24.5, 7.8, -18],
         [24.5, 6.5, -18, 0], [28, 1.5, -18, 0.4], [28, 0.4, -18], [28, 0.4, -13.5], [41.5, 0.4, -13.5], [41.5, 8.6, -13.5], [41.5, 8.6, -18], [41.5, 7.4, -18]] },
@@ -2175,7 +2460,7 @@ def get_orc_3d_plant_js() -> str:
         [48, 1.5, -18, 0.42], [48, 0.4, -18], [48, 0.4, -6.5], [28, 0.4, -6.5], [28, 1.8, -6.5], [28, 1.8, -2]] },
       { fluid: "oil", flow: "oil_total", color: yellow, path: [
         [28, 1.8, -2, 0.42], [31.8, 1.8, -2, 0],
-        [33, 2.6, -2, 0.42], [33, 4.2, -2], [33, 4.2, -24], [14, 4.2, -24, 0.7], [-45, 4.2, -24]] },
+        [33, 2.6, -2, 0.42], [33, 4.2, -2], [33, 4.2, -24], [14, 4.2, -24, 0.7], ["west", 4.2, -24]] },
       { fluid: "oil", flow: "bypass", color: 0xf59e0b, path: [[16.5, 9.5, -12, 0.38], [16.5, 9.5, -2], [16.5, 1.8, -2], [28, 1.8, -2]] },
       // Buhar
       { fluid: "vapour", flow: "cp", color: 0x9333ea, path: [
@@ -2198,24 +2483,32 @@ def get_orc_3d_plant_js() -> str:
       { fluid: "coolant", flow: "coolant_water", color: 0x7dd3fc, mode: "water", path: [[-8.8, 1.9, 32.8, 0.35], [10.1, 1.9, 32.8]] },
       { fluid: "coolant", flow: "coolant_water", color: 0x7dd3fc, mode: "water", path: [[10.1, 2.9, 31.2, 0.35], [8, 2.9, 31.2], [8, 7, 31.2], [-8.8, 7, 31.2]] }
     ].forEach(cfg => {
-      const up = new THREE.Vector3(0, 1, 0), segs = [];
-      let radius = 0, length = 0;
-      cfg.path.slice(0, -1).forEach((p, i) => {
-        if (p.length > 3) radius = p[3];
-        const from = new THREE.Vector3(p[0], p[1], p[2]), dir = new THREE.Vector3(...cfg.path[i + 1].slice(0, 3)).sub(from), len = dir.length();
-        dir.normalize();
-        const wide = radius && Math.max(0.5, radius * 1.4);
-        segs.push({ from, dir, len, turn: new THREE.Quaternion().setFromUnitVectors(up, dir), scale: new THREE.Vector3(wide, radius ? 1 : 0, wide) });
-        length += len;
-      });
-      const count = Math.max(2, Math.round(length / 5));
-      const mesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.72, 1, 1.3, 18), new THREE.MeshBasicMaterial({ color: cfg.color, toneMapped: false }), count);
+      const mesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.72, 1, 1.3, 18), new THREE.MeshBasicMaterial({ color: cfg.color, toneMapped: false }), 60);
       mesh.frustumCulled = false;
       plant3DGroup.add(mesh);
-      const stream = { ...cfg, mesh, segs, count, spacing: length / count, offset: 0, rate: 1 };
+      const stream = { ...cfg, mesh, offset: 0, rate: 1 };
       flowStreams3D.push(stream);
-      placeFlowRings(stream);
+      layFlowStream(stream);
     });
+  }
+
+  // "west" in a path is the west end of the oil headers, which depends on the number of units
+  function layFlowStream(st) {
+    const up = new THREE.Vector3(0, 1, 0), segs = [], at = p => new THREE.Vector3(p[0] === "west" ? whruXCoords[firstPlace()] + 5 : p[0], p[1], p[2]);
+    let radius = 0, length = 0;
+    st.path.slice(0, -1).forEach((p, i) => {
+      if (p.length > 3) radius = p[3];
+      const from = at(p), dir = at(st.path[i + 1]).sub(from), len = dir.length();
+      dir.normalize();
+      const wide = radius && Math.max(0.5, radius * 1.4);
+      segs.push({ from, dir, len, turn: new THREE.Quaternion().setFromUnitVectors(up, dir), scale: new THREE.Vector3(wide, radius ? 1 : 0, wide) });
+      length += len;
+    });
+    st.segs = segs;
+    st.count = st.mesh.count = Math.min(60, Math.max(2, Math.round(length / 5)));
+    st.spacing = length / st.count;
+    st.offset = 0;
+    placeFlowRings(st);
   }
 
   // Rings are alike, so moving each one by less than a spacing looks like endless flow
@@ -2440,6 +2733,24 @@ def get_orc_3d_plant_js() -> str:
         <div><b>Borulama:</b> Ortogonal Riser & Flanşlı Çıkış</div>
         <div><b>Temel:</b> Pahlanmış Betonarme Kaide</div>
       `;
+    } else if (data.type === "gas_turbine") {
+      const gas = state.boilers[data.boilerIndex - 1] || {}, b = (res.boilers || [])[data.boilerIndex - 1] || {};
+      html = `
+        <div><b>Egzoz Gazı Debisi:</b> <span style="color:#ef4444;font-weight:700;">${Number.isFinite(gas.m_flue) ? uM(gas.m_flue, 1) : "–"}</span></div>
+        <div><b>Egzoz Sıcaklığı:</b> ${Number.isFinite(gas.T_flue_in) ? uT(gas.T_flue_in, 0) : "–"}</div>
+        <div><b>Bağlı Kazan:</b> WHRU-${data.boilerIndex}</div>
+        <div><b>Kazanda Alınan Isı:</b> ${Number.isFinite(b.Q_kW) ? b.Q_kW.toFixed(0) : "–"} kW</div>
+        <div>Egzoz değerleri WHRU-${data.boilerIndex} panelinden girilir.</div>
+      `;
+    } else if (data.type === "grid") {
+      const net = (res.orc || {}).W_net_kW, gross = (res.turbine || {}).W_el_kW;
+      const own = (res.pump_oil || {}).W_kW + (res.pump_cp || {}).W_kW + (res.condenser || {}).W_parasitic_kW;
+      html = `
+        <div><b>Şebekeye Verilen Net Güç:</b> <span style="color:#22c55e;font-weight:700;">${Number.isFinite(net) ? net.toFixed(0) : "–"} kW</span></div>
+        <div><b>Jeneratör Çıkışı:</b> ${Number.isFinite(gross) ? gross.toFixed(0) : "–"} kW</div>
+        <div><b>İç Tüketim:</b> ${Number.isFinite(own) ? own.toFixed(0) : "–"} kW (pompalar ve fan)</div>
+        <div>Trafo ve hat kaybı hesaba dahil değildir.</div>
+      `;
     } else if (data.type === "sh") {
       const shData = res.superheater || {};
       const qSH = shData.Q_kW !== undefined ? shData.Q_kW.toFixed(1) : "–";
@@ -2557,16 +2868,41 @@ def get_orc_3d_plant_js() -> str:
     const bCount = Math.max(1, Math.min(5, parseInt(count) || 2));
     window.currentBoilerCount = bCount;
 
-    boilers3D.forEach((bGrp, idx) => {
-      const isVisible = (idx < bCount);
-      bGrp.visible = isVisible;
-      if (plinths3D[idx]) plinths3D[idx].visible = isVisible;
-      if (boilerRisers3D[idx]) boilerRisers3D[idx].visible = isVisible;
-    });
-
+    const moved = bCount !== unitCount3D || !siteGroup;
+    unitCount3D = bCount;
     const lbl3D = document.getElementById("lbl_3d_whru_count");
     if (lbl3D) lbl3D.textContent = `🏭 WHRU: ${bCount} Kazan`;
+    if (!siteMats) return; // the 3D view is not drawn yet
+
+    const first = firstPlace();
+    boilers3D.forEach((bGrp, idx) => {
+      bGrp.visible = idx < bCount;
+      if (bGrp.visible) bGrp.position.x = whruXCoords[first + idx];
+    });
+    [places3D, plinths3D, boilerRisers3D].forEach(list => list.forEach((obj, place) => { obj.visible = place >= first; }));
+    gasTurbines3D.concat(hallShells3D).forEach(m => {
+      m.userData.boilerIndex = m.userData.place - first + 1;
+      m.userData.name = `Turbo Kompresör Ünitesi ${m.userData.boilerIndex}`;
+    });
+    if (moved) {
+      headerEnds3D.position.x = whruXCoords[first];
+      buildSiteGround();
+      layWalkerRounds();
+      flowStreams3D.filter(st => st.path.some(p => p[0] === "west")).forEach(layFlowStream);
+      aimSun();
+      if (cameraPreset3D === "iso") window.set3DCameraPreset("iso");
+    }
+
   };
+
+  // Shadows cover the site as it is now, no more: the shadow map has a fixed number of points
+  function aimSun() {
+    const sun = themeLights.sunLight, west = siteX(-70), half = (61 - west) / 2 + 12, cam = sun.shadow.camera;
+    sun.target.position.set((61 + west) / 2, 0, -9);
+    sun.position.set(55, 85, 50).add(sun.target.position);
+    cam.left = -half; cam.right = half; cam.top = 70; cam.bottom = -70;
+    cam.updateProjectionMatrix();
+  }
 
   window.change3DBoilerCount = function(delta) {
     if (typeof window.changeBoilerCount === "function") {
@@ -2706,14 +3042,16 @@ def get_orc_3d_plant_js() -> str:
    * ------------------------------------------------------------------------- */
   window.set3DCameraPreset = function(preset) {
     if (!camera3D || !controls3D) return;
+    cameraPreset3D = preset;
     if (preset === "iso") {
       // Step back on narrow panels so the turbine and the boilers both stay in frame
-      const k = Math.max(1, 1.75 / camera3D.aspect);
-      camera3D.position.set(0, 10 + 42 * k, 8 + 82 * k);
-      controls3D.target.set(0, 4, 8);
+      const west = siteX(-70), mid = (61 + west) / 2, k = Math.max(1, 1.75 / camera3D.aspect) * Math.max(1.2, (68 - west) / 110);
+      camera3D.position.set(mid + 26 * k, 6 + 50 * k, 4 + 78 * k); // from the corner, so the halls show between the boilers
+      controls3D.target.set(mid + 3, 2, 3);
     } else if (preset === "top") {
-      camera3D.position.set(0, 130, 2);
-      controls3D.target.set(0, 0, 0);
+      const mid = (61 + siteX(-70)) / 2;
+      camera3D.position.set(mid, 175, -11);
+      controls3D.target.set(mid, 0, -13);
     } else if (preset === "front") {
       camera3D.position.set(0, 15, 100);
       controls3D.target.set(0, 10, 0);
@@ -2723,6 +3061,12 @@ def get_orc_3d_plant_js() -> str:
     } else if (preset === "condenser") {
       camera3D.position.set(-6, 20, 60);
       controls3D.target.set(-6, 6, 32);
+    } else if (preset === "units") {
+      camera3D.position.set(38, 19, -27);
+      controls3D.target.set(2, 3, -42);
+    } else if (preset === "grid") {
+      camera3D.position.set(70, 22, -14);
+      controls3D.target.set(42, 4, -46);
     }
     controls3D.update();
   };
