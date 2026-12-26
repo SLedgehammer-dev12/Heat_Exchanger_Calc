@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 
+import CoolProp.CoolProp as CP
 import pytest
 
 from fluids_db import OIL_LABELS, get_fluid_data, materialize_fluid_data
@@ -311,6 +312,29 @@ def test_fitting_loss_and_cold_start():
     assert cold[-1]["dp_bar"] > base["dp_bar"]
     assert cold[0]["cSt"] == pytest.approx(materialize_oil_cst("Therminol 66", 20.0), rel=0.01)
     assert not any(x["overload"] for x in cold) and fitted["cold"][0]["overload"]
+
+
+def test_kettle_dome_ratio_sets_the_vapour_velocity_and_not_the_balance():
+    small, big, tight = run_page(
+        """
+        selectEquipment = () => {};
+        const at = (ratio, mm) => {
+          Object.assign(state, { st_kettle_dome_ratio: ratio, st_bundle_mm: mm });
+          const d = solvePlant(state, solveDesignPoint());
+          return { ...kettleDome(state, d), p: d.p_evap, m: d.m_cp_actual, w: netPowerKw(d) };
+        };
+        console.log(JSON.stringify([at(1.4, 700), at(2.0, 700), at(1.2, 200)]));
+        """
+    )
+    rho_v = CP.PropsSI("D", "P", small["p"] * 1e5, "Q", 1, "Cyclopentane")
+    rho_l = CP.PropsSI("D", "P", small["p"] * 1e5, "Q", 0, "Cyclopentane")
+    assert small["rho_v"] == pytest.approx(rho_v, rel=0.02)
+    assert small["v_max"] == pytest.approx(0.2 * ((rho_l - rho_v) / rho_v) ** 0.5, rel=0.02)
+    # Sıvı yüzeyi: gövde dairesinin, demet üst hizasındaki kirişi x 6 m
+    assert small["v"] == pytest.approx(small["m"] / (rho_v * 2 * (0.7 * 0.28) ** 0.5 * 6), rel=0.02)
+    assert big["v"] < small["v"] and big["shell_mm"] == 1400
+    assert small["ok"] and big["ok"] and not tight["ok"]
+    assert small["w"] == big["w"] == tight["w"]
 
 
 def materialize_oil_cst(oil, temp_c):

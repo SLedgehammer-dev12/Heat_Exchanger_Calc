@@ -1574,6 +1574,7 @@ with tab_config:
             value=float(get_val("st_baffle_cut_pct") or 25.0),
             step=5.0,
             key="cfg_st_baffle_cut",
+            help="Bilgi amaçlıdır, canlı tesis hesabını etkilemez. Ayrıntılı gövde-boru hesabı Deflektör alanlarını kullanır.",
         )
         st_baffle_pitch = c_b2.number_input(
             "Şaşırtma Aralığı (mm)",
@@ -1582,6 +1583,7 @@ with tab_config:
             value=float(get_val("st_baffle_spacing_mm") or 150.0),
             step=25.0,
             key="cfg_st_baffle_pitch",
+            help="Bilgi amaçlıdır, canlı tesis hesabını etkilemez. Ayrıntılı gövde-boru hesabı Deflektör alanlarını kullanır.",
         )
 
         c_k1, c_k2 = st.columns(2)

@@ -1467,6 +1467,32 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       }
     };
 
+    // Saturated densities from CoolProp: [bar, vapour kg/m3, liquid kg/m3]
+    const SAT_DENSITY = {
+      'Cyclopentane': [[2, 5.2, 692], [6, 14.8, 640], [10, 24.7, 606], [15, 37.9, 572], [20, 52.5, 542], [25, 68.9, 514], [30, 88.2, 484]],
+      'n-Pentane': [[2, 5.6, 587], [6, 16.5, 536], [10, 27.9, 502], [15, 44.0, 466], [20, 63.1, 432], [25, 87.4, 395], [30, 124.5, 347]],
+      'Isopentane': [[2, 5.8, 590], [6, 16.8, 539], [10, 28.5, 505], [15, 45.0, 469], [20, 64.5, 435], [25, 89.4, 398], [30, 126.2, 353]],
+      'R245fa': [[2, 11.3, 1316], [6, 33.0, 1207], [10, 56.0, 1135], [15, 87.9, 1059], [20, 125.2, 989], [25, 171.1, 916], [30, 233.0, 832]],
+      'R1233zd(E)': [[2, 10.9, 1231], [6, 31.7, 1126], [10, 53.8, 1056], [15, 84.6, 983], [20, 120.7, 914], [25, 165.4, 843], [30, 227.0, 759]],
+      'Toluene': [[2, 5.8, 752], [6, 16.8, 692], [10, 28.3, 653], [15, 44.1, 613], [20, 62.1, 576], [25, 83.5, 539], [30, 110.1, 501]]
+    };
+
+    // Vapour leaving the liquid surface of the kettle. Liquid stands at the top of the bundle, which lies on the shell floor.
+    const kettleDome = (s, d) => {
+      const table = SAT_DENSITY[s.orc_fluid_sel] || SAT_DENSITY['Cyclopentane'];
+      const p = Math.min(30, Math.max(2, d.p_evap));
+      const i = Math.max(1, table.findIndex(r => r[0] >= p));
+      const [a, b] = [table[i - 1], table[i]];
+      const at = k => a[k] + (b[k] - a[k]) * (p - a[0]) / (b[0] - a[0]);
+      const rho_v = at(1), rho_l = at(2);
+      const bundle = s.st_bundle_mm / 1000.0, shell = bundle * s.st_kettle_dome_ratio;
+      const freeboard = shell - bundle;
+      const area = 2.0 * Math.sqrt(bundle * freeboard) * s.st_bundle_length_m;
+      const v = d.m_cp_actual / (rho_v * area);
+      const v_max = 0.2 * Math.sqrt((rho_l - rho_v) / rho_v);
+      return { shell_mm: shell * 1000.0, freeboard_mm: freeboard * 1000.0, rho_v, rho_l, v, v_max, load: v / v_max, ok: v <= v_max && freeboard >= 0.25 };
+    };
+
     // Every oil of the app's fluid database with its properties tabulated over temperature
     const OIL_TABLES = __OIL_TABLES__;
     const THERMAL_OILS = {
@@ -1577,6 +1603,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       st_tube_fluid: 'Siklopentan (ORC Çevrim Akışkanı)',
       st_kettle_dome_ratio: 1.80,
       st_demister_type: 'SS316 Tel Örgü Ped (Wire Mesh Pad - 100 mm)',
+      st_bundle_mm: 500.0, // assumed until the user enters the real bundle
+      st_bundle_length_m: 6.0,
       st_baffle_cut: 25.0,
       st_baffle_pitch: 150.0,
       st_pinch_min_target: 8.0,
@@ -3254,20 +3282,26 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const targetPinch = state.st_pinch_min_target || 8.0;
         const pinchTargetMet = data.delta_t_pinch >= targetPinch;
         const p_des_ph = Math.max(16.0, Math.max(state.P_evap_bar, data.p_evap) * 1.20);
-        const r_ph_mm = 350.0;
+        const isKettle = (state.st_tema_type || 'K').startsWith('K');
+        const dome = kettleDome(state, data);
+        const r_ph_mm = (isKettle ? dome.shell_mm : state.st_bundle_mm) / 2;
         const ca_mm_ph = 1.5;
         const p_mpa_ph = p_des_ph * 0.1;
         const t_min_ph = ((p_mpa_ph * (r_ph_mm + ca_mm_ph)) / (118.0 * 0.85 - 0.6 * p_mpa_ph)) + ca_mm_ph;
         rows = [
           { label: 'Buharlaştırıcı Isıl Gücü (Q_ph):', val: `${data.q_ph.toFixed(0)} kW`, color: '#ea580c' },
           { label: 'TEMA Tipi & Buhar Kubbesi:', val: `${(state.st_tema_type || 'K').split(' ')[0]} | Kubbe Çap Oranı: ${state.st_kettle_dome_ratio.toFixed(2)}`, color: '#0f3a5d' },
+          ...(isKettle ? [
+            { label: 'Gövde Çapı / Buhar Boşluğu:', val: `${dome.shell_mm.toFixed(0)} mm / ${dome.freeboard_mm.toFixed(0)} mm ${dome.freeboard_mm >= 250 ? '✅' : '⚠️ 250 mm altında'}`, color: dome.freeboard_mm >= 250 ? '#16a34a' : '#dc2626' },
+            { label: 'Sıvı Yüzeyinde Buhar Hızı:', val: `${dome.v.toFixed(2)} m/s, sınır ${dome.v_max.toFixed(2)} m/s ${dome.load <= 1 ? '✅' : '⚠️ Damla sürüklenir'}`, color: dome.load <= 1 ? '#16a34a' : '#dc2626' }
+          ] : []),
           { label: 'Demister (Damla Tutucu):', val: `${(state.st_demister_type || 'SS316').split(' ')[0]}`, color: '#475569' },
           { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_out, 1)} ➔ ${uT(data.t_oil_ph_out, 1)}`, color: '#0f172a' },
           { label: 'Doyma Sıcaklığı (T_sat):', val: `${uT(data.t_sat, 1)} (${uP(data.p_evap, 1)})`, color: '#0284c7' },
           { label: 'Pinch Yaklaşımı (ΔT_pinch):', val: `${uDT(data.delta_t_pinch, 1)} (Hedef: ≥${uDT(targetPinch, 1)}) ${pinchTargetMet ? '✅ Sağlandı' : '⚠️ PINCH İHLALİ'}`, color: pinchTargetMet ? '#16a34a' : '#dc2626' },
-          { label: 'ASME UG-27 Kettle Gövde (t_min):', val: `${t_min_ph.toFixed(1)} mm (Kubbe R=${r_ph_mm}mm, P_des=${uP(p_des_ph, 1)})`, color: '#0f3a5d' },
+          { label: 'ASME UG-27 Kettle Gövde (t_min):', val: `${t_min_ph.toFixed(1)} mm (Gövde R=${r_ph_mm.toFixed(0)}mm, P_des=${uP(p_des_ph, 1)})`, color: '#0f3a5d' },
           { label: 'ORC Buharlaşma Debisi:', val: `${uM(data.m_cp_actual, 2)}`, color: '#0891b2' },
-          { label: 'Şaşırtma (Baffle Cut / Pitch):', val: `%${state.st_baffle_cut.toFixed(0)} / ${state.st_baffle_pitch.toFixed(0)} mm`, color: '#64748b' }
+          { label: 'Şaşırtma Kesme / Aralık (bilgi):', val: `%${state.st_baffle_cut.toFixed(0)} / ${state.st_baffle_pitch.toFixed(0)} mm`, color: '#64748b' }
         ];
       } else if (eq === 'condenser') {
         const isAir = (state.condenser_type === 'air');
@@ -3873,8 +3907,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
             </select>
           </div>
           ${makeParamControl('st_kettle_dome_ratio', 'Kettle Kubbe Çap Oranı (D_dome/D_bundle)', 1.2, 3.0, 0.05, state.st_kettle_dome_ratio, '')}
+          ${makeParamControl('st_bundle_mm', 'Boru Demeti Çapı', 200, 3000, 10, state.st_bundle_mm, 'mm')}
+          ${makeParamControl('st_bundle_length_m', 'Boru Demeti Boyu', 1, 15, 0.1, state.st_bundle_length_m, 'm')}
+          <p class="oil-note" style="margin-bottom:8px;">Kubbe oranı ile demet çapı ve boyu, buhar hızı, buhar boşluğu ve gövde kalınlığı kontrolünde kullanılır. Güç ve sıcaklık sonuçlarını değiştirmez. 500 mm ve 6 m başlangıç varsayımıdır, gerçek ölçüleri girin. Sıvı seviyesi boru demetinin üst hizasında kabul edilir, damla tutucunun etkisi hesaba katılmaz.</p>
           ${makeParamControl('st_baffle_cut', 'Şaşırtma Kesme Oranı / Baffle Cut', 15, 45, 5, state.st_baffle_cut, '%')}
           ${makeParamControl('st_baffle_pitch', 'Şaşırtma Aralığı (Baffle Pitch)', 50, 1000, 25, state.st_baffle_pitch, 'mm')}
+          <p class="oil-note" style="margin-bottom:8px;">Şaşırtma kesme oranı ve aralığı bilgi amaçlıdır, hesabı etkilemez.</p>
           ${makeParamControl('st_pinch_min_target', 'Hedef Min. Pinch Payı ΔT', 2.0, 30.0, 0.5, state.st_pinch_min_target, 'Δ°C')}
           ${makeParamControl('ph_shell_fouling', 'Gövde Kirlilik Rf (Therminol 66)', 0.0001, 0.0008, 0.00005, state.ph_shell_fouling, 'm²K/W')}
           ${makeParamControl('ph_tube_fouling', 'Boru Kirlilik Rf (Siklopentan)', 0.00005, 0.0005, 0.00005, state.ph_tube_fouling, 'm²K/W')}
