@@ -14,6 +14,8 @@ import shutil
 import tempfile
 from typing import Any
 
+import fluids_db
+
 EVENT_KEY = "orc_live_event"
 STATE_KEY = "live_state"
 ACK_KEY = "live_ack"
@@ -31,13 +33,7 @@ CONDENSER_LABELS = {
 SH_MODES = ["🔗 Otomatik (Kazan Çıkışıyla Aynı)", "✏️ Manuel Giriş (°C)", "📏 Hat Isı Kaybı / ΔT (°C)"]
 MANUAL_FLUID = "Manuel Giriş (Özel Akışkan)"
 MIXTURE_FLUID = "Özel Egzoz Gazı (Kompozisyon)"
-OIL_LABELS = {
-    "Therminol 66": "Therminol 66",
-    "Dowtherm A": "Dowtherm A",
-    "Mobiltherm 605": "Mobiltherm 605 (Manuel Yaklaşım)",
-    "Calflo AF": MANUAL_FLUID,
-    "Custom Oil": MANUAL_FLUID,
-}
+OIL_LABELS = fluids_db.OIL_LABELS | {"Custom Oil": MANUAL_FLUID}
 
 # canlı ad -> (girdi adı, widget anahtarı, alt sınır, üst sınır, çarpan); sınırlar app_web'deki widget sınırlarıdır
 _NUMERIC: dict[str, tuple[str, str, float, float, float]] = {

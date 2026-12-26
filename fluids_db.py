@@ -45,14 +45,6 @@ FLUID_OPTIONS: dict = {
         "Dowtherm Q": {"name": "INCOMP::DowQ", "is_coolprop": True},
         "Paratherm NF": {"name": "INCOMP::PNF", "is_coolprop": True},
         "Syltherm 800": {"name": "INCOMP::S800", "is_coolprop": True},
-        "Mobiltherm 605 (Manuel Yaklaşım)": {
-            "name": "Mobiltherm 605",
-            "is_coolprop": False,
-            "cp": 2200.0,
-            "density": 850.0,
-            "mu": 0.015,
-            "k_cond": 0.125,
-        },
     },
     "Glikol ve Donma Önleyiciler (Glycols)": {
         "Etilen Glikol Karışımı (%50)": {"name": "INCOMP::MEG[0.5]", "is_coolprop": True},
@@ -103,6 +95,8 @@ def load_external_fluids():
                     "k_b": oil.get("k_b", 0.0),
                     "coolprop_name": oil.get("coolprop_name"),
                     "property_table": oil.get("property_table"),
+                    "data_grade": oil.get("data_grade"),
+                    "data_note": oil.get("data_note"),
                     "t_min_c": oil.get("t_min_c", 0.0),
                     "t_max_c": oil.get("t_max_c", 300.0),
                 }
@@ -111,6 +105,11 @@ def load_external_fluids():
 
 
 load_external_fluids()
+
+# Canlı sekmedeki yağ adı -> akışkan listesindeki ad
+OIL_LABELS = {
+    label.removesuffix(" (Manuel Yaklaşım)"): label for label in FLUID_OPTIONS["Isı Transfer Yağları (Thermal Oils)"]
+}
 
 
 def get_fluid_list_flat():
@@ -162,18 +161,19 @@ def _oil_reference_properties(coolprop_name: str, T_c: float) -> dict[str, float
 
 
 def _oil_table_properties(table: list[list[float]], T_c: float) -> dict[str, float]:
-    """Üretici tablosundan [T °C, ρ, cp, k, μ mPa·s] yağ özellikleri (tablo dışında uç değer)."""
+    """Üretici tablosundan [T °C, ρ, cp, k, μ mPa·s] yağ özellikleri (tablo dışında uç değer; k boşsa dönmez)."""
     t, rho, cp, k, mu = (np.array(column, dtype=float) for column in zip(*table, strict=True))
     T = min(max(T_c, t[0]), t[-1])
     # ln μ, 1/T'ye karşı eğridir: dört noktalı özet tabloda doğrusal ara değer %60'a varan hata verir, kübik %7'nin altında
     x, x_t = 1000.0 / (t + 273.15), 1000.0 / (T + 273.15)
     ln_mu = np.polyval(np.polyfit(x, np.log(mu), 3), x_t) if len(t) == 4 else np.interp(-x_t, -x, np.log(mu))
-    return {
+    props = {
         "density": float(np.interp(T, t, rho)),
         "cp": float(np.interp(T, t, cp)),
         "k_cond": float(np.interp(T, t, k)),
         "mu": float(np.exp(ln_mu)) / 1000.0,
     }
+    return {key: value for key, value in props.items() if not math.isnan(value)}
 
 
 def materialize_fluid_data(fluid_data, T_c=None):
@@ -233,10 +233,13 @@ def materialize_fluid_data(fluid_data, T_c=None):
             data["mu"] = _oil_reference_properties("INCOMP::T66", T_c).get(
                 "mu", max(0.001, 0.035 - 0.0001 * max(0.0, T_c))
             )
-            warnings.append(
-                f"{data.get('name', 'Akışkan')}: üretici verisi yok, viskozite temsili "
-                f"({data['mu'] * 1000:.2f} mPa·s). Özgül ısı da yaklaşık olup benzer yağlarda %10-30 düşük çıkmıştır; üretici değerini kullanın."
-            )
+            if not data.get("data_note"):
+                warnings.append(
+                    f"{data.get('name', 'Akışkan')}: üretici verisi yok, viskozite temsili "
+                    f"({data['mu'] * 1000:.2f} mPa·s). Özgül ısı da yaklaşık olup benzer yağlarda %10-30 düşük çıkmıştır; üretici değerini kullanın."
+                )
+        if data.get("data_note"):
+            warnings.append(f"{data.get('name', 'Akışkan')}: {data['data_note']}")
 
         if data.get("k_a") is not None:
             k_a = data["k_a"]

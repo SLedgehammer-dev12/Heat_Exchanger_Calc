@@ -16,20 +16,22 @@ Renders an interactive P&ID schematic with:
 
 import json
 
-from fluids_db import get_fluid_data, materialize_fluid_data
+from fluids_db import OIL_LABELS, get_fluid_data, materialize_fluid_data
 
 
 def _oil_tables() -> dict[str, dict]:
-    """Sayfadaki yağların akışkan veritabanındaki özellikleri; canlı döngü bunları güncel sıcaklıkta okur."""
+    """Listedeki bütün yağların veritabanındaki özellikleri; canlı döngü bunları güncel sıcaklıkta okur."""
     t0, dt = 0.0, 20.0
     tables = {}
-    for name in ("Therminol 66", "Dowtherm A"):
-        rows = [materialize_fluid_data(get_fluid_data(name), t0 + i * dt) for i in range(21)]
+    for name, label in OIL_LABELS.items():
+        oil = get_fluid_data(label)
+        rows = [materialize_fluid_data(oil, t0 + i * dt) for i in range(21)]
         columns = {
-            short: [row[key] for row in rows]
+            short: [float(f"{row[key]:.5g}") for row in rows]
             for short, key in (("rho", "density"), ("cp", "cp"), ("mu", "mu"), ("k", "k_cond"))
         }
-        tables[name] = {"t0": t0, "dt": dt, **columns}
+        info = {"t_max": oil["t_max_c"], "grade": oil["data_grade"], "note": oil["data_note"]}
+        tables[name] = {"t0": t0, "dt": dt, **columns, **info}
     return tables
 
 
@@ -1457,56 +1459,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       }
     };
 
+    // Every oil of the app's fluid database with its properties tabulated over temperature
+    const OIL_TABLES = __OIL_TABLES__;
     const THERMAL_OILS = {
-      'Therminol 66': {
-        name: 'Therminol 66',
-        rho: 880.0,
-        cp: 2300.0,
-        mu: 0.00085,
-        k: 0.115,
-        cp_base: 1450.0,
-        cp_slope: 3.12,
-        t_max: 345.0 // üst sınır, yığın yağ sıcaklığı [°C]
-      },
-      'Dowtherm A': {
-        name: 'Dowtherm A',
-        rho: 990.0,
-        cp: 2100.0,
-        mu: 0.00075,
-        k: 0.118,
-        cp_base: 1500.0,
-        cp_slope: 2.50,
-        t_max: 400.0 // üst sınır, yığın yağ sıcaklığı [°C]
-      },
-      'Mobiltherm 605': {
-        name: 'Mobiltherm 605',
-        rho: 850.0,
-        cp: 2200.0,
-        mu: 0.00150,
-        k: 0.125,
-        cp_base: 1700.0,
-        cp_slope: 2.10,
-        t_max: 315.0 // üst sınır, yığın yağ sıcaklığı [°C]
-      },
-      'Calflo AF': {
-        name: 'Calflo AF',
-        rho: 830.0,
-        cp: 2350.0,
-        mu: 0.00120,
-        k: 0.120,
-        cp_base: 1750.0,
-        cp_slope: 2.30,
-        t_max: 315.0 // üst sınır, yığın yağ sıcaklığı [°C]
-      },
-      'Custom Oil': {
-        name: 'Özel Yağ (Manuel Tanım)',
-        rho: 880.0,
-        cp: 2250.0,
-        mu: 0.00090,
-        k: 0.115,
-        cp_base: 1500.0,
-        cp_slope: 2.50
-      }
+      ...OIL_TABLES,
+      'Custom Oil': { rho: 880.0, cp: 2250.0, mu: 0.00090, k: 0.115 }
     };
 
     // Option labels are the configuration tab's own, so a choice means the same thing in both tabs
@@ -1527,8 +1484,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       'Yoğuşturucu (Kondenser)',
       'Buharlaştırıcı (Evaporatör)'
     ];
-    // Oil properties of the fluid database, tabulated over temperature
-    const OIL_TABLES = __OIL_TABLES__;
     const optionTags = (options, selected) => options.map(o => `<option value="${o}" ${o === selected ? 'selected' : ''}>${o}</option>`).join('');
 
     // State of all thermodynamic, hydraulic & equipment parameters
@@ -1811,7 +1766,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
     // Oil properties at a temperature; a value the user typed stays as typed
     function oilProps(tempC, s = state) {
-      const oil = THERMAL_OILS[s.oil_fluid_sel] || {};
       const out = { t: tempC, rho: s.oil_rho || 880.0, cp: s.oil_cp || 2300.0, mu: s.oil_mu || 0.00085, k: s.oil_k || 0.115 };
       const isTyped = k => s.oil_manual.includes('oil_' + k) || s.oil_typed.includes(k);
       const table = OIL_TABLES[s.oil_fluid_sel];
@@ -1819,10 +1773,16 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const x = Math.max(0.0, Math.min(table.cp.length - 1.001, (tempC - table.t0) / table.dt));
         const i = Math.floor(x);
         ['rho', 'cp', 'mu', 'k'].forEach(k => { if (!isTyped(k)) out[k] = table[k][i] * Math.pow(table[k][i + 1] / table[k][i], x - i); });
-      } else if (oil.cp_slope && !isTyped('cp')) {
-        out.cp = oil.cp_base + oil.cp_slope * Math.max(0.0, Math.min(360.0, tempC));
       }
       return out;
+    }
+
+    function oilSource(name) {
+      const oil = OIL_TABLES[name];
+      if (!oil) return '';
+      if (oil.note) return '⚠️ ' + oil.note;
+      return oil.grade === 'manufacturer' ? 'Kaynak: üretici verisi, ara sıcaklıklar interpolasyonla bulunur.'
+        : '⚠️ Bu yağın üretici tablosu bulunamadı, değerler yaklaşıktır.';
     }
 
     // Oil properties at the pump inlet, as the property fields show them
@@ -2018,13 +1978,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     function setThermalOil(oilKey) {
       if (!THERMAL_OILS[oilKey]) return;
       state.oil_fluid_sel = oilKey;
-      const o = THERMAL_OILS[oilKey];
-      state.oil_rho = o.rho;
-      state.oil_cp = o.cp;
-      state.oil_mu = o.mu;
-      state.oil_k = o.k;
-      // These two have no entry of their own in the app's fluid list, so their properties go with them
-      state.oil_manual = ['Calflo AF', 'Custom Oil'].includes(oilKey) ? ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'] : [];
+      state.oil_typed = [];
+      const custom = oilKey === 'Custom Oil';
+      // A custom oil has no entry of its own in the app's fluid list, so its properties go with it
+      state.oil_manual = custom ? ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'] : [];
+      const o = custom ? THERMAL_OILS[oilKey] : oilProps(250.0);
+      ['rho', 'cp', 'mu', 'k'].forEach(k => { state['oil_' + k] = o[k]; });
       selectEquipment('pump');
       recalculate();
     }
@@ -3837,13 +3796,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         title.innerHTML = '🔄 Kızgın Yağ Sirkülasyon Pompası & Döngü Akışkanı';
         desc.innerText = 'Tab 1 Soğuk Akışkan (Cold Side) termofiziksel özellikleri ve döngü hidrolik gereksinimleri.';
 
-        const oilOptions = [
-          { val: 'Therminol 66', label: 'Therminol 66 (Standart)' },
-          { val: 'Dowtherm A', label: 'Dowtherm A' },
-          { val: 'Mobiltherm 605', label: 'Mobiltherm 605' },
-          { val: 'Calflo AF', label: 'Calflo AF' },
-          { val: 'Custom Oil', label: 'Özel Yağ (Manuel Tanım)' }
-        ];
+        const gradeText = { manufacturer: '', partial: ' (kısmi üretici verisi)', screening: ' (yaklaşık)' };
+        const oilOptions = Object.keys(OIL_TABLES).map(name => ({ val: name, label: name + gradeText[OIL_TABLES[name].grade] }));
+        oilOptions.push({ val: 'Custom Oil', label: 'Özel Yağ (Manuel Tanım)' });
         if (!oilOptions.some(o => o.val === state.oil_fluid_sel)) oilOptions.unshift({ val: state.oil_fluid_sel, label: state.oil_fluid_sel });
 
         let fluidSelectHtml = `
@@ -3861,6 +3816,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <p class="oil-note">${OIL_TABLES[state.oil_fluid_sel]
             ? 'Bu alanlar pompa girişindeki değeri gösterir, her hatta sıcaklığa göre yeniden hesaplanır. Elle değiştirilen değer bütün hatlarda sabit kalır, yağ cinsini yeniden seçince otomatik hesaba döner.'
             : 'Bu yağın sıcaklık tablosu yok: yoğunluk, viskozite ve ısıl iletkenlik bütün hatlarda sabit alınır.'}</p>
+          <p class="oil-note">${oilSource(state.oil_fluid_sel)}</p>
         `;
 
         let hydControlsHtml = `

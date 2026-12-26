@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from fluids_db import OIL_LABELS, get_fluid_data, materialize_fluid_data
 from orc_3d_plant_component import get_orc_3d_plant_js
 from orc_schematic_component import get_orc_schematic_html
 
@@ -260,3 +261,25 @@ def test_boiler_ua_from_the_app_is_shared_and_kept_apart_from_the_orc_exchangers
     assert typed[0] == [50.0] * 5
     assert new_design[0] == [30.0] * 5
     assert nothing == [[35.0] * 5, 15.0, 45.0]
+
+
+def test_every_listed_oil_is_read_from_the_database():
+    page = run_page(
+        """
+        const out = {};
+        Object.keys(OIL_TABLES).forEach(name => {
+          selectEquipment = () => {};
+          setThermalOil(name);
+          const r = solvePlant(state, solveDesignPoint());
+          out[name] = { props: oilProps(250.0), manual: state.oil_manual, q: r.q_boiler };
+        });
+        console.log(JSON.stringify(out));
+        """
+    )
+    assert page.keys() == OIL_LABELS.keys()
+    for name, label in OIL_LABELS.items():
+        data = materialize_fluid_data(get_fluid_data(label), 250.0)
+        live = page[name]
+        assert live["manual"] == [] and live["q"] > 0, name
+        for short, key in (("rho", "density"), ("cp", "cp"), ("k", "k_cond"), ("mu", "mu")):
+            assert live["props"][short] == pytest.approx(data[key], rel=0.02), (name, key)
