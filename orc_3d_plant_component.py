@@ -1,7 +1,7 @@
 """Interactive 3D Digital Twin & Industrial Plant Visualizer for ORC & WHRU Systems.
 
 Renders a high-fidelity WebGL 3D industrial plant scene with:
-- Concrete plant slab foundation with expansion joints and safety walkways
+- Concrete plant slab with expansion joints, asphalt roads, marked walkways, surrounding land and plant personnel
 - Individual elevated concrete pedestals/plinths under all equipment
 - Structural steel pipe racks (H-beam / I-beam columns & cross-beams) and pipe shoes
 - Parametric 3D equipment models:
@@ -95,8 +95,8 @@ def get_orc_3d_plant_js() -> str:
   let scene3D, camera3D, renderer3D, controls3D;
   let is3DInitialized = false;
   let themeLights = {};
-  let themeSlabMat = null;
-  let themeGrid = null;
+  let themeGrounds = []; // [material, light colour, dark colour]
+  let walkers3D = [];
   let plant3DGroup = null;
   let boilers3D = [];
   let plinths3D = [];
@@ -289,9 +289,9 @@ def get_orc_3d_plant_js() -> str:
     // 1. Scene & Camera Setup (Bright Daylight / Engineering Studio Atmosphere)
     scene3D = new THREE.Scene();
     scene3D.background = new THREE.Color(0xe8f0fe);
-    scene3D.fog = new THREE.FogExp2(0xe8f0fe, 0.0015);
+    scene3D.fog = new THREE.FogExp2(0xe8f0fe, 0.0022);
 
-    camera3D = new THREE.PerspectiveCamera(45, width / height, 0.5, 600);
+    camera3D = new THREE.PerspectiveCamera(45, width / height, 0.5, 1200);
     camera3D.position.set(0, 52, 90);
 
     // 2. WebGL Renderer
@@ -356,6 +356,7 @@ def get_orc_3d_plant_js() -> str:
     Object.assign(themeLights, { sunLight, blueFillLight, frontFillLight });
 
     // 5. Build Plant Hierarchy
+    themeGrounds = [];
     boilers3D = [];
     plinths3D = [];
     boilerRisers3D = [];
@@ -370,6 +371,7 @@ def get_orc_3d_plant_js() -> str:
     buildPlantEquipment();
     buildOrthogonalPipingNetwork();
     buildParticleFlowStreams();
+    buildWorkers();
     plant3DGroup.traverse(o => { if (o.isMesh && o.material.userData.line) pipeMeshes3D.push(o); });
 
     // Sync initial WHRU boiler count with 2D schematic / initialData
@@ -426,25 +428,12 @@ def get_orc_3d_plant_js() -> str:
       roughness: 0.85,
       metalness: 0.05,
     });
-    themeSlabMat = slabMat;
     const mainSlab = new THREE.Mesh(slabGeo, slabMat);
     mainSlab.position.y = -0.6;
     mainSlab.receiveShadow = true;
     plant3DGroup.add(mainSlab);
 
-    // Zemin Genleşme Derzleri / Grid
-    const grid = new THREE.GridHelper(155, 31, 0x475569, 0x7f8da0);
-    grid.position.y = 0.02;
-    plant3DGroup.add(grid);
-    themeGrid = grid;
-
-    // Güvenlik Yürüme Yolları (Yellow Safety Walkway Stripes)
-    const walkwayGeo = new THREE.PlaneGeometry(145, 2.8);
-    const walkwayMat = new THREE.MeshBasicMaterial({ color: 0xfacc15, depthWrite: false });
-    const walkway = new THREE.Mesh(walkwayGeo, walkwayMat);
-    walkway.rotation.x = -Math.PI / 2;
-    walkway.position.set(0, 0.04, 18);
-    plant3DGroup.add(walkway);
+    buildSiteGround(slabMat);
 
     // Ekipman Beton Kaideleri (Elevated Plinths / Pedestals)
     const plinthMat = new THREE.MeshStandardMaterial({
@@ -501,6 +490,213 @@ def get_orc_3d_plant_js() -> str:
     turbPlinth.receiveShadow = true;
     turbPlinth.castShadow = true;
     plant3DGroup.add(turbPlinth);
+  }
+
+  // Layout of the site on the slab, in plant metres [x0, z0, x1, z1]; checked against the equipment footprint
+  const SITE_ROADS = [
+    [-74, -44, -67, 52], [61, -44, 68, 52],                        // west, east
+    [-67, -44, 61, -37], [-67, 45, 61, 52], [-67, 1.7, 61, 7.7],   // north, south, between boilers and condenser
+    [-480, 45, -74, 52]                                            // access road from outside
+  ];
+  const SITE_WALKWAYS = [
+    [-67, 8.0, 61, 9.4], [-60, -6.4, 14, -5.0],                    // along the middle road, boiler front
+    [-32, -5.0, -30.6, 1.7], [10, -5.0, 11.4, 1.7],                // boiler front to the crossings
+    [-32, 9.4, -30.6, 45], [50, 9.4, 51.4, 45], [56, -37, 57.4, 1.7] // air cooler, turbine, evaporator
+  ];
+  const SITE_CROSSINGS = [-31.3, 10.7, 56.7]; // x, over the middle road
+
+  // Tileable surface: base colour, soft patches, grain. size = metres per tile
+  function groundTexture(base, patches, grain, size, draw) {
+    const n = 1024, c = document.createElement("canvas");
+    c.width = c.height = n;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, n, n);
+    for (let i = 0; i < 40; i++) {
+      const r = n * (0.06 + 0.14 * Math.random()), x = Math.random() * n, y = Math.random() * n, color = patches[i % patches.length];
+      [-n, 0, n].forEach(dx => [-n, 0, n].forEach(dy => { // repeated over the edges, so tiles join without a seam
+        const g = ctx.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
+        g.addColorStop(0, `rgba(${color}, 0.12)`);
+        g.addColorStop(1, `rgba(${color}, 0)`);
+        ctx.fillStyle = g;
+        ctx.fillRect(x + dx - r, y + dy - r, 2 * r, 2 * r);
+      }));
+    }
+    const img = ctx.getImageData(0, 0, n, n);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const d = (Math.random() - 0.5) * grain;
+      for (let k = 0; k < 3; k++) img.data[i + k] += d;
+    }
+    ctx.putImageData(img, 0, 0);
+    if (draw) draw(ctx, n);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(1 / size, 1 / size); // the ground shapes carry metres as texture coordinates
+    tex.anisotropy = Math.min(8, renderer3D.capabilities.getMaxAnisotropy());
+    return tex;
+  }
+
+  // Concrete slab, asphalt roads, painted walkways and the land around the plant
+  function buildSiteGround(slabMat) {
+    const kit = partKit();
+    const surface = (map, light, dark, roughness) => {
+      const mat = new THREE.MeshStandardMaterial({ map, color: light, roughness, metalness: 0 });
+      themeGrounds.push([mat, light, dark]);
+      return mat;
+    };
+    const shape = pts => new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z)))).rotateX(-Math.PI / 2);
+    const rect = ([x0, z0, x1, z1], mat, y) => kit.add(shape([[x0, z1], [x1, z1], [x1, z0], [x0, z0]]), mat, 0, y, 0);
+
+    // Cast in 5 m panels with sealed joints
+    const concrete = surface(groundTexture("#c9c8c2", ["120, 116, 106", "235, 233, 226", "96, 92, 84"], 26, 20, (ctx, n) => {
+      ctx.fillStyle = "rgba(70, 68, 62, 0.75)";
+      [0, 1, 2, 3].forEach(i => { ctx.fillRect(i * n / 4, 0, 2, n); ctx.fillRect(0, i * n / 4, n, 2); });
+    }), 0x85857f, 0x3a4048, 0.92);
+    rect([-82.5, -57.5, 82.5, 57.5], concrete, 0.01);
+    themeGrounds.push([slabMat, 0x74746f, 0x2b3037]); // its sides form the kerb
+
+    const land = surface(groundTexture("#8b9a5e", ["92, 112, 52", "160, 150, 98", "70, 92, 44"], 44, 14), 0x656c4a, 0x1c2620, 1);
+    rect([-900, -900, 900, 900], land, -0.25);
+
+    const asphalt = surface(groundTexture("#5b5d60", ["40, 41, 44", "120, 121, 122"], 46, 6), 0x4c4e52, 0x30343a, 0.95);
+    SITE_ROADS.forEach(r => rect(r, asphalt, 0.03));
+    // Rounded inner corners where the roads meet
+    [[-67, 1, [[-37, 1], [1.7, -1], [7.7, 1], [45, -1]]], [61, -1, [[-37, 1], [1.7, -1], [7.7, 1], [45, -1]]]].forEach(([x, sx, corners]) => {
+      corners.forEach(([z, sz]) => {
+        const r = 3, arc = [];
+        for (let i = 0; i <= 8; i++) {
+          const a = Math.PI / 2 * i / 8;
+          arc.push([x + sx * r * (1 - Math.sin(a)), z + sz * r * (1 - Math.cos(a))]);
+        }
+        kit.add(shape([[x, z], ...arc]), asphalt, 0, 0.032, 0);
+      });
+    });
+
+    const paint = (light, dark) => surface(null, light, dark, 0.8);
+    const white = paint(0xc4c4be, 0x9aa0a6), yellow = paint(0xc48a00, 0xa07a08), green = paint(0x1c5434, 0x24503a);
+    const strip = (x0, z0, x1, z1, mat, y) => rect([Math.min(x0, x1), Math.min(z0, z1), Math.max(x0, x1), Math.max(z0, z1)], mat, y);
+    const atCrossing = x => SITE_CROSSINGS.some(cx => Math.abs(x - cx) < 4);
+    SITE_ROADS.forEach(([x0, z0, x1, z1], i) => {
+      const alongX = x1 - x0 > z1 - z0, a0 = alongX ? Math.max(x0, -200) : z0, a1 = alongX ? x1 : z1, mid = alongX ? (z0 + z1) / 2 : (x0 + x1) / 2;
+      for (let a = a0 + 5; a < a1 - 6; a += 7) { // dashed centre line, left out at the crossings
+        if (i === 4 && atCrossing(a + 1.5)) continue;
+        if (alongX) strip(a, mid - 0.09, a + 3, mid + 0.09, white, 0.045);
+        else strip(mid - 0.09, a, mid + 0.09, a + 3, white, 0.045);
+      }
+    });
+    SITE_CROSSINGS.forEach(x => {
+      for (let z = 2.1; z < 7.4; z += 1.0) strip(x - 1.5, z, x + 1.5, z + 0.5, white, 0.05);
+    });
+    SITE_WALKWAYS.forEach(([x0, z0, x1, z1]) => {
+      strip(x0, z0, x1, z1, green, 0.03);
+      if (x1 - x0 > z1 - z0) [z0, z1 - 0.12].forEach(z => strip(x0, z, x1, z + 0.12, yellow, 0.04));
+      else [x0, x1 - 0.12].forEach(x => strip(x, z0, x + 0.12, z1, yellow, 0.04));
+    });
+
+    const site = kit.bake();
+    site.children.forEach(m => { m.castShadow = false; });
+    plant3DGroup.add(site);
+  }
+
+  /* -------------------------------------------------------------------------
+   * 1b. Plant Personnel (drawing only: no effect on the calculation)
+   * ------------------------------------------------------------------------- */
+  // Rounds on the walkways [x, z]; each worker walks to the end and back
+  const WORKER_ROUNDS = [
+    [[-60, 8.7], [58, 8.7]],
+    [[-31.3, 43], [-31.3, -5.7], [10.7, -5.7], [10.7, 8.7]],
+    [[50.7, 43], [50.7, 8.7], [56.7, 8.7], [56.7, -34]],
+    [[-58, -5.7], [12, -5.7]]
+  ];
+  // Workers at the equipment: x, z, the point they look at, tablet in hand
+  const WORKERS_AT_WORK = [
+    [38.2, -1.4, 34, -2, true], [40, -10.8, 44, -18, true], [-19.8, 12, -15, 12, true], [-44.5, -4.2, -46, -12, false],
+    [-28.4, 31, -20, 32, false], [48.6, 30, 48.6, 31.4, true], [48.6, 31.4, 48.6, 30, false]
+  ];
+
+  // One person, about 1.8 m tall; colours are baked into the vertices so all share one material
+  function buildWorker(vest, helmet, mat) {
+    const part = pieces => {
+      const kit = partKit(), colors = [];
+      pieces.forEach(([geo, color, x, y, z]) => {
+        const c = new THREE.Color(color), n = (geo.index || geo.attributes.position).count;
+        for (let i = 0; i < n; i++) colors.push(c.r, c.g, c.b);
+        kit.add(geo, mat, x, y, z);
+      });
+      const mesh = kit.bake().children[0];
+      mesh.geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+      return mesh;
+    };
+    const cyl = (r1, r2, h, flat) => new THREE.CylinderGeometry(r1, r2, h, 12).scale(1, 1, flat || 1);
+    const navy = 0x1e2f4d, skin = 0xc68a63, reflective = 0xe5e7eb, boot = 0x17191d;
+    const worker = new THREE.Group();
+    worker.add(part([
+      [cyl(0.17, 0.17, 0.18, 0.7), navy, 0, 0.93, 0],
+      [cyl(0.21, 0.18, 0.5, 0.65), vest, 0, 1.24, 0],
+      [cyl(0.2, 0.2, 0.05, 0.66), reflective, 0, 1.1, 0],
+      [cyl(0.212, 0.212, 0.05, 0.66), reflective, 0, 1.27, 0],
+      [cyl(0.055, 0.06, 0.1), skin, 0, 1.52, 0],
+      [new THREE.SphereGeometry(0.11, 14, 10).scale(0.92, 1.1, 1), skin, 0, 1.64, 0],
+      [new THREE.SphereGeometry(0.145, 14, 7, 0, 2 * Math.PI, 0, Math.PI / 2), helmet, 0, 1.67, 0],
+      [cyl(0.17, 0.17, 0.02, 1.15), helmet, 0, 1.675, 0.02]
+    ]));
+    const limb = (pieces, x, y) => {
+      const mesh = part(pieces);
+      mesh.position.set(x, y, 0);
+      worker.add(mesh);
+      return mesh;
+    };
+    const leg = [[cyl(0.085, 0.065, 0.8), navy, 0, -0.42, 0], [new THREE.BoxGeometry(0.11, 0.1, 0.27), boot, 0, -0.85, 0.05]];
+    const arm = [[cyl(0.06, 0.045, 0.55), vest, 0, -0.26, 0], [new THREE.SphereGeometry(0.05, 8, 6), skin, 0, -0.56, 0]];
+    worker.userData.limbs = [limb(leg, -0.1, 0.9), limb(leg, 0.1, 0.9), limb(arm, 0.26, 1.44), limb(arm, -0.26, 1.44)];
+    return worker;
+  }
+
+  function buildWorkers() {
+    walkers3D = [];
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, metalness: 0 });
+    const screen = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.3 });
+    const vests = [0xf97316, 0xd9e021], helmets = [0xf8fafc, 0xfacc15, 0x2563eb];
+    const crew = new THREE.Group();
+    WORKERS_AT_WORK.forEach(([x, z, lookX, lookZ, tablet], i) => {
+      const w = buildWorker(vests[i % 2], helmets[i % 3], mat), arms = w.userData.limbs.slice(2);
+      w.position.set(x, 0.03, z);
+      w.rotation.y = Math.atan2(lookX - x, lookZ - z);
+      if (tablet) {
+        arms.forEach(a => { a.rotation.x = -1.05; });
+        const pad = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.03, 0.28), screen);
+        pad.position.set(0, 1.2, 0.5);
+        pad.rotation.x = 0.5;
+        w.add(pad);
+      } else arms[0].rotation.x = -1.3; // pointing at the equipment
+      crew.add(w);
+    });
+    WORKER_ROUNDS.forEach((path, i) => {
+      const w = buildWorker(vests[(i + 1) % 2], helmets[(i + 1) % 3], mat);
+      const legs = path.slice(1).map(([x, z], k) => ({ from: path[k], to: [x, z], len: Math.hypot(x - path[k][0], z - path[k][1]) }));
+      const length = legs.reduce((sum, l) => sum + l.len, 0);
+      crew.add(w);
+      const walker = { mesh: w, legs, length, at: length * (0.25 + 0.4 * i) };
+      walkers3D.push(walker);
+      placeWalker(walker);
+    });
+    plant3DGroup.add(crew);
+  }
+
+  function placeWalker(w) {
+    const back = w.at % (2 * w.length) > w.length;
+    let d = w.at % (2 * w.length);
+    if (back) d = 2 * w.length - d;
+    let leg = w.legs[0];
+    for (leg of w.legs) {
+      if (d <= leg.len) break;
+      d -= leg.len;
+    }
+    const k = Math.min(1, d / leg.len), dir = back ? -1 : 1, dx = leg.to[0] - leg.from[0], dz = leg.to[1] - leg.from[1];
+    w.mesh.position.set(leg.from[0] + k * dx, 0.05, leg.from[1] + k * dz);
+    w.mesh.rotation.y = Math.atan2(dir * dx, dir * dz);
+    const swing = 0.5 * Math.sin(w.at * 2 * Math.PI / 1.5); // one pair of steps every 1.5 m
+    w.mesh.userData.limbs.forEach((limb, i) => { limb.rotation.x = (i % 2 ? -1 : 1) * swing * (i < 2 ? 1 : 0.7); });
   }
 
   /* -------------------------------------------------------------------------
@@ -2083,6 +2279,11 @@ def get_orc_3d_plant_js() -> str:
       coolingTowerMist.geometry.attributes.position.needsUpdate = true;
     }
 
+    walkers3D.forEach(w => {
+      w.at += 0.022; // about 1.3 m/s
+      placeWalker(w);
+    });
+
     // Flow rings along the pipes, cooling air through the fans
     flowStreams3D.forEach(st => {
       if (!st.mesh.visible) return;
@@ -2527,9 +2728,9 @@ def get_orc_3d_plant_js() -> str:
 
   // Light / dark scene theme (equipment colours stay; ground, sky and light rig change for contrast)
   const THEMES_3D = {
-    light: { sky: 0xe8f0fe, slab: 0xb4c0cf, grid: [0x475569, 0x7f8da0], amb: 1.15, hemi: 0.95, sun: 1.45, fill: [0.85, 0.65],
+    light: { sky: 0xe8f0fe, amb: 1.15, hemi: 0.95, sun: 1.45, fill: [0.85, 0.65],
              css: "linear-gradient(180deg, #dbeafe 0%, #eff6ff 55%, #e2e8f0 100%)", label: "🌙 Koyu Tema" },
-    dark:  { sky: 0x0b1220, slab: 0x1e293b, grid: [0x64748b, 0x334155], amb: 0.55, hemi: 0.45, sun: 1.25, fill: [0.45, 0.35],
+    dark:  { sky: 0x0b1220, amb: 0.55, hemi: 0.45, sun: 1.25, fill: [0.45, 0.35],
              css: "linear-gradient(180deg, #020617 0%, #0b1220 55%, #111827 100%)", label: "☀️ Açık Tema" },
   };
   window.set3DTheme = function(mode) {
@@ -2542,11 +2743,7 @@ def get_orc_3d_plant_js() -> str:
     if (!scene3D) return;
     scene3D.background = new THREE.Color(t.sky);
     if (scene3D.fog) scene3D.fog.color.setHex(t.sky);
-    if (themeSlabMat) themeSlabMat.color.setHex(t.slab);
-    if (themeGrid && themeGrid.material) {
-      const m = Array.isArray(themeGrid.material) ? themeGrid.material : [themeGrid.material];
-      m.forEach((mat, i) => mat.color.setHex(t.grid[Math.min(i, 1)]));
-    }
+    themeGrounds.forEach(([mat, light, dark]) => mat.color.setHex(window.current3DTheme === "dark" ? dark : light));
     const L = themeLights;
     if (L.ambientLight) L.ambientLight.intensity = t.amb;
     if (L.hemiLight) L.hemiLight.intensity = t.hemi;

@@ -341,6 +341,34 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("color: 0xb4c0cf", js)
         self.assertNotIn("color: 0xcbd5e1,\n      roughness: 0.80", js)
 
+    def test_3d_site_roads_and_personnel(self):
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        for call in ("buildSiteGround(slabMat);", "buildWorkers();", "placeWalker(w);"):
+            self.assertIn(call, js)
+        # Personelin yürüdüğü her hat boyalı yaya yolunun ya da geçidin üstünde kalır
+        numbers = r"-?\d+(?:\.\d+)?"
+
+        def block(name, end):
+            return js.split(f"const {name} = [", 1)[1].split(end, 1)[0]
+
+        rects = [
+            [float(v) for v in re.findall(numbers, row)]
+            for row in re.findall(r"\[([^\[\]]+)\]", block("SITE_WALKWAYS", "];"))
+        ]
+        crossings = [float(v) for v in re.findall(numbers, block("SITE_CROSSINGS", "]"))]
+        rects += [[x - 1.5, 1.7, x + 1.5, 8.0] for x in crossings]
+        rounds = [
+            [tuple(float(v) for v in p.split(",")) for p in re.findall(r"\[([^\[\]]+)\]", line)]
+            for line in block("WORKER_ROUNDS", "];").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(rounds), 4)
+        for path in rounds:
+            for (x0, z0), (x1, z1) in zip(path, path[1:], strict=False):
+                for i in range(101):
+                    x, z = x0 + (x1 - x0) * i / 100, z0 + (z1 - z0) * i / 100
+                    self.assertTrue(any(a <= x <= c and b <= z <= d for a, b, c, d in rects), (x, z))
+
 
 if __name__ == "__main__":
     unittest.main()
