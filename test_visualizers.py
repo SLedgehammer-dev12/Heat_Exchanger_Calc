@@ -121,7 +121,7 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         self.assertIn("m_cp_actual", html)
         self.assertIn("eta_carnot", html)
         self.assertIn("w_turb_carnot_max", html)
-        self.assertIn("(q_boiler / 1000.0) * eta_carnot", html)
+        self.assertIn("(r.q_boiler / 1000.0) * r.eta_carnot", html)
 
     def test_orc_schematic_kpi_info_modal(self):
         html = get_orc_schematic_html()

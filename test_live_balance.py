@@ -41,13 +41,16 @@ console.log(JSON.stringify(run));
 """
 
 
-def solve(*cases):
+def run_page(runner):
     scripts = re.findall(r"<script>(.*?)</script>", get_orc_schematic_html(), re.S)
     page = next(s for s in scripts if "function solvePlant" in s)
-    code = HARNESS + page + RUNNER.replace("CASES", json.dumps([{"init": {}, **c} for c in cases]))
-    done = subprocess.run([NODE, "-"], input=code, capture_output=True, text=True, timeout=60)
+    done = subprocess.run([NODE, "-"], input=HARNESS + page + runner, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr[-2000:]
     return json.loads(done.stdout)
+
+
+def solve(*cases):
+    return run_page(RUNNER.replace("CASES", json.dumps([{"init": {}, **c} for c in cases])))
 
 
 def energy_gap_kw(r):
@@ -122,3 +125,65 @@ def test_degenerate_inputs_still_give_finite_results():
         assert r["converged"], case
         assert None not in numbers, case  # JSON'da NaN ve sonsuz null olur
         assert r["w_turb_kw"] >= 0, case
+
+
+def test_change_view_compares_with_the_state_before_the_edit():
+    out = run_page("""
+    const texts = [], summary = fake();
+    document.getElementById = id => id === 'change_summary' ? summary : el;
+    const net = () => window.latestPlantChange.items.find(c => c.id3d === 'node_turbine');
+    const step = f => { f(); recalculate(); texts.push([summary.textContent, net() ? [net().from, net().to] : null]); };
+    const settle = () => { clearTimeout(changeView.timer); changeView.timer = null; renderChange(true); };
+    selectEquipment = () => {};
+    renderChange(true); texts.push([summary.textContent, null]);
+    step(() => { state.m_oil = 35; });
+    step(() => { state.m_oil = 40; });              // same drag: still compared with 32
+    settle();
+    step(() => {});                                 // nothing new: the comparison stays
+    step(() => { state.T_air_in = 40; }); settle(); // next edit: compared with the plant at 40 kg/s
+    setChangeReference('design'); texts.push([summary.textContent, [net().from, net().to]]);
+    clearChange(); texts.push([summary.textContent, net() || null]);
+    step(() => { state.st_baffle_cut = 35; }); settle();
+    step(() => { state.m_oil = 35; }); step(() => { state.m_oil = 40; }); settle(); texts.push([summary.textContent, null]);
+    setBoilerCount(3); settle(); texts.push([summary.textContent, null]);
+    console.log(JSON.stringify(texts));
+    """)
+    first, drag, end, idle, air, design, cleared, no_effect, _, _, back, count = out
+    assert first[0].startswith("Bir değeri değiştirin")
+    assert "32 → 35 kg/s" in drag[0]
+    assert "32 → 40 kg/s" in end[0]
+    assert end[1][0] == drag[1][0]
+    assert idle == end
+    assert "30 → 40 °C" in air[0]
+    assert air[1][0] == end[1][1]
+    assert design[0].startswith("Tasarım noktasına göre")
+    assert design[1] == [end[1][0], air[1][1]]
+    assert cleared == [first[0], None]
+    assert "sonuçlar değişmedi" in no_effect[0]
+    assert back[0].startswith("Değer başlangıcına döndü")
+    assert "Kazan sayısı 2 → 3" in count[0]
+
+
+def test_typed_gas_density_does_not_change_the_heat():
+    out = run_page("""
+    selectEquipment = () => {};
+    const q = () => solvePlant(state, solveDesignPoint()).q_boiler;
+    applyInitData({});
+    const base = q();
+    onParamInput('flue_gas_rho', '0.9', 'num'); const rho = q();
+    onParamInput('b1_T_flue_in', '520', 'num'); const hotter = [q(), state.flue_gas_rho];
+    applyInitData({}); state.flue_gas_is_manual = false; state.flue_cp_auto = false; updateFlueGasPropertiesFromMix();
+    onParamInput('b1_T_flue_in', '520', 'num'); const auto = q();
+    onParamInput('flue_gas_cp', '1300', 'num');
+    const sent = 'flue_gas_cp' in liveSnapshot();
+    state.flue_gas_is_manual = false; state.flue_typed = true; state.flue_gas_cp = 1300; onParamInput('flue_gas_rho', '0.8', 'num');
+    const typedInApp = state.flue_cp_auto;
+    state.flue_typed = false; state.flue_gas_is_manual = true; state.flue_cp_auto = true;
+    const autoSent = 'flue_gas_cp' in liveSnapshot(); state.flue_cp_auto = false;
+    console.log(JSON.stringify({ base, rho, hotter, auto, cp: [q(), typedInApp], sent, autoSent }));
+    """)
+    assert out["rho"] == pytest.approx(out["base"], rel=1e-6)
+    assert out["hotter"] == [pytest.approx(out["auto"], rel=1e-6), 0.9]
+    assert out["cp"][0] > out["auto"] * 1.02
+    assert out["cp"][1] is False  # konfigürasyonda girilen cp korunur
+    assert out["sent"] and not out["autoSent"]

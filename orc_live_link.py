@@ -103,7 +103,7 @@ _SOURCES: dict[str, tuple[str, ...]] = {
     "sh_tube_fouling": ("st_tube_fouling",),
     "pipes.supply": ("pipe_di_mm", "pipe_length_m"),
     **dict.fromkeys(
-        ("flue_gas_mix", "flue_gas_basis", "flue_gas_preset", "flue_gas_is_manual")
+        ("flue_gas_mix", "flue_gas_basis", "flue_gas_preset", "flue_gas_is_manual", "flue_cp_auto")
         + ("flue_gas_cp", "flue_gas_rho", "flue_gas_mu"),
         _MIX_SRC,
     ),
@@ -244,6 +244,8 @@ def _apply_flue_gas(ss: Any, defaults: dict[str, Any], edits: dict[str, Any], li
     if not live.get("flue_gas_is_manual"):
         for key in ("flue_gas_cp", "flue_gas_rho", "flue_gas_mu"):
             live.pop(key, None)
+    if live.get("flue_cp_auto"):  # yalnız yoğunluk veya viskozite elle girildi; cp gaz sıcaklığını izler
+        live.pop("flue_gas_cp", None)
     if not is_flue(_current(ss, "hot_fluid_sel", defaults)):
         return
     if edits.keys() & {"boilers", "n_boilers"} and "boilers" in live:

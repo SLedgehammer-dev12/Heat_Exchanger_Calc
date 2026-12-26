@@ -1841,7 +1841,7 @@ current_data = {
         for name, typed in zip(("cp", "rho", "mu", "k"), hot_typed if oil_on == "hot" else cold_typed, strict=False)
         if typed is not None
     ],
-    "flue_typed": any(typed is not None for typed in hot_typed),
+    "flue_typed": any(typed is not None for typed in hot_typed[:1]),  # yalnız cp: yoğunluk ve viskozite ısıyı etkilemez
     "orc_fluid_sel": cold_fluid_sel
     if any(k in str(cold_fluid_sel) for k in ["Cyclopentane", "Pentane", "Butane", "R245fa", "R134a", "Toluene"])
     else None,

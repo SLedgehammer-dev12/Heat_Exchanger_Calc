@@ -646,6 +646,23 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     .fluid-badge text { font-size: 13px; font-weight: 700; }
     .fluid-badge .fluid-badge-sub { font-size: 10.5px; font-weight: 600; }
 
+    /* Before/after tags of the last edit */
+    .change-bar { display: flex; align-items: center; gap: 10px; margin: 0 0 8px 0; padding: 5px 10px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; font-size: 12px; color: #0f172a; }
+    .change-bar #change_summary { flex: 1; font-weight: 600; }
+    .change-bar label { color: #475569; white-space: nowrap; }
+    .change-bar select, .change-bar button { font: inherit; padding: 2px 6px; border: 1px solid #94a3b8; border-radius: 5px; background: #ffffff; color: #0f172a; cursor: pointer; }
+    .delta-tag { pointer-events: none; }
+    .delta-tag rect { fill: #1e3a8a; stroke: #ffffff; stroke-width: 1; }
+    .delta-tag text { fill: #ffffff; font-size: 10px; font-weight: 700; }
+    .change-pulse { animation: changePulse 1s ease-out var(--change-delay, 0ms); }
+    @keyframes changePulse {
+      0%, 100% { filter: drop-shadow(0 0 0 rgba(37, 99, 235, 0)); }
+      35% { filter: drop-shadow(0 0 9px rgba(37, 99, 235, 0.95)); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .change-pulse, .pipe-flow { animation: none; }
+    }
+
     /* KPI Info Buttons & Modal */
     .kpi-title-wrap {
       display: flex;
@@ -868,6 +885,16 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
             📥 JSON İndir
           </button>
         </div>
+      </div>
+
+      <div class="change-bar">
+        <span id="change_summary"></span>
+        <label for="sel_change_ref">Karşılaştır:</label>
+        <select id="sel_change_ref" onchange="setChangeReference(this.value)">
+          <option value="previous">Önceki durum</option>
+          <option value="design">Tasarım noktası</option>
+        </select>
+        <button type="button" id="btn_change_clear" onclick="clearChange()">Temizle</button>
       </div>
 
       <div class="schematic-scroll" tabindex="0" role="region" aria-label="P&amp;ID şeması">
@@ -1495,6 +1522,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         CarbonMonoxide: 0.0
       },
       flue_gas_is_manual: false,
+      flue_cp_auto: false, // manual gas data, but only density or viscosity was typed
       flue_gas_cp: 1144.0,
       flue_gas_rho: 0.469,
       flue_gas_mu: 0.0000348,
@@ -1597,7 +1625,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
     const liveLink = {
       enabled: __LIVE_LINK__, session: Math.random().toString(36).slice(2), seq: 0, lastId: null,
-      known: {}, unconfirmed: {}, args: null, applied: '', applying: false, timer: null
+      known: {}, unconfirmed: {}, args: null, applied: '', applying: false, confirming: false, timer: null
     };
 
     function setBoilerMode(isDual) {
@@ -2129,10 +2157,11 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
     // Update flue gas properties automatically from composition
     function updateFlueGasPropertiesFromMix() {
-      if (state.flue_gas_is_manual) return;
+      if (state.flue_gas_is_manual && !state.flue_cp_auto) return;
       const t_fg = meanFlueInlet(state);
       const res = calcFlueGasMixtureProperties(state.flue_gas_mix, state.flue_gas_basis, t_fg);
       state.flue_gas_cp = res.cp;
+      if (state.flue_gas_is_manual) return;
       state.flue_gas_rho = res.density;
       state.flue_gas_mu = res.mu;
       state.flue_gas_k = res.k;
@@ -2234,7 +2263,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       // Flue gas cp at each boiler's mean gas temperature
       const t_flue_ref = meanFlueInlet(s);
       const gasCp = t => calcFlueGasMixtureProperties(s.flue_gas_mix, s.flue_gas_basis, t).cp;
-      const cp_flue_slope = (s.flue_gas_is_manual || s.flue_typed) ? 0.0 : (gasCp(t_flue_ref) / gasCp(t_flue_ref - 200.0) - 1.0) / 200.0;
+      const cp_flue_slope = (s.flue_typed || (s.flue_gas_is_manual && !s.flue_cp_auto)) ? 0.0 : (gasCp(t_flue_ref) / gasCp(t_flue_ref - 200.0) - 1.0) / 200.0;
       const flueCp = t => (s.flue_gas_cp || 1100.0) * (1.0 + cp_flue_slope * (t - t_flue_ref));
 
       // Condenser: with its area and coolant flow fixed, the approach to the coolant follows the heat rejected
@@ -2455,10 +2484,170 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       };
     }
 
+    // ---- What changed: before and after of the last edit, in calculation order ----
+    // x, y: centre of the 2D tag inside the node's own group; id3d: equipment that carries the value in the 3D view
+    const kw = f => r => f(r) / 1000.0;
+    const CHANGE_POINTS = [
+      ...[0, 1, 2, 3, 4].map(i => ({ node: `node_boiler_${i + 1}`, id3d: `boiler_${i + 1}`, x: 100 + 110 * i, y: 180, name: `WHRU-${i + 1}`,
+        unit: 'kW', digits: 0, get: (r, s) => i < s.n_boilers ? r.boiler_q[i] / 1000.0 : null })),
+      { node: 'badge_line_oil_sup', x: 75, y: 47, name: 'Sıcak yağ', unit: '°C', digits: 1, get: r => r.t_oil_sup },
+      { node: 'node_sh', id3d: 'node_sh', x: 935, y: 142, name: 'Kızdırıcı', unit: 'kW', digits: 0, get: kw(r => r.q_sh) },
+      { node: 'node_ph', id3d: 'node_ph', x: 935, y: 336, name: 'Evaporatör', unit: 'kW', digits: 0, get: kw(r => r.q_ph) },
+      { node: 'badge_line_cp_vap', id3d: 'node_ph', x: 56, y: 47, name: 'Buhar', unit: 'kg/s', digits: 2, get: r => r.m_cp_actual },
+      { node: 'badge_line_cp_vap', id3d: 'node_ph', x: 56, y: 66, name: 'Buhar basıncı', unit: 'bar', digits: 2, get: r => r.p_evap },
+      { node: 'badge_line_cp_sup', x: 75, y: -11, name: 'Kızgın buhar', unit: '°C', digits: 1, get: r => r.t_cp_sup },
+      { node: 'node_turbine', id3d: 'node_turbine', x: 1238, y: 90, name: 'Türbin', unit: 'kW', digits: 0, get: r => r.w_turb_kw },
+      { node: 'node_condenser', id3d: 'node_condenser', x: 1340, y: 296, name: 'Kondenser', unit: 'kW', digits: 0, get: kw(r => r.q_cond) },
+      { node: 'badge_line_cp_exh', id3d: 'node_condenser', x: 80, y: -11, name: 'Kondenser basıncı', unit: 'bar', digits: 2, get: r => r.p_cond_actual },
+      { node: 'node_cp_pump', id3d: 'node_cp_pump', x: 1316, y: 370, name: 'ORC pompası', unit: 'kW', digits: 1, get: r => r.w_cp_pump_kw },
+      { node: 'badge_line_cp_liq', x: 75, y: 47, name: 'Besleme', unit: '°C', digits: 1, get: r => r.t_cp_liq_in },
+      { node: 'badge_line_oil_mixed', x: 75, y: 47, name: 'Dönüş yağı', unit: '°C', digits: 1, get: r => r.t_oil_ret_mixed },
+      { node: 'node_pump', id3d: 'node_pump', x: 320, y: 524, name: 'Yağ pompası', unit: 'kW', digits: 1, get: r => r.w_pump_kw },
+      { name: 'net güç', unit: 'kW', digits: 0, get: r => netPowerKw(r) }
+    ];
+
+    // Names of inputs that have no slider in this tab; the sliders add their own when they are drawn.
+    // An input further up explains the change better, so it is named first
+    const inputInfo = {
+      n_boilers: { label: 'Kazan sayısı' }, condenser_type: { label: 'Kondenser tipi' }, orc_fluid_sel: { label: 'ORC akışkanı' },
+      oil_fluid_sel: { label: 'Yağ tipi' }, flue_gas_mix: { label: 'Baca gazı bileşimi' }, whru_solver_method: { label: 'Çözüm yöntemi' },
+      whru_flow_type: { label: 'Akış tipi' }, is_manual_t_sh_in: { label: 'Kızdırıcı giriş modu' },
+      m_oil: { label: 'Yağ debisi', unit: 'kg/s' }, m_cp: { label: 'ORC debisi', unit: 'kg/s' }, T_air_in: { label: 'Hava sıcaklığı', unit: '°C' },
+      T_cw_in: { label: 'Soğutma suyu sıcaklığı', unit: '°C' }, P_evap_bar: { label: 'Buharlaşma basıncı', unit: 'bar' },
+      P_cond_bar: { label: 'Kondenser basıncı', unit: 'bar' }, bypass_ratio: { label: 'By-pass', unit: '%', isPct: true },
+      UA_sh: { label: 'Kızdırıcı UA', unit: 'kW/K' }, UA_ph: { label: 'Evaporatör UA', unit: 'kW/K' }
+    };
+    const BOILER_INPUTS = { m_flue: ['baca gazı debisi', 'kg/s'], T_flue_in: ['baca gazı girişi', '°C'], UA: ['UA', 'kW/K'], split: ['yağ payı', '%', true] };
+    // These follow from the choice on the left
+    const FOLLOWERS = { n_boilers: /^b[1-5]_/, condenser_type: /^P_cond/, orc_fluid_sel: /^P_/, oil_fluid_sel: /^oil_/, flue_gas_mix: /^flue_/, is_manual_t_sh_in: /^T_oil_sh_in/ };
+
+    const changeView = { ref: 'previous', before: null, last: null, timer: null, design: null };
+
+    function netPowerKw(r) {
+      // Net power is turbine power minus the plant's own use, and never above the Carnot share of the boiler heat
+      if (!(r.q_boiler > 0) || r.condInfeasible) return 0.0;
+      const net = Math.max(0.0, r.w_turb_kw - r.w_pump_kw - r.w_cp_pump_kw - r.w_cond_parasitic_kw);
+      return Math.min(net, (r.q_boiler / 1000.0) * r.eta_carnot);
+    }
+
+    function changeInputs() {
+      const out = {};
+      const put = (k, v) => { out[k] = typeof v === 'number' ? +v.toPrecision(6) : typeof v === 'object' && v ? JSON.stringify(v) : v; };
+      Object.entries(liveSnapshot()).forEach(([k, json]) => {
+        const v = JSON.parse(json);
+        if (k === 'boilers') v.slice(0, state.n_boilers).forEach((b, i) => Object.keys(BOILER_INPUTS).forEach(p => put(`b${i + 1}_${p}`, b[p])));
+        else if (k.startsWith('pipes.')) ['di_mm', 'length_m', 'roughness_mm'].forEach(p => put(`pipe_${k.slice(6)}_${p}`, v[p]));
+        else if (!/_manual$|_typed$|_auto$|_preset$|_basis$/.test(k)) put(k, v);
+      });
+      return out;
+    }
+
+    function describeCause(before, after, newDesign) {
+      let keys = Object.keys({ ...before, ...after }).filter(k => before[k] !== after[k]);
+      Object.entries(FOLLOWERS).forEach(([k, re]) => { if (keys.includes(k)) keys = keys.filter(x => x === k || !re.test(x)); });
+      if (!keys.length) return newDesign ? 'Yeni tasarım hesabı' : 'Değer başlangıcına döndü';
+      const order = Object.keys(inputInfo);
+      const rank = k => order.includes(k) ? order.indexOf(k) : order.length;
+      keys.sort((a, b) => rank(a) - rank(b));
+      const k = keys[0];
+      const b = k.match(/^b([1-5])_(.+)$/);
+      const p = k.match(/^pipe_(supply|boiler_inlet|bypass|return_line)_/);
+      const known = b ? { label: `WHRU-${b[1]} ${BOILER_INPUTS[b[2]][0]}`, unit: BOILER_INPUTS[b[2]][1], isPct: BOILER_INPUTS[b[2]][2] } : inputInfo[k];
+      const { label, unit, isPct } = known || { label: 'Ayar değişikliği' };
+      const show = v => typeof v === 'number' ? String(+(isPct ? v * 100.0 : v).toPrecision(4)) : null;
+      const from = show(before[k]), to = show(after[k]);
+      return (p ? state.pipes[p[1]].name + ', ' : '') + label + (known && from !== null && to !== null ? ` ${from} → ${to} ${unit || ''}`.trimEnd() : '')
+        + (keys.length > 1 ? ` ve ${keys.length - 1} ayar daha` : '');
+    }
+
+    // Called with every solution. A slider drag counts as one edit: "before" is the plant as it was when the drag began
+    function recordChange(solved) {
+      const now = { values: CHANGE_POINTS.map(p => p.get(solved, state)), inputs: changeInputs(), converged: solved.converged, passes: solved.passes, design: JSON.stringify(designState) };
+      const last = changeView.last;
+      changeView.last = now;
+      const shown = x => JSON.stringify([x.inputs, x.values.map((v, i) => v === null ? v : v.toFixed(CHANGE_POINTS[i].digits))]);
+      if (last && shown(last) === shown(now)) return; // view switch, or the app confirming what is already here
+      if (last && !changeView.timer && !(liveLink.confirming && changeView.before)) changeView.before = last;
+      clearTimeout(changeView.timer);
+      changeView.timer = last ? setTimeout(() => { changeView.timer = null; renderChange(true); }, 900) : null;
+      renderChange(false);
+    }
+
+    function setChangeReference(ref) {
+      changeView.ref = ref;
+      renderChange(true);
+    }
+
+    function clearChange() {
+      changeView.before = null;
+      document.getElementById('sel_change_ref').value = 'previous';
+      setChangeReference('previous');
+    }
+
+    function changeReference() {
+      if (changeView.ref !== 'design') return changeView.before;
+      if (!changeView.design || changeView.design.of !== designState) {
+        changeView.design = { of: designState, values: CHANGE_POINTS.map(p => p.get(solvePlant(designState), designState)) };
+      }
+      return changeView.design;
+    }
+
+    function renderChange(settled) {
+      const now = changeView.last;
+      const before = changeReference();
+      document.querySelectorAll('.delta-tag').forEach(el => el.remove());
+      document.querySelectorAll('.change-pulse').forEach(el => el.classList.remove('change-pulse'));
+      const changes = !before ? [] : CHANGE_POINTS.map((p, i) => {
+        const a = before.values[i], b = now.values[i];
+        if (a === null || b === null || a.toFixed(p.digits) === b.toFixed(p.digits)) return null;
+        const d = +b.toFixed(p.digits) - +a.toFixed(p.digits);
+        return { ...p, from: a.toFixed(p.digits), to: b.toFixed(p.digits), delta: `${d > 0 ? '▲ +' : '▼ −'}${Math.abs(d).toFixed(p.digits)}` };
+      }).filter(Boolean);
+
+      let step = 0;
+      const steps = {};
+      changes.filter(c => c.node).forEach(c => {
+        const node = document.getElementById(c.node);
+        if (!node) return;
+        if (steps[c.node] === undefined) steps[c.node] = step++;
+        c.delay = steps[c.node] * 180;
+        const unit = c.node.startsWith('node_boiler') ? '' : ` ${c.unit}`; // no room between the boilers
+        const text = `${c.delta}${unit} · önce ${c.from}`;
+        const w = text.length * 5.5 + 10;
+        node.insertAdjacentHTML('beforeend', `<g class="delta-tag" transform="translate(${c.x}, ${c.y})"><title>${c.name}: ${c.from} → ${c.to} ${c.unit}</title>`
+          + `<rect x="${-w / 2}" y="-8.5" width="${w}" height="17" rx="8.5"/><text y="3.5" text-anchor="middle">${text}</text></g>`);
+        if (settled) {
+          node.style.setProperty('--change-delay', `${c.delay}ms`);
+          void node.getBoundingClientRect(); // restarts the animation
+          node.classList.add('change-pulse');
+        }
+      });
+
+      const el = document.getElementById('change_summary');
+      if (el) {
+        el.setAttribute('aria-live', settled ? 'polite' : 'off');
+        const byDesign = changeView.ref === 'design';
+        const net = changes.find(c => !c.node);
+        const cause = !before ? '' : byDesign ? 'Tasarım noktasına göre' : describeCause(before.inputs, now.inputs, before.design !== now.design);
+        el.textContent = !before ? 'Bir değeri değiştirin: tesisteki etkisi burada, şemada ve 3D görünümde hesap sırasıyla gösterilir.'
+          : !changes.length ? `${cause}: gösterilen sonuçlar değişmedi.`
+          : `${cause}: ${net ? `net güç ${net.delta} kW (${net.from} → ${net.to})` : 'net güç aynı kaldı'}, `
+            + (now.converged ? `${now.passes} turda dengelendi.` : 'denge bulunamadı, farklar geçici.');
+      }
+      const clearBtn = document.getElementById('btn_change_clear');
+      if (clearBtn) clearBtn.style.visibility = before ? 'visible' : 'hidden';
+
+      window.latestPlantChange = { settled, items: changes.filter(c => c.id3d) };
+      if (typeof window.showPlantChange3D === 'function') {
+        try { window.showPlantChange3D(window.latestPlantChange); } catch (err3d) { console.warn('3D change labels warning:', err3d); }
+      }
+    }
+
     // Solve entire network live
     function recalculate() {
       queueLiveEdit();
       const design = solveDesignPoint();
+      const solved = solvePlant(state, design);
       const {
         p_evap, p_cond_actual, t_c_sat, t_sat, t_cp_liq_in, cp_cp_vap, oil_op, m_active, m_bypass, passes, converged, balance_kw,
         q_boiler, q_sh, q_ph, q_orc_total, q_cond, m_cp_actual, t_cp_sup, delta_t_pinch,
@@ -2466,7 +2655,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_bar,
         pr, dh_is, turb_eta_is, turb_eta_gen, eta_carnot, w_turb_mech_kw, w_turb_kw, w_pump_kw, w_cp_pump_kw, w_cond_parasitic_kw,
         isAirCond, tCool, dtCool, mCool, condInfeasible, boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp
-      } = solvePlant(state, design);
+      } = solved;
       const { v: v_oil, re: re_oil, f: f_darcy } = res_supply;
       state.T_cp_in = t_cp_liq_in;
 
@@ -2512,13 +2701,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const condTitle = document.getElementById('lbl_cond_title');
       if (condTitle) condTitle.textContent = isAirCond ? '💨 KONDENSER (ACC)' : '❄️ KONDENSER (SU)';
 
-      // Net ORC Power cannot exceed Turbine Power minus parasitic loads, and can never exceed Boiler Heat Duty
-      let w_net_kw = Math.max(0.0, w_turb_kw - w_pump_kw - w_cp_pump_kw - w_cond_parasitic_kw);
-      if (q_boiler > 0 && !condInfeasible) {
-        w_net_kw = Math.min(w_net_kw, (q_boiler / 1000.0) * eta_carnot);
-      } else {
-        w_net_kw = 0.0;
-      }
+      const w_net_kw = netPowerKw(solved);
       const plant_eff = (q_boiler > 0) ? (w_net_kw / (q_boiler / 1000.0) * 100.0) : 0.0;
 
       // Safe DOM helper
@@ -2713,13 +2896,18 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         superheater: { Q_kW: q_sh / 1000.0, T_oil_in: t_oil_sh_in_final, T_cp_out: t_cp_sup },
         boiler: { Q_kW: q_ph / 1000.0, T_oil_out: t_oil_ph_out, T_sat: t_sat },
         turbine: { W_mech_kW: w_turb_mech_kw, W_el_kW: w_turb_kw, eta_is: turb_eta_is, dh_is_kJ: dh_is / 1000.0, pr: pr },
-        condenser: { Q_kW: q_cond / 1000.0, type: state.condenser_type, W_parasitic_kW: w_cond_parasitic_kw, T_coolant_in_C: isAirCond ? state.T_air_in : state.T_cw_in },
+        condenser: { Q_kW: q_cond / 1000.0, type: state.condenser_type, W_parasitic_kW: w_cond_parasitic_kw, T_coolant_in_C: isAirCond ? state.T_air_in : state.T_cw_in, m_cw_kg_s: mCool },
         pump_oil: { W_kW: w_pump_kw, m_oil: state.m_oil, dp_bar: dp_bar },
         pump_cp: { W_kW: w_cp_pump_kw, m_cp: m_cp_actual, T_liq_C: t_cp_liq_in, dp_bar: Math.max(0.0, p_evap - p_cond_actual) },
         valve: { bypass_pct: state.bypass_ratio * 100.0, m_bypass_kg_s: m_bypass, m_active_kg_s: m_active },
         operating_point: {
           converged: converged, passes: passes, energy_gap_kW: balance_kw, P_evap_bar: p_evap, P_cond_bar: p_cond_actual,
           T_oil_supply_C: t_oil_sup, T_oil_return_C: t_oil_ret_mixed, oil_cp: oil_op.cp, oil_rho: oil_op.rho, oil_mu: oil_op.mu
+        },
+        // Stream temperatures by pipe run, for the 3D pipe colours
+        lines: {
+          oil_sup: t_oil_sup, oil_sh_in: t_oil_sh_in_final, oil_mid: t_oil_sh_out, oil_ret: t_oil_ph_out, oil_mixed: t_oil_ret_mixed, bypass: t_oil_sh_in_final,
+          cp_vap: t_sat, cp_sup: t_cp_sup, cp_exh: t_cp_exh, cp_cond: t_c_sat, cp_liq: t_cp_liq_in
         },
         orc: { W_net_kW: w_net_kw, fluid: state.orc_fluid_sel, eta_cycle: (q_orc_total > 0 ? (w_net_kw / (q_orc_total / 1000.0)) : 0.0) }
       };
@@ -2732,6 +2920,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           console.warn("3D plant sync warning:", err3d);
         }
       }
+      recordChange(solved);
     }
 
     function normalizeEquipmentId(rawEq) {
@@ -2948,6 +3137,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
     // Equipment Inspector selection & rendering
     function makeParamControl(key, label, min, max, step, val, unit, isPct = false) {
+      inputInfo[key] = { label: label.replace(/<[^>]*>/g, '').replace(/:$/, ''), unit, isPct };
       const displayVal = isPct ? Math.round(val * 100.0) : val;
       const minVal = isPct ? Math.round(min * 100.0) : min;
       const maxVal = isPct ? Math.round(max * 100.0) : max;
@@ -3008,7 +3198,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           } else {
             state.boilers[bIdx][prop] = numVal;
           }
-          if (prop === 'T_flue_in' && !state.flue_gas_is_manual) {
+          if (prop === 'T_flue_in' && (!state.flue_gas_is_manual || state.flue_cp_auto)) {
             updateFlueGasPropertiesFromMix();
             const cpEl = document.getElementById('num_flue_gas_cp');
             if (cpEl) cpEl.value = Math.round(state.flue_gas_cp);
@@ -3046,6 +3236,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           }
           if (/^oil_(rho|cp|mu|k)$/.test(key) && !state.oil_manual.includes(key)) state.oil_manual = [...state.oil_manual, key];
           if (key === 'flue_gas_cp' || key === 'flue_gas_rho' || key === 'flue_gas_mu') {
+            state.flue_cp_auto = key !== 'flue_gas_cp' && !state.flue_typed && (state.flue_cp_auto || !state.flue_gas_is_manual);
             state.flue_gas_is_manual = true;
             const badge = document.getElementById('flue_gas_status_badge');
             if (badge) badge.innerHTML = '<span class="badge-manual">📝 Manuel Giriş</span>';
@@ -3881,6 +4072,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const { T_cp_in, pipe_di_mm, pipe_length_m, pipe_roughness_mm, flue_gas_k, pipes, ...out } = ownState();
       Object.entries(pipes).forEach(([k, v]) => { out['pipes.' + k] = v; });
       if (!state.flue_gas_is_manual) ['flue_gas_cp', 'flue_gas_rho', 'flue_gas_mu'].forEach(k => delete out[k]);
+      if (state.flue_cp_auto) delete out.flue_gas_cp;
       ['oil_rho', 'oil_cp', 'oil_mu', 'oil_k'].forEach(k => { if (!state.oil_manual.includes(k)) delete out[k]; });
       return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, JSON.stringify(v)]));
     }
@@ -3912,14 +4104,19 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       if (!args) return;
       if (args.ack === liveLink.lastId && Object.keys(liveLink.unconfirmed).length) {
         liveLink.unconfirmed = {};
+        liveLink.confirming = true;
         liveLink.applied = ' '; // take the app's values once more: it may have limited or refused an edit
       }
-      if (Object.keys(liveLink.unconfirmed).length || (liveLink.applied && liveDelta().length)) return;
+      if (Object.keys(liveLink.unconfirmed).length || (liveLink.applied && liveDelta().length)) {
+        liveLink.confirming = false;
+        return;
+      }
       const json = JSON.stringify(args.data);
       if (json === liveLink.applied) return;
+      if (!liveLink.applied) changeView.last = null; // the page's own defaults are not a "before"
       liveLink.applied = json;
       liveLink.applying = true;
-      try { applyInitData(args.data); } finally { liveLink.applying = false; }
+      try { applyInitData(args.data); } finally { liveLink.applying = liveLink.confirming = false; }
       liveLink.known = liveSnapshot();
     }
 
