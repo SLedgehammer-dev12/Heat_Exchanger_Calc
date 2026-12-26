@@ -579,8 +579,9 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
             mu=2e-5,
             k_cond=0.03,
         )
-        self.assertEqual(fluid_mob.mu, 0.015)
-        self.assertEqual(fluid_mob.k_cond, 0.125)
+        # 100 °C'de üretici: 5.4 cSt, 0.80 kg/L
+        self.assertAlmostEqual(fluid_mob.mu, 0.00434, places=5)
+        self.assertAlmostEqual(fluid_mob.k_cond, mob_data["k_cond"], places=6)
 
     def test_desktop_geometry_pitch_and_mechanical_keys(self):
         """Desktop calculation snapshot must populate ASME/TEMA keys and scale pitch by fin status."""

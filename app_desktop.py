@@ -165,7 +165,12 @@ def build_fluid_from_selection(selection, fluid_data, mixture_data, mixture_basi
     if fluid_data.get("is_iapws"):
         return Fluid(name=fluid_data["name"], is_iapws=True, calc_temp_c=temp_c)
     if fluid_data["is_coolprop"]:
-        return Fluid(name=fluid_data["name"], is_coolprop=True, calc_temp_c=temp_c)
+        return Fluid(
+            name=fluid_data["name"],
+            is_coolprop=True,
+            calc_temp_c=temp_c,
+            pressure=fluid_data.get("pressure", 101325),
+        )
     if fluid_data.get("is_mixture"):
         logger.info(
             "Calculating exhaust mixture properties. fluid=%s basis=%s comp=%s", selection, mixture_basis, mixture_data
@@ -213,6 +218,7 @@ def compute_desktop_calculation(snapshot):
 
     hot_data = materialize_fluid_data(get_fluid_data(snapshot["hot_selection"]), T_hot)
     cold_data = materialize_fluid_data(get_fluid_data(snapshot["cold_selection"]), T_cold)
+    cold_data["pressure"] = cold_data.get("feed_pressure", 101325)
     hot_fluid = build_fluid_from_selection(
         snapshot["hot_selection"],
         hot_data,
@@ -283,6 +289,7 @@ def compute_desktop_calculation(snapshot):
         def _rebuild(T_hot_mid, T_cold_mid, _m_hot, _m_cold):
             hot_data = materialize_fluid_data(get_fluid_data(snapshot["hot_selection"]), T_hot_mid)
             cold_data = materialize_fluid_data(get_fluid_data(snapshot["cold_selection"]), T_cold_mid)
+            cold_data["pressure"] = cold_data.get("feed_pressure", 101325)
             hot_fluid = build_fluid_from_selection(
                 snapshot["hot_selection"],
                 hot_data,

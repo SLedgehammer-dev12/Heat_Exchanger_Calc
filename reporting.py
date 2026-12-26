@@ -1334,8 +1334,8 @@ def export_calculation_excel(context: dict) -> bytes:
     thermal_rows = [
         ("Isı Yükü (Q)", selected.get("Q [W]", 0.0), "W", "Q = m * Cp * ΔT"),
         ("Etkinlik (ε)", selected.get("epsilon", 0.0), "-", "ε = Q / Q_max"),
-        ("LMTD", selected.get("LMTD") or actual.get("LMTD", 0.0), "°C", lmtd_formula),
-        ("Düzeltme Faktörü (F)", selected.get("F") or actual.get("F", 1.0), "-", "Bowman / Crossflow F-Factor"),
+        ("LMTD", selected.get("LMTD") or actual.get("LMTD"), "°C", lmtd_formula),
+        ("Düzeltme Faktörü (F)", selected.get("F") or actual.get("F"), "-", "Bowman / Crossflow F-Factor"),
         (
             "Toplam Isı Transfer Katsayısı (U)",
             actual.get("U") or selected.get("U") or geo.get("U", 0.0),
@@ -1388,7 +1388,7 @@ def export_calculation_excel(context: dict) -> bytes:
         if isinstance(note, str) and note.startswith("="):
             val_cell.value = note
         else:
-            val_cell.value = float(val) if val is not None else 0.0
+            val_cell.value = float(val) if val is not None else "—"
         val_cell.font = bold_font
         ws.cell(row=row, column=3, value=unit).font = regular_font
         ws.cell(
@@ -1430,8 +1430,9 @@ def export_calculation_excel(context: dict) -> bytes:
         for idx in range(1, max(2, n_b + 1)):
             r += 1
             is_active = idx <= n_b
-            split_pct = (100.0 / n_b) if is_active else 0.0
-            m_oil_i = (tot_m_oil / n_b) if is_active else 0.0
+            split_i = float(orc_data.get(f"split_{idx}", 1.0 / n_b)) if is_active else 0.0
+            split_pct = split_i * 100.0
+            m_oil_i = tot_m_oil * split_i
             m_flue_i = float(orc_data.get(f"m_flue_{idx}", orc_data.get("m_flue", 28.5)) or 28.5) if is_active else 0.0
             t_flue_i = (
                 float(orc_data.get(f"t_flue_in_{idx}", orc_data.get("T_flue_in", 340.0)) or 340.0) if is_active else 0.0

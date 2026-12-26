@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import logging
@@ -13,6 +14,7 @@ if BASE_DIR not in sys.path:
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as _st_components
+from streamlit import config as _st_config
 
 from engineering_utils import (
     fluid_report_data,
@@ -22,7 +24,6 @@ from engineering_utils import (
 )
 from i18n import set_language
 from logging_config import setup_logging
-from orc_schematic_component import get_orc_schematic_html
 
 LOG_FILE = setup_logging("web")
 logger = logging.getLogger(__name__)
@@ -30,10 +31,19 @@ logger = logging.getLogger(__name__)
 
 import importlib
 
+import orc_live_link
 import version as _version_mod
 from app_shared import MIXTURE_PRESETS, safe_index
 from config import EXCHANGER_ALLOWED_FLOWS, EXCHANGER_TYPES, TEMA_DESIGNATIONS, TUBE_MATERIALS
-from fluids_db import get_fluid_data, get_fluid_list_flat, get_mixture_fluid_data, materialize_fluid_data
+from exceptions import FluidPropertyError
+from fluids_db import (
+    OIL_LABELS,
+    get_fluid_data,
+    get_fluid_list_flat,
+    get_mixture_fluid_data,
+    latent_heat,
+    materialize_fluid_data,
+)
 from heat_exchanger import FinTubeHeatExchanger, Fluid
 from reporting import (
     build_calculation_report,
@@ -95,6 +105,20 @@ SOLVER_OPTIONS = [
 U_MODE_OPTIONS = [
     "Basit Mod (Manuel U Değeri)",
     "Geometrik Mod (Malzeme ve Çap ile Hesapla)",
+]
+
+ST_TEMA_OPTIONS = [
+    "K (Kettle Reboiler Evaporatör - Genişletilmiş Kubbeli)",
+    "BEM (Sabit Boru Aynası - Tek Geçişli Gövde)",
+    "BEU (U-Borulu Demet - Termal Genleşmeye Dayanıklı)",
+    "AKT (Kayan Kafalı - Temizlenebilir Boru Demeti)",
+    "AES (Bölünmüş Halka Yüzer Başlıklı)",
+]
+
+ST_DEMISTER_OPTIONS = [
+    "SS316 Tel Örgü Ped (Wire Mesh Pad - 100 mm)",
+    "Vane / Kanatçıklı Damla Tutucu (Chevron Type)",
+    "Siklonik Ayırıcı Giriş Difüzörü",
 ]
 
 STATE_KEY_ALIASES = {
@@ -206,10 +230,10 @@ ENGINEERING_PRESETS: dict[str, dict[str, Any]] = {
             "flow_type": "Ters Akış (Counter Flow)",
             "calc_purpose": CALC_PURPOSE_OPTIONS[0],
             "u_calc_mode": U_MODE_OPTIONS[1],
-            "hot_fluid_sel": "Water",
+            "hot_fluid_sel": "Su (Water)",
             "m_hot": 5.0,
             "T_hot_in": 85.0,
-            "cold_fluid_sel": "Water",
+            "cold_fluid_sel": "Su (Water)",
             "m_cold": 8.0,
             "T_cold_in": 25.0,
             "D_o_mm": 19.05,
@@ -277,10 +301,10 @@ ENGINEERING_PRESETS: dict[str, dict[str, Any]] = {
             "u_calc_mode": U_MODE_OPTIONS[0],
             "U_value": 2200.0,
             "Area": 120.0,
-            "hot_fluid_sel": "Water",
+            "hot_fluid_sel": "Su (Water)",
             "m_hot": 2.0,
             "T_hot_in": 100.0,
-            "cold_fluid_sel": "Water",
+            "cold_fluid_sel": "Su (Water)",
             "m_cold": 35.0,
             "T_cold_in": 25.0,
             "hot_is_tube": "Soğuk Akışkan",
@@ -314,6 +338,10 @@ def normalize_loaded_state(data):
         normalized["u_calc_mode"] = DEFAULT_STATE["u_calc_mode"]
     if normalized.get("flow_type") not in FLOW_OPTIONS:
         normalized["flow_type"] = DEFAULT_STATE["flow_type"]
+    # Kayıt dosyası bu iki verimi oran olarak tutar, girdiler yüzde bekler
+    for key in ("acc_fan_eff", "cw_pump_eff"):
+        if isinstance(normalized.get(key), (int, float)) and normalized[key] <= 1.0:
+            normalized[key] *= 100.0
     # Akış tipini eşanjör tipine göre doğrula
     exch_label = normalized.get("exch_type", DEFAULT_STATE["exch_type"])
     exch_internal = EXCH_TYPE_INTERNAL.get(exch_label, "finned_tube")
@@ -332,6 +360,26 @@ def get_val(key, default=None):
     if val_cfg is not None:
         return val_cfg
     return DEFAULT_STATE.get(key, default)
+
+
+def fluid_at(label, data, T_in, T_c, used, mix, basis):
+    """Akışkanı T_c sıcaklığında kur; kullanıcının girdiği özellikler sıcaklıkla değiştirilmez."""
+    if data.get("is_iapws"):
+        return Fluid(name=data["name"], is_iapws=True, calc_temp_c=T_c)
+    if data["is_coolprop"]:
+        return Fluid(name=data["name"], is_coolprop=True, calc_temp_c=T_c, pressure=data.get("pressure", 101325))
+
+    def props(temp):
+        if data.get("is_mixture"):
+            return get_mixture_fluid_data(mix, comp_type=basis, T_c=temp, P_pa=101325.0)
+        return materialize_fluid_data(get_fluid_data(label), temp)
+
+    at_inlet, at_t = props(T_in), props(T_c)
+    values = [
+        at_t[name] if at_inlet.get(name) and abs(value - at_inlet[name]) <= 1e-9 * abs(at_inlet[name]) else value
+        for name, value in zip(("cp", "density", "mu", "k_cond"), used, strict=True)
+    ]
+    return build_manual_fluid(data, *values)
 
 
 def build_manual_fluid(fluid_data, cp, density, mu, k_cond):
@@ -360,6 +408,12 @@ MIXTURE_GASES = [
 
 def is_mixture_selection(label, fluid_data):
     return bool(fluid_data.get("is_mixture")) or "Egzoz" in label or "Kompozisyon" in label
+
+
+OIL_LOCK_NOTE = (
+    "🔒 Bu yağın özellikleri veritabanındaki tablodan, sıcaklığa göre alınır. "
+    "Kendi değerlerinizi girmek için listeden Manuel Giriş seçin."
+)
 
 
 def is_custom_manual_selection(label):
@@ -501,8 +555,8 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
             kpi7.metric("Gereken U", f"{res_actual.get('U_required', 0):.1f} W/m²K")
             kpi8.metric("Gerçek ε", f"%{res_actual.get('epsilon_actual', 0) * 100:.1f}")
         else:
-            kpi7.metric("LMTD", f"{res_main.get('LMTD', 0):.1f} °C")
-            kpi8.metric("F Faktörü", f"{res_main.get('F', 1.0):.3f}")
+            kpi7.metric("LMTD", f"{res_main['LMTD']:.1f} °C" if "LMTD" in res_main else "—")
+            kpi8.metric("F Faktörü", f"{res_main['F']:.3f}" if "F" in res_main else "—")
 
         if geo_res and geo_res.get("warnings"):
             for msg in geo_res["warnings"]:
@@ -1054,9 +1108,34 @@ st.markdown(
 
 fluid_list = get_fluid_list_flat()
 
+# Canlı sekmeden gelen değişiklikler, widget'lar oluşturulmadan önce girdilere yazılır.
+# Bu yazım bilinçli olduğundan Streamlit'in "varsayılan + Session State" uyarısı kapatılır.
+_st_config.set_option("global.disableWidgetStateDuplicationWarning", True)
+_live_choices = {
+    "exch_type": EXCH_TYPE_OPTIONS,
+    "flow_type": FLOW_OPTIONS,
+    "calc_purpose": CALC_PURPOSE_OPTIONS,
+    "u_calc_mode": U_MODE_OPTIONS,
+    "solver_method": SOLVER_OPTIONS,
+    "st_tema_type": ST_TEMA_OPTIONS,
+    "st_demister_type": ST_DEMISTER_OPTIONS,
+    "sh_t_oil_in_mode": orc_live_link.SH_MODES,
+    "hot_fluid_sel": fluid_list,
+    "cold_fluid_sel": fluid_list,
+}
+orc_live_link.load_inputs(st.session_state, _live_choices)
+orc_live_link.apply_event(
+    st.session_state,
+    DEFAULT_STATE,
+    _live_choices,
+    lambda label: _get_allowed_flow_labels(EXCH_TYPE_INTERNAL[label]),
+)
+
 # --- SIDEBAR: Yapılandırılmış ve Ergonomik Kontroller ---
 with st.sidebar.expander("🛠️ İleri Ayarlar (Pompa/Fan/Dil)", expanded=False):
-    pump_eff = st.slider("Pompa Verimi (sıvı)", 0.05, 1.0, float(get_val("pump_efficiency") or 0.70), 0.01)
+    pump_eff = st.slider(
+        "Pompa Verimi (sıvı)", 0.05, 1.0, float(get_val("pump_efficiency") or 0.70), 0.01, key="cfg_pump_efficiency"
+    )
     fan_eff = st.slider("Fan Verimi (gaz)", 0.05, 1.0, float(get_val("fan_efficiency") or 0.60), 0.01)
     _ui_lang = st.selectbox("Dil / Language", ["Türkçe (TR)", "English (EN)"], index=0)
     set_language("en" if "EN" in _ui_lang else "tr")
@@ -1067,10 +1146,11 @@ with st.sidebar.expander("💾 Proje & Veri Yönetimi", expanded=False):
         try:
             loaded_data = normalize_loaded_state(json.load(uploaded_file))
             if st.session_state.get("last_uploaded_file") != uploaded_file.name:
-                for key, value in loaded_data.items():
-                    st.session_state[key] = value
+                orc_live_link.forget(st.session_state)
+                st.session_state[orc_live_link.LOAD_KEY] = loaded_data
                 st.session_state["last_uploaded_file"] = uploaded_file.name
                 st.toast("Veriler yüklendi", icon="✅")
+                st.rerun()
         except Exception as exc:
             logger.exception("Saved input file could not be loaded.")
             st.error(f"Dosya yüklenemedi: {exc}")
@@ -1111,8 +1191,8 @@ with st.expander("⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yük
             st.markdown(f"**{p_info['title']}**")
             st.caption(p_info["desc"])
             if st.button(f"Yükle: {p_info['title'].split()[1]}", key=f"btn_p_{p_id}", use_container_width=True):
-                for k, v in p_info["state"].items():
-                    st.session_state[k] = v
+                orc_live_link.forget(st.session_state)
+                st.session_state[orc_live_link.LOAD_KEY] = dict(p_info["state"])
                 if "calc_cache" in st.session_state:
                     del st.session_state["calc_cache"]
                 st.toast(f"{p_info['title']} şablonu yüklendi!", icon="✅")
@@ -1225,13 +1305,18 @@ with tab_config:
             "Akışkan Seçimi (Hot)",
             options=fluid_list,
             index=safe_index(fluid_list, get_val("hot_fluid_sel")),
+            key="cfg_hot_fluid_sel",
         )
         col_m_val, col_m_u = st.columns([2, 1])
-        m_hot_raw = col_m_val.number_input("Sıcak Debi", min_value=0.001, value=float(get_val("m_hot")), step=0.5)
+        m_hot_raw = col_m_val.number_input(
+            "Sıcak Debi", min_value=0.001, value=float(get_val("m_hot")), step=0.5, key="cfg_m_hot"
+        )
         u_m_hot = col_m_u.selectbox("Birim", ["kg/s", "kg/h", "lb/s", "m³/s", "m³/h", "CFM"], key="u_m_hot")
 
         col_t_val, col_t_u = st.columns([2, 1])
-        T_hot_in_raw = col_t_val.number_input("Sıcak Giriş", value=float(get_val("T_hot_in")), step=1.0)
+        T_hot_in_raw = col_t_val.number_input(
+            "Sıcak Giriş", value=float(get_val("T_hot_in")), step=1.0, key="cfg_T_hot_in"
+        )
         u_t_hot = col_t_u.selectbox("Birim", ["°C", "°F", "K"], key="u_t_hot")
 
         if calc_purpose == CALC_PURPOSE_OPTIONS[1]:
@@ -1240,6 +1325,7 @@ with tab_config:
                 "Sıcak Çıkış",
                 value=float(get_val("T_hot_out_opt") if get_val("T_hot_out_opt") != -999.0 else 200.0),
                 step=1.0,
+                key="cfg_T_hot_out_opt",
             )
             u_t_hot_out = col_to_u.selectbox("Birim", ["°C", "°F", "K"], key="u_t_hot_out")
             T_hot_out_opt = to_celsius(T_hot_out_opt_raw, u_t_hot_out)
@@ -1270,6 +1356,7 @@ with tab_config:
                 unsafe_allow_html=True,
             )
 
+        hot_typed: list[float | None] = []
         if is_mixture_selection(hot_fluid_sel, hot_data):
             hot_data["is_mixture"] = True
             hot_mix_data, hot_mix, hot_mix_basis = render_mixture_editor("Sıcak akışkan", "hot", T_hot_in)
@@ -1278,9 +1365,16 @@ with tab_config:
             mu_hot = hot_mix_data["mu"]
             k_hot = hot_mix_data["k_cond"]
         elif not hot_data["is_coolprop"]:
-            st.warning("Bu akışkanın özellikleri manuel girilmelidir")
-            cp_hot = st.number_input("Hot Cp (J/kg.K)", value=cp_hot)
-            density_hot = st.number_input("Hot Density (kg/m³)", min_value=0.001, value=density_hot, format="%.3f")
+            listed_hot = hot_fluid_sel in OIL_LABELS.values()
+            if listed_hot:
+                st.caption(OIL_LOCK_NOTE)
+            else:
+                st.warning("Bu akışkanın özellikleri manuel girilmelidir")
+            hot_data_props = (cp_hot, density_hot, mu_hot, k_hot)
+            cp_hot = st.number_input("Hot Cp (J/kg.K)", value=cp_hot, disabled=listed_hot)
+            density_hot = st.number_input(
+                "Hot Density (kg/m³)", min_value=0.001, value=density_hot, format="%.3f", disabled=listed_hot
+            )
             manual_hot = is_custom_manual_selection(hot_fluid_sel)
             mu_hot = st.number_input(
                 "Hot Dynamic Viscosity (Pa.s)", value=mu_hot, format="%.6f", disabled=not manual_hot
@@ -1288,6 +1382,11 @@ with tab_config:
             k_hot = st.number_input(
                 "Hot Thermal Conductivity (W/m.K)", value=k_hot, format="%.4f", disabled=not manual_hot
             )
+            # Yalnızca kullanıcının akışkan verisinden farklı girdiği özellikler
+            hot_typed = [
+                typed if typed != given else None
+                for typed, given in zip((cp_hot, density_hot, mu_hot, k_hot), hot_data_props, strict=True)
+            ]
 
         # Soğuk Akışkan (Cold Side)
         st.markdown(
@@ -1298,13 +1397,18 @@ with tab_config:
             "Akışkan Seçimi (Cold)",
             options=fluid_list,
             index=safe_index(fluid_list, get_val("cold_fluid_sel")),
+            key="cfg_cold_fluid_sel",
         )
         col_mc_val, col_mc_u = st.columns([2, 1])
-        m_cold_raw = col_mc_val.number_input("Soğuk Debi", min_value=0.001, value=float(get_val("m_cold")), step=0.5)
+        m_cold_raw = col_mc_val.number_input(
+            "Soğuk Debi", min_value=0.001, value=float(get_val("m_cold")), step=0.5, key="cfg_m_cold"
+        )
         u_m_cold = col_mc_u.selectbox("Birim", ["kg/s", "kg/h", "lb/s", "m³/s", "m³/h", "CFM"], key="u_m_cold")
 
         col_tc_val, col_tc_u = st.columns([2, 1])
-        T_cold_in_raw = col_tc_val.number_input("Soğuk Giriş", value=float(get_val("T_cold_in")), step=1.0)
+        T_cold_in_raw = col_tc_val.number_input(
+            "Soğuk Giriş", value=float(get_val("T_cold_in")), step=1.0, key="cfg_T_cold_in"
+        )
         u_t_cold = col_tc_u.selectbox("Birim", ["°C", "°F", "K"], key="u_t_cold")
 
         if calc_purpose == CALC_PURPOSE_OPTIONS[1]:
@@ -1313,6 +1417,7 @@ with tab_config:
                 "Soğuk Çıkış",
                 value=float(get_val("T_cold_out_opt") if get_val("T_cold_out_opt") != -999.0 else 200.0),
                 step=1.0,
+                key="cfg_T_cold_out_opt",
             )
             u_t_cold_out = col_tco_u.selectbox("Birim", ["°C", "°F", "K"], key="u_t_cold_out")
             T_cold_out_opt = to_celsius(T_cold_out_opt_raw, u_t_cold_out)
@@ -1325,6 +1430,24 @@ with tab_config:
         cold_data = materialize_fluid_data(get_fluid_data(cold_fluid_sel), T_cold_in)
         for msg in cold_data.get("warnings", []):
             st.warning(msg)
+        if cold_data.get("feed_pressure"):
+            # Besleme pompasının bastığı basınç; evaporatörde doyma basıncının hemen üstü, yani kaynama noktasında sıvı
+            cold_data["pressure"] = float(get_val("cfg_st_shell_p_des") or get_val("st_shell_p_des_bar") or 14.0) * 1e5
+            saturated = latent_heat(cold_data["name"], T_cold_in) if "Evaporatör" in calc_purpose else None
+            if saturated:
+                cold_data["pressure"] = 1.01 * saturated[1]
+                if h_fg == DEFAULT_STATE["h_fg"]:  # suyun değeri; kullanıcı kendi değerini girmemiş
+                    h_fg = saturated[0]
+                    st.caption(
+                        f"Gizli ısı siklopentan verisinden alındı: {h_fg / 1000:.0f} kJ/kg ({T_cold_in:.0f} °C)."
+                    )
+            elif "Evaporatör" in calc_purpose:
+                st.warning(
+                    f"Siklopentan {T_cold_in:.0f} °C'de kaynamaz (kritik sıcaklık 238,6 °C); bu sonuç geçerli değildir."
+                )
+            with contextlib.suppress(FluidPropertyError):  # hata aşağıda, hesaptan önce gösterilir
+                feed = fluid_at(cold_fluid_sel, cold_data, T_cold_in, T_cold_in, (), None, None)
+                cold_data.update(cp=feed.cp, density=feed.density, mu=feed.mu, k_cond=feed.k_cond)
         cp_cold = float(cold_data.get("cp") or get_val("cp_cold", 2000.0))
         density_cold = float(cold_data.get("density") or get_val("density_cold", 850.0))
         mu_cold = float(cold_data.get("mu") or get_val("mu_cold", 0.001))
@@ -1343,6 +1466,7 @@ with tab_config:
                 unsafe_allow_html=True,
             )
 
+        cold_typed: list[float | None] = []
         if is_mixture_selection(cold_fluid_sel, cold_data):
             cold_data["is_mixture"] = True
             cold_mix_data, cold_mix, cold_mix_basis = render_mixture_editor("Soğuk akışkan", "cold", T_cold_in)
@@ -1351,9 +1475,16 @@ with tab_config:
             mu_cold = cold_mix_data["mu"]
             k_cold = cold_mix_data["k_cond"]
         elif not cold_data["is_coolprop"]:
-            st.warning("Bu akışkanın özellikleri manuel girilmelidir")
-            cp_cold = st.number_input("Cold Cp (J/kg.K)", value=cp_cold)
-            density_cold = st.number_input("Cold Density (kg/m³)", min_value=0.001, value=density_cold, format="%.3f")
+            listed_cold = cold_fluid_sel in OIL_LABELS.values()
+            if listed_cold:
+                st.caption(OIL_LOCK_NOTE)
+            else:
+                st.warning("Bu akışkanın özellikleri manuel girilmelidir")
+            cold_data_props = (cp_cold, density_cold, mu_cold, k_cold)
+            cp_cold = st.number_input("Cold Cp (J/kg.K)", value=cp_cold, disabled=listed_cold)
+            density_cold = st.number_input(
+                "Cold Density (kg/m³)", min_value=0.001, value=density_cold, format="%.3f", disabled=listed_cold
+            )
             manual_cold = is_custom_manual_selection(cold_fluid_sel)
             mu_cold = st.number_input(
                 "Cold Dynamic Viscosity (Pa.s)", value=mu_cold, format="%.6f", disabled=not manual_cold
@@ -1361,6 +1492,11 @@ with tab_config:
             k_cold = st.number_input(
                 "Cold Thermal Conductivity (W/m.K)", value=k_cold, format="%.4f", disabled=not manual_cold
             )
+            # Yalnızca kullanıcının akışkan verisinden farklı girdiği özellikler
+            cold_typed = [
+                typed if typed != given else None
+                for typed, given in zip((cp_cold, density_cold, mu_cold, k_cold), cold_data_props, strict=True)
+            ]
 
     with cfg_col2:
         st.markdown(
@@ -1368,17 +1504,10 @@ with tab_config:
             unsafe_allow_html=True,
         )
 
-        st_tema_options = [
-            "K (Kettle Reboiler Evaporatör - Genişletilmiş Kubbeli)",
-            "BEM (Sabit Boru Aynası - Tek Geçişli Gövde)",
-            "BEU (U-Borulu Demet - Termal Genleşmeye Dayanıklı)",
-            "AKT (Kayan Kafalı - Temizlenebilir Boru Demeti)",
-            "AES (Bölünmüş Halka Yüzer Başlıklı)",
-        ]
         st_tema_type = st.selectbox(
             "TEMA Eşanjör Tipi",
-            options=st_tema_options,
-            index=safe_index(st_tema_options, get_val("st_tema_type")),
+            options=ST_TEMA_OPTIONS,
+            index=safe_index(ST_TEMA_OPTIONS, get_val("st_tema_type")),
             key="cfg_st_tema_type",
             help="ASME Section VIII Div 1 ve TEMA 10. Baskı standartlarına uygun gövde-boru tipi seçimi",
         )
@@ -1445,6 +1574,7 @@ with tab_config:
             value=float(get_val("st_baffle_cut_pct") or 25.0),
             step=5.0,
             key="cfg_st_baffle_cut",
+            help="Bilgi amaçlıdır, canlı tesis hesabını etkilemez. Ayrıntılı gövde-boru hesabı Deflektör alanlarını kullanır.",
         )
         st_baffle_pitch = c_b2.number_input(
             "Şaşırtma Aralığı (mm)",
@@ -1453,6 +1583,7 @@ with tab_config:
             value=float(get_val("st_baffle_spacing_mm") or 150.0),
             step=25.0,
             key="cfg_st_baffle_pitch",
+            help="Bilgi amaçlıdır, canlı tesis hesabını etkilemez. Ayrıntılı gövde-boru hesabı Deflektör alanlarını kullanır.",
         )
 
         c_k1, c_k2 = st.columns(2)
@@ -1475,15 +1606,10 @@ with tab_config:
             help="Evaporatör çıkışındaki yağ ile buharlaşma sıcaklığı arasındaki asgari sıcaklık yaklaşımı",
         )
 
-        demister_options = [
-            "SS316 Tel Örgü Ped (Wire Mesh Pad - 100 mm)",
-            "Vane / Kanatçıklı Damla Tutucu (Chevron Type)",
-            "Siklonik Ayırıcı Giriş Difüzörü",
-        ]
         st_demister_type = st.selectbox(
             "Buhar Kubbesi Demister (Damla Tutucu) Tipi",
-            options=demister_options,
-            index=0,
+            options=ST_DEMISTER_OPTIONS,
+            index=safe_index(ST_DEMISTER_OPTIONS, get_val("st_demister_type")),
             key="cfg_st_demister_type",
             help="Türbine sıvı damlası kaçışını engelleyen kuru buhar separatörü",
         )
@@ -1665,6 +1791,8 @@ with tab_config:
             t_air_in = 30.0
             acc_fan_eff = 65.0
 
+oil_on = orc_live_link.oil_side(hot_fluid_sel, cold_fluid_sel)
+
 current_data = {
     "exch_type": exch_type_label,
     "calc_purpose": calc_purpose,
@@ -1722,17 +1850,9 @@ current_data = {
     "density_cold": density_cold,
     "mu_cold": mu_cold,
     "k_cold": k_cold,
-    "m_oil": to_kg_s(
-        m_cold_raw
-        if any(k in str(cold_fluid_sel) for k in ["Therminol", "Dowtherm", "Mobiltherm", "Calflo", "Yağ", "Oil"])
-        else m_hot_raw,
-        u_m_cold
-        if any(k in str(cold_fluid_sel) for k in ["Therminol", "Dowtherm", "Mobiltherm", "Calflo", "Yağ", "Oil"])
-        else u_m_hot,
-        density_cold
-        if any(k in str(cold_fluid_sel) for k in ["Therminol", "Dowtherm", "Mobiltherm", "Calflo", "Yağ", "Oil"])
-        else density_hot,
-    ),
+    "m_oil": to_kg_s(m_cold_raw, u_m_cold, density_cold)
+    if oil_on == "cold"
+    else to_kg_s(m_hot_raw, u_m_hot, density_hot),
     "m_cp": to_kg_s(m_cold_raw, u_m_cold, density_cold)
     if any(
         k in str(cold_fluid_sel)
@@ -1756,16 +1876,15 @@ current_data = {
     else None,
     "flue_gas_mu": mu_hot if any(k in str(hot_fluid_sel) for k in ["Egzoz", "Flue", "Gaz", "Gas", "Air"]) else None,
     "flue_gas_k": k_hot if any(k in str(hot_fluid_sel) for k in ["Egzoz", "Flue", "Gaz", "Gas", "Air"]) else None,
-    "oil_fluid_sel": cold_fluid_sel
-    if any(k in str(cold_fluid_sel) for k in ["Therminol", "Dowtherm", "Mobiltherm", "Calflo", "Yağ", "Oil"])
-    else (
-        hot_fluid_sel
-        if any(k in str(hot_fluid_sel) for k in ["Therminol", "Dowtherm", "Mobiltherm", "Calflo", "Yağ", "Oil"])
-        else None
-    ),
-    "orc_fluid_sel": cold_fluid_sel
-    if any(k in str(cold_fluid_sel) for k in ["Cyclopentane", "Pentane", "Butane", "R245fa", "R134a", "Toluene"])
-    else None,
+    "oil_fluid_sel": cold_fluid_sel if oil_on == "cold" else hot_fluid_sel if oil_on == "hot" else None,
+    "hot_props_typed": hot_typed,
+    "cold_props_typed": cold_typed,
+    "oil_cp": cp_hot if oil_on == "hot" else cp_cold,
+    "oil_rho": density_hot if oil_on == "hot" else density_cold,
+    "oil_mu": mu_hot if oil_on == "hot" else mu_cold,
+    "oil_k": k_hot if oil_on == "hot" else k_cold,
+    "flue_typed": any(typed is not None for typed in hot_typed[:1]),  # yalnız cp: yoğunluk ve viskozite ısıyı etkilemez
+    "orc_fluid_sel": cold_fluid_sel if orc_live_link.is_orc_fluid(cold_fluid_sel) else None,
     "P_evap_bar": st_shell_p_des,
     "P_cond_bar": 2.0 if is_acc else 1.5,
     "U_value": float(get_val("U_value", 500.0) or 500.0),
@@ -1777,23 +1896,38 @@ current_data = {
     "cold_mix_basis": st.session_state.get("cold_mix_basis", DEFAULT_STATE["cold_mix_basis"]),
 }
 
-# Hesap Birliği (Calculation Unity): Önceden çalıştırılmış detaylı hesaplama varsa UA parametrelerini aktar
+# Hesap Birliği (Calculation Unity): Önceden çalıştırılmış detaylı hesaplama varsa U ve alan ondan alınır
 if "calc_cache" in st.session_state and st.session_state["calc_cache"]:
     cc = st.session_state["calc_cache"]
     calc_u = cc.get("U_value") or cc.get("hx_data", {}).get("U")
     calc_a = cc.get("Area") or cc.get("hx_data", {}).get("A")
     if calc_u and calc_a and calc_u > 0 and calc_a > 0:
-        ua_val = (calc_u * calc_a) / 1000.0
-        if "Evaporatör" in calc_purpose or "Kaynatıcı" in calc_purpose:
-            current_data["UA_ph"] = max(10.0, ua_val)
-        elif "Süperheater" in calc_purpose or "Kızdırıcı" in calc_purpose:
-            current_data["UA_sh"] = max(5.0, ua_val)
-        else:
-            current_data["UA_ph"] = max(10.0, ua_val * 0.70)
-            current_data["UA_sh"] = max(5.0, ua_val * 0.30)
         current_data["U_value"] = calc_u
         current_data["Area"] = calc_a
         current_data["synced_from_calc"] = True
+
+orc_live_link.add_parts(st.session_state, current_data)
+live = orc_live_link.resolve(st.session_state, current_data)
+orc_live_link.fix_design(st.session_state, current_data)
+# Canlı sekmede elle girilen akışkan özellikleri ana hesapta da kullanılır
+live_flue = {k: live[f"flue_gas_{k}"] for k in ("cp", "rho", "mu") if live.get(f"flue_gas_{k}")}
+if live_flue and orc_live_link.is_flue(hot_fluid_sel):
+    cp_hot, density_hot, mu_hot = (
+        live_flue.get("cp", cp_hot),
+        live_flue.get("rho", density_hot),
+        live_flue.get("mu", mu_hot),
+    )
+    hot_data = {**hot_data, "is_coolprop": False, "is_iapws": False}
+live_oil = {k: live[f"oil_{k}"] for k in ("cp", "rho", "mu", "k") if live.get(f"oil_{k}")}
+if live_oil and oil_on == "cold":
+    cp_cold, density_cold = live_oil.get("cp", cp_cold), live_oil.get("rho", density_cold)
+    mu_cold, k_cold = live_oil.get("mu", mu_cold), live_oil.get("k", k_cold)
+elif live_oil and oil_on == "hot":
+    cp_hot, density_hot = live_oil.get("cp", cp_hot), live_oil.get("rho", density_hot)
+    mu_hot, k_hot = live_oil.get("mu", mu_hot), live_oil.get("k", k_hot)
+if live_flue or live_oil:
+    with tab_config:
+        st.info("🏭 Canlı sekmede elle girilen akışkan özellikleri hesapta bu sekmedekilerin yerine kullanılıyor.")
 
 with tab_geom:
     st.subheader("Isı Değiştirici Özellikleri")
@@ -2172,15 +2306,18 @@ with tab_orc:
             f"canlı P&ID'ye aktarılmıştır. Tab 2'de hesaplanan özel eşanjör U ve Alan değerlerinin P&ID'ye tam yansıması için "
             f"**'🚀 HESAPLA'** butonunu çalıştırabilirsiniz."
         )
-    import orc_3d_plant_component
-    import orc_schematic_component
-
-    if not getattr(sys, "frozen", False):
-        importlib.reload(orc_3d_plant_component)
-        importlib.reload(orc_schematic_component)
-    from orc_schematic_component import get_orc_schematic_html
-
-    _st_components.html(get_orc_schematic_html(current_data), height=890, scrolling=True)
+    st.caption(
+        "🔄 Bu sekmede yaptığınız değişiklikler ⚙️ Konfigürasyon sekmesindeki karşılıklarına yazılır ve ana hesap "
+        "otomatik olarak yeniden çalışır. Tesis, son HESAPLA'daki tasarım noktasına göre boyutlanmış sayılır; her "
+        "değişiklikte bütün hesaplar sonuçlar değişmeyene kadar döngüyle tekrarlanır."
+    )
+    unlinked = orc_live_link.unlinked(live, hot_fluid_sel, cold_fluid_sel)
+    if unlinked:
+        st.warning(
+            f"Bu sekmedeki {' ve '.join(unlinked)} değişiklikleri ana hesaba yansımıyor: konfigürasyon sekmesinde "
+            "sıcak tarafta egzoz gazı, soğuk tarafta kızgın yağ seçili olmalı."
+        )
+    orc_live_link.render_live(st.session_state, current_data)
 
 st.sidebar.download_button(
     label="💾 Mevcut Girdileri Kaydet (.json)",
@@ -2315,7 +2452,7 @@ if not hata_var:
         if cold_data.get("is_iapws"):
             cold_fluid_obj = Fluid(name=cold_data["name"], is_iapws=True, calc_temp_c=T_cold_in)
         elif cold_data["is_coolprop"]:
-            cold_fluid_obj = Fluid(name=cold_data["name"], is_coolprop=True, calc_temp_c=T_cold_in)
+            cold_fluid_obj = fluid_at(cold_fluid_sel, cold_data, T_cold_in, T_cold_in, (), None, None)
         else:
             cold_fluid_obj = build_manual_fluid(cold_data, cp_cold, density_cold, mu_cold, k_cold)
 
@@ -2350,7 +2487,7 @@ with c_act_info:
 with c_act_btn:
     run_calc = st.button("🚀 HESAPLA", use_container_width=True, type="primary", disabled=hata_var)
 
-if not hata_var and run_calc:
+if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY)):
     # --- Logging Setup for this Run ---
     log_stream = io.StringIO()
     handler = logging.StreamHandler(log_stream)
@@ -2441,32 +2578,24 @@ if not hata_var and run_calc:
                 holder = {"geo_res": geo_res}
 
                 def _rebuild(T_hot_mid, T_cold_mid, _m_hot, _m_cold):
-                    hot_data_mid = materialize_fluid_data(get_fluid_data(hot_fluid_sel), T_hot_mid)
-                    cold_data_mid = materialize_fluid_data(get_fluid_data(cold_fluid_sel), T_cold_mid)
-                    if hot_data_mid.get("is_iapws"):
-                        _hf = Fluid(name=hot_data_mid["name"], is_iapws=True, calc_temp_c=T_hot_mid)
-                    elif hot_data_mid["is_coolprop"]:
-                        _hf = Fluid(name=hot_data_mid["name"], is_coolprop=True, calc_temp_c=T_hot_mid)
-                    else:
-                        _hf = build_manual_fluid(
-                            hot_data_mid,
-                            hot_data_mid.get("cp", cp_hot),
-                            hot_data_mid.get("density", density_hot),
-                            hot_data_mid.get("mu", mu_hot),
-                            hot_data_mid.get("k_cond", k_hot),
-                        )
-                    if cold_data_mid.get("is_iapws"):
-                        _cf = Fluid(name=cold_data_mid["name"], is_iapws=True, calc_temp_c=T_cold_mid)
-                    elif cold_data_mid["is_coolprop"]:
-                        _cf = Fluid(name=cold_data_mid["name"], is_coolprop=True, calc_temp_c=T_cold_mid)
-                    else:
-                        _cf = build_manual_fluid(
-                            cold_data_mid,
-                            cold_data_mid.get("cp", cp_cold),
-                            cold_data_mid.get("density", density_cold),
-                            cold_data_mid.get("mu", mu_cold),
-                            cold_data_mid.get("k_cond", k_cold),
-                        )
+                    _hf = fluid_at(
+                        hot_fluid_sel,
+                        hot_data,
+                        T_hot_in,
+                        T_hot_mid,
+                        (cp_hot, density_hot, mu_hot, k_hot),
+                        current_data["hot_mix_data"],
+                        current_data["hot_mix_basis"],
+                    )
+                    _cf = fluid_at(
+                        cold_fluid_sel,
+                        cold_data,
+                        T_cold_in,
+                        T_cold_mid,
+                        (cp_cold, density_cold, mu_cold, k_cold),
+                        current_data["cold_mix_data"],
+                        current_data["cold_mix_basis"],
+                    )
                     _m_hot = to_kg_s(m_hot_raw, u_m_hot, _hf.density)
                     _m_cold = to_kg_s(m_cold_raw, u_m_cold, _cf.density)
                     _hx = FinTubeHeatExchanger(
@@ -2595,6 +2724,9 @@ if not hata_var and run_calc:
             "u_t_cold": u_t_cold,
         }
         st.session_state.calc_cache = calc_cache
+        st.session_state[orc_live_link.RECALC_KEY] = False
+        if run_calc:  # yeni bir tasarım hesabı: hesaplanan eşanjörün UA değeri ve tasarım noktası bu hesaptan alınır
+            orc_live_link.new_design(st.session_state, current_data, float(U_value * Area) / 1000.0)
     finally:
         root_logger.removeHandler(handler)
         handler.close()

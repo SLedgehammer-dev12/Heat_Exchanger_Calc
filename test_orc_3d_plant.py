@@ -1,5 +1,6 @@
 """Unit tests for the 3D Industrial Plant / Digital Twin Component."""
 
+import itertools
 import math
 import re
 import unittest
@@ -109,6 +110,15 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("accPipingGroup.visible = isAir", js)
         self.assertIn("waterPipingGroup.visible = !isAir", js)
 
+    def test_pipe_rack_stands_clear_of_boilers(self):
+        """Rack columns and beams must not run through a boiler or its platform (radius 4.8 m)."""
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        racks, boilers = (
+            [float(v) for v in re.search(rf"const {name} = \[(.*?)\]", js).group(1).split(",")]
+            for name in ("rackXPositions", "whruXCoords")
+        )
+        self.assertGreater(min(abs(r - b) for r in racks for b in boilers), 4.8 + 0.25)
+
     def test_condenser_camera_preset_and_toolbar(self):
         """Toolbar and camera presets must provide dedicated condenser focus."""
         html = orc_3d_plant_component.get_orc_3d_plant_container_html()
@@ -194,6 +204,9 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
         sh_to_turb = extract_pts("shToTurbWaypoints")
         turb_to_acc = extract_pts("turbToAccWaypoints")
+        # Düz soğutucunun buhar hattı ünitenin (x -23..7, z 25.6..38.4) üstünden geçmemeli
+        for (x1, _, z1), (x2, _, z2) in itertools.pairwise(extract_pts("turbToFlatAccWaypoints")):
+            self.assertTrue(min(x1, x2) - 0.65 > 7.0 or max(z1, z2) + 0.65 < 25.6)
         turb_to_water = extract_pts("turbToWaterCondWaypoints")
         cond_to_pump = extract_pts("condToPumpWaypoints")
 
@@ -242,6 +255,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
             "phToShVaporWaypoints",
             "shToTurbWaypoints",
             "turbToAccWaypoints",
+            "turbToFlatAccWaypoints",
             "turbToWaterCondWaypoints",
         ]
         for name in waypoint_names:
@@ -285,7 +299,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
         # 1. Verify dp_static_bar and dp_hx_bar are defined before dp_bar in recalculate() so updatePlant3D is always reached
         idx_dp_hx_def = html.find("const dp_hx_bar =")
-        idx_dp_bar_use = html.find("const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar;")
+        idx_dp_bar_use = html.find("const dp_bar = dp_pipes_sum_bar + max_dp + dp_hx_bar + dp_fit_bar;")
         idx_update_3d = html.find("window.updatePlant3D(plant3DTelemetry);")
         self.assertGreater(idx_dp_hx_def, 0)
         self.assertGreater(idx_dp_bar_use, idx_dp_hx_def)
@@ -326,6 +340,53 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("sky: 0x0b1220", js)
         self.assertIn("color: 0xb4c0cf", js)
         self.assertNotIn("color: 0xcbd5e1,\n      roughness: 0.80", js)
+
+    def test_3d_site_roads_and_personnel(self):
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        for call in ("buildSiteGround();", "buildWorkers();", "placeWalker(w);"):
+            self.assertIn(call, js)
+        # Personelin yürüdüğü her hat boyalı yaya yolunun ya da geçidin üstünde kalır
+        numbers = r"-?\d+(?:\.\d+)?"
+
+        def block(name, end):
+            return js.split(f"const {name} = [", 1)[1].split(end, 1)[0]
+
+        rects = [
+            [float(v) for v in re.findall(numbers, row)]
+            for row in re.findall(r"\[([^\[\]]+)\]", block("SITE_WALKWAYS", "];"))
+        ]
+        crossings = [float(v) for v in re.findall(numbers, block("SITE_CROSSINGS", "]"))]
+        rects += [[x - 1.5, 1.7, x + 1.5, 8.0] for x in crossings]
+        rounds = [
+            [tuple(float(v) for v in p.split(",")) for p in re.findall(r"\[([^\[\]]+)\]", line)]
+            for line in block("WORKER_ROUNDS", "];").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(rounds), 4)
+        for path in rounds:
+            for (x0, z0), (x1, z1) in zip(path, path[1:], strict=False):
+                for i in range(101):
+                    x, z = x0 + (x1 - x0) * i / 100, z0 + (z1 - z0) * i / 100
+                    self.assertTrue(any(a <= x <= c and b <= z <= d for a, b, c, d in rects), (x, z))
+
+    def test_3d_compressor_halls_and_grid_connection(self):
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        for call in ("buildCompressorUnits();", "buildSubstation();", "showHalls3D();", "layWalkerRounds();"):
+            self.assertIn(call, js)
+        places = [float(v) for v in re.search(r"const whruXCoords = \[(.*?)\]", js).group(1).split(",")]
+        pitch = float(re.search(r"const UNIT_PITCH = (\d+)", js).group(1))
+        hall = re.search(r"HALL = \{ x: ([\d.]+), z0: (-?\d+), z1: (-?\d+)", js)
+        half, north, south = (float(v) for v in hall.groups())
+        # Her kazanın arkasında bir bina: aralık sabit, binalar arasında en az 5 m boşluk kalır
+        self.assertEqual({b - a for a, b in zip(places, places[1:], strict=False)}, {pitch})
+        self.assertGreaterEqual(pitch - 2 * half, 5)
+        # Binalar kuzey yolu ile boru köprüsünün arasında durur; şalt sahası son binaya değmez
+        self.assertGreater(north, -63)
+        self.assertLess(south, -26)
+        x0, z0, x1, _ = (float(v) for v in re.search(r"const SUBSTATION = \[(.*?)\]", js).group(1).split(","))
+        self.assertGreater(x0, places[-1] + half)
+        self.assertGreater(z0, -63)
+        self.assertLess(x1, 56)
 
 
 if __name__ == "__main__":

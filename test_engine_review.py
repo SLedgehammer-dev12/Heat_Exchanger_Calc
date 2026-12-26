@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from fluids_db import get_fluid_data, get_mixture_fluid_data, materialize_fluid_data
+from fluids_db import OIL_LABELS, get_fluid_data, get_mixture_fluid_data, materialize_fluid_data
 from heat_exchanger import (
     FinTubeHeatExchanger,
     Fluid,
@@ -82,6 +82,38 @@ def test_thermal_oil_uses_reference_viscosity_and_density(oil, temp_c, mu_mpas, 
 def test_oil_without_viscosity_data_says_so():
     data = materialize_fluid_data(get_fluid_data("Kunlun L-QB300"), 200.0)
     assert any("viskozite temsili" in w for w in data["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("oil", "temp_c", "density", "cp", "mu_mpas"),
+    [
+        ("Dowtherm G", 255.0, 864.8, 2367, 0.39),
+        ("Dowtherm T", 171.1, 769.2, 2413, 1.00),  # satırlar arası; İngiliz birimli tablodaki 340 °F satırı
+        ("Marlotherm LH", 250.0, 813.0, 2385, 0.30),
+        ("Marlotherm SH", 250.0, 882.0, 2405, 0.542),
+        ("Syltherm HF", 180.0, 710.0, 2076, 0.35),
+        ("Maxtop MTFD 320", 200.0, 913.0, 2310, 0.73),
+        ("HP Hytherm S", 200.0, 758.0, 2654, 1.15),
+        ("Calflo AF", 260.0, 715.0, 2690, 0.65),
+    ],
+)
+def test_oil_matches_its_datasheet(oil, temp_c, density, cp, mu_mpas):
+    data = materialize_fluid_data(get_fluid_data(oil), temp_c)
+    assert data["density"] == pytest.approx(density, rel=0.005)
+    assert data["cp"] == pytest.approx(cp, rel=0.005)
+    assert data["mu"] * 1000 == pytest.approx(mu_mpas, rel=0.03)
+
+
+def test_oil_database_is_complete_and_physical():
+    for name, label in OIL_LABELS.items():
+        oil = get_fluid_data(label)
+        assert oil["data_grade"] in ("manufacturer", "partial", "screening"), name
+        table = oil["property_table"] or []
+        for a, b in zip(table, table[1:], strict=False):
+            assert a[0] < b[0] and a[1] > b[1] and a[2] < b[2] and a[4] > b[4], (name, b)
+            assert a[3] is None or a[3] >= b[3], (name, b)
+        warned = materialize_fluid_data(oil, 200.0)["warnings"]
+        assert bool(warned) == (oil["data_grade"] != "manufacturer"), name
 
 
 @pytest.mark.parametrize(("pressure", "ok"), [(10e5, True), (150e5, False)])
@@ -289,3 +321,24 @@ def test_fin_contact_resistance_acts_on_the_tube_surface():
 def test_oils_follow_the_manufacturer_table(oil, T, rho, cp, k, mu):
     data = materialize_fluid_data(get_fluid_data(oil), T)
     assert [data["density"], data["cp"], data["k_cond"], data["mu"]] == pytest.approx([rho, cp, k, mu], rel=0.02)
+
+
+@pytest.mark.parametrize(
+    "flow, kind", [("counter", "double_pipe"), ("parallel", "double_pipe"), ("cross_unmixed", "finned_tube")]
+)
+def test_solvers_report_lmtd_and_f(flow, kind):
+    hx, args = _hx(1.0, flow, kind, cr=0.8)
+    for res in hx.run_solvers(*args):
+        if flow == "cross_unmixed":
+            assert 0.8 < res["F"] < 1.0
+        else:
+            assert res["F"] == pytest.approx(1.0, abs=1e-3)
+        perf = hx.calculate_actual_performance(*args, res["T_hot_out [C]"], res["T_cold_out [C]"])
+        assert res["LMTD"] == pytest.approx(perf["LMTD"])
+
+
+def test_ntu_solver_omits_lmtd_when_terminal_difference_vanishes():
+    hx, args = _hx(1000.0, "counter", "double_pipe", cr=0.5)
+    result = hx.run_solvers(*args)[0]
+    assert result["epsilon"] == pytest.approx(1.0)
+    assert "LMTD" not in result and "F" not in result
