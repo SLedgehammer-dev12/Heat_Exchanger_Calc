@@ -337,6 +337,32 @@ def test_kettle_dome_ratio_sets_the_vapour_velocity_and_not_the_balance():
     assert small["w"] == big["w"] == tight["w"]
 
 
+def test_fouling_lowers_the_power_and_design_fouling_keeps_it():
+    r = run_page(
+        """
+        selectEquipment = () => {};
+        const power = (set) => {
+          const s = { ...state, ...set };
+          return netPowerKw(solvePlant(s, solveDesignPoint()));
+        };
+        const steam = (set) => solvePlant({ ...state, ...set }, solveDesignPoint()).t_cp_sup;
+        console.log(JSON.stringify({
+          steam: [steam({}), steam({ sh_shell_fouling: 0.0008 })],
+          base: power({}), sh: power({ sh_shell_fouling: 0.0008 }), ph: power({ ph_shell_fouling: 0.0008 }),
+          ph_mid: power({ ph_shell_fouling: 0.0004 }), clean: power({ ua_basis: 'clean' }),
+          cleaned: power({ ua_basis: 'clean', sh_shell_fouling: 0, sh_tube_fouling: 0, ph_shell_fouling: 0, ph_tube_fouling: 0 }),
+          ua: power({ ph_shell_fouling: 0.0008, ph_U_design: 0 }), share: foulingExtra({ ...state, ph_shell_fouling: 0.0008 }, 'ph')
+        }));
+        """
+    )
+    assert r["share"] == pytest.approx(350 * 0.0006)
+    assert r["ph"] < r["ph_mid"] < r["base"] and r["clean"] < r["base"]
+    # Kirli kızdırıcı buharı daha az kızdırır; ısı evaporatöre kaldığı için güç biraz artabilir
+    assert r["steam"][1] < r["steam"][0] - 1 and r["sh"] == pytest.approx(r["base"], rel=0.02)
+    # Başlangıç kirliliği UA'nın içindeyken ve temiz eşanjör temizken sonuç girilen UA'nın sonucudur
+    assert r["cleaned"] == pytest.approx(r["base"]) and r["ua"] == pytest.approx(r["base"])
+
+
 def materialize_oil_cst(oil, temp_c):
     data = materialize_fluid_data(get_fluid_data(oil), temp_c)
     return data["mu"] / data["density"] * 1e6

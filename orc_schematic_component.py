@@ -1611,6 +1611,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       ph_shell_fouling: 0.0002,
       ph_tube_fouling: 0.0001,
       glide_c: 0.0,
+      ua_basis: 'design', // 'design': entered UA holds the design fouling, 'clean': it holds none
+      sh_U_design: 150.0, // W/m2K, assumed until the exchanger data sheets are entered
+      ph_U_design: 350.0,
 
       // ORC Power Cycle & Working Fluid
       orc_fluid_sel: 'Cyclopentane',
@@ -2211,6 +2214,28 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       }
     }
 
+    function setUaBasis(val) {
+      state.ua_basis = val;
+      recalculate();
+      selectEquipment(state.selected_eq);
+    }
+
+    // What the entered UA stands for, and what the fouling does to it
+    const foulingControls = (hx) => `
+        <div class="param-group">
+          <div class="param-title"><span>Girilen UA Değeri</span></div>
+          <select class="param-select" aria-label="Girilen UA değeri" onchange="setUaBasis(this.value)">
+            <option value="design" ${state.ua_basis === 'design' ? 'selected' : ''}>Tasarım kirliliği dahil</option>
+            <option value="clean" ${state.ua_basis === 'clean' ? 'selected' : ''}>Temiz eşanjör</option>
+          </select>
+        </div>
+        ${makeParamControl(`${hx}_U_design`, 'Tasarım Isı Geçiş Katsayısı (U)', 20, 1500, 10, state[`${hx}_U_design`], 'W/m²K')}
+        <p class="oil-note" id="${hx}_fouling_note" style="margin-bottom:8px;">${foulingNote(hx)}</p>`;
+    const foulingNote = (hx) => {
+      const change = (1.0 / (1.0 + foulingExtra(state, hx)) - 1.0) * 100.0;
+      return `Kirlilik ısı geçişini ${Math.abs(change) < 0.05 ? 'şu an değiştirmiyor' : `şu an %${Math.abs(change).toFixed(1)} ${change < 0 ? 'düşürüyor' : 'artırıyor'}`} ve güce yansıyor. ${state.ua_basis === 'clean' ? 'Girilen UA temiz eşanjör değeri kabul edildi.' : `Girilen UA'nın içinde ${DESIGN_FOULING} m²K/W toplam tasarım kirliliği olduğu kabul edildi.`} U için ${hx === 'sh' ? 150 : 350} W/m²K başlangıç varsayımıdır, veri sayfasındaki değeri girin.`;
+    };
+
     // Change Preheater/Evaporator TEMA Type
     function setStTemaType(val) {
       state.st_tema_type = val;
@@ -2439,6 +2464,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return 1.0 / (film.oil / (Math.pow(r(oilRatio), film.oilExp) * oilFilm) + (1.0 - film.oil) / Math.pow(r(otherRatio), film.otherExp));
     }
 
+    const DESIGN_FOULING = 0.0003; // m2K/W, both sides together: 0.0002 shell + 0.0001 tube
+    // Extra resistance against the entered UA, as a share of its own resistance: U x (fouling now - fouling inside UA).
+    // shortcut: tube inside and outside areas are taken as equal, use the area ratio once tube sizes are entered
+    const foulingExtra = (s, hx) =>
+      s[`${hx}_U_design`] * (s[`${hx}_shell_fouling`] + s[`${hx}_tube_fouling`] - (s.ua_basis === 'clean' ? 0.0 : DESIGN_FOULING));
+
     let designState = null; // plant values at the design point
     const MAX_PASSES = 1000;
     const OIL_PUMP_INLET_BAR = 4.0; // assumed: expansion tank pressure at the pump inlet, only for the pressures shown
@@ -2544,7 +2575,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ? (1.0 - Math.exp(-ntu * (1.0 - cr))) / (1.0 - cr * Math.exp(-ntu * (1.0 - cr)))
           : ntu / (1.0 + ntu);
         const scaleUa = (name, m_vap, oil) => design
-          ? uaRatio(UA_FILMS[name], m_active / design.m_active, m_vap / design.m_vap, oilFilmRatio(oil, oil_ref[name], UA_FILMS[name].oilExp)) : 1.0;
+          ? 1.0 / (1.0 / uaRatio(UA_FILMS[name], m_active / design.m_active, m_vap / design.m_vap, oilFilmRatio(oil, oil_ref[name], UA_FILMS[name].oilExp))
+            + foulingExtra(s, name === 'sh' ? 'sh' : 'ph')) : 1.0;
         const solveOrcExchangers = (m_vap) => {
           const c_cp_v = m_vap * cp_cp_vap;
           const c_min_sh = Math.min(c_oil_sh, c_cp_v);
@@ -2734,7 +2766,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // Names of inputs that have no slider in this tab; the sliders add their own when they are drawn.
     // An input further up explains the change better, so it is named first
     const inputInfo = {
-      n_boilers: { label: 'Kazan sayısı' }, condenser_type: { label: 'Kondenser tipi' }, orc_fluid_sel: { label: 'ORC akışkanı' },
+      n_boilers: { label: 'Kazan sayısı' }, ua_basis: { label: 'UA değerinin anlamı' }, condenser_type: { label: 'Kondenser tipi' }, orc_fluid_sel: { label: 'ORC akışkanı' },
       oil_fluid_sel: { label: 'Yağ tipi' }, flue_gas_mix: { label: 'Baca gazı bileşimi' }, whru_solver_method: { label: 'Çözüm yöntemi' },
       whru_flow_type: { label: 'Akış tipi' }, is_manual_t_sh_in: { label: 'Kızdırıcı giriş modu' },
       m_oil: { label: 'Yağ debisi', unit: 'kg/s' }, m_cp: { label: 'ORC debisi', unit: 'kg/s' }, T_air_in: { label: 'Hava sıcaklığı', unit: '°C' },
@@ -2898,6 +2930,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
       // Oil degradation limit: hottest boiler outlet against the fluid's maximum bulk temperature
       const t_oil_limit = (THERMAL_OILS[state.oil_fluid_sel] || {}).t_max;
+      ['sh', 'ph'].forEach(hx => {
+        const note = document.getElementById(`${hx}_fouling_note`);
+        if (note) note.textContent = foulingNote(hx);
+      });
       const oilTempEl = document.getElementById('badge_oil_temp');
       if (oilTempEl) {
         const over = t_oil_limit !== undefined && t_oil_max > t_oil_limit;
@@ -3874,6 +3910,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('sh_tube_p_des', 'Boru Tasarım Basıncı (P_des,tube)', 5, 30, 0.5, state.sh_tube_p_des, 'bar')}
           ${makeParamControl('sh_shell_fouling', 'Gövde Kirlilik Direnci (R_f,shell)', 0.0001, 0.0008, 0.00005, state.sh_shell_fouling, 'm²K/W')}
           ${makeParamControl('sh_tube_fouling', 'Boru Kirlilik Direnci (R_f,tube)', 0.00005, 0.0005, 0.00005, state.sh_tube_fouling, 'm²K/W')}
+          ${foulingControls('sh')}
         `;
         c.innerHTML = modeHtml + tempControls + temaHtml;
       } else if (eq === 'preheater') {
@@ -3916,6 +3953,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           ${makeParamControl('st_pinch_min_target', 'Hedef Min. Pinch Payı ΔT', 2.0, 30.0, 0.5, state.st_pinch_min_target, 'Δ°C')}
           ${makeParamControl('ph_shell_fouling', 'Gövde Kirlilik Rf (Therminol 66)', 0.0001, 0.0008, 0.00005, state.ph_shell_fouling, 'm²K/W')}
           ${makeParamControl('ph_tube_fouling', 'Boru Kirlilik Rf (Siklopentan)', 0.00005, 0.0005, 0.00005, state.ph_tube_fouling, 'm²K/W')}
+          ${foulingControls('ph')}
           ${makeParamControl('glide_c', 'Zeotropik Sıcaklık Kayması (Glide)', 0.0, 50.0, 0.5, state.glide_c, 'Δ°C')}
         `;
 
