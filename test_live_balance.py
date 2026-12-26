@@ -47,7 +47,7 @@ console.log(JSON.stringify(run));
 def run_page(runner):
     scripts = re.findall(r"<script>(.*?)</script>", get_orc_schematic_html(), re.S)
     page = next(s for s in scripts if "function solvePlant" in s)
-    done = subprocess.run([NODE, "-"], input=HARNESS + page + runner, capture_output=True, text=True, timeout=60)
+    done = subprocess.run([NODE, "-"], input=HARNESS + page + runner, capture_output=True, encoding="utf-8", timeout=60)
     assert done.returncode == 0, done.stderr[-2000:]
     return json.loads(done.stdout)
 
