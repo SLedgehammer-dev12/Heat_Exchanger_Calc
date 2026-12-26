@@ -335,3 +335,30 @@ def test_listed_oil_fields_are_read_only_and_custom_oil_starts_from_them():
     assert "readonly" not in custom and "onParamInput('oil_cp'" in custom
     assert start == shown
     assert restored[0] == [] and restored[1] < 3000
+
+
+def test_clicked_oil_line_shows_the_live_oil_in_it():
+    before, after, tables = run_page(
+        """
+        const all = () => Object.fromEntries(Object.entries(PIPE_OILS).map(([eq, xs]) => [eq, xs.map(([l, , side]) => lineOil(l, side))]));
+        recalculate();
+        const before = all();
+        const tables = Object.keys(PIPE_OILS).map(oilLineTable);
+        state.bypass_ratio = 0.3;
+        recalculate();
+        console.log(JSON.stringify([before, all(), tables]));
+        """
+    )
+    for streams in (before, after):
+        for oils in streams.values():
+            for o in oils:
+                table = materialize_fluid_data(get_fluid_data("Therminol 66"), o["t"])
+                assert [o["rho"], o["cp"]] == pytest.approx([table["density"], table["cp"]], rel=0.01)
+    assert after["pipe_supply"][0]["t"] != pytest.approx(before["pipe_supply"][0]["t"], abs=0.1)
+    # Debi vanada ayrılır; basınç pompa çıkışından girişine doğru düşer
+    assert after["pipe_bypass"][0]["m"] == pytest.approx(0.3 * 32)
+    assert after["pipe_supply"][1]["m"] == pytest.approx(0.7 * 32)
+    path = [("pipe_boiler_inlet", 0), ("pipe_supply", 0), ("pipe_supply", 1), ("pipe_oil_mid", 0), ("pipe_return", 0)]
+    bars = [before[eq][i]["bar"] for eq, i in path] + [before["pipe_return"][1]["bar"]]
+    assert bars == sorted(bars, reverse=True)
+    assert all("NaN" not in t and "undefined" not in t and "Özgül ısı" in t for t in tables)

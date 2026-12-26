@@ -403,6 +403,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     .oil-table th:first-child { text-align: left; }
     .oil-table thead th { color: #475569; }
     .oil-table tfoot th, .oil-table tfoot td { font-weight: 700; border-bottom: none; }
+    #hud_3d_content .oil-table, #hud_3d_content .oil-table caption, #hud_3d_content .oil-table thead th { color: inherit; }
     .oil-note { margin: 6px 0 0 0; font-size: 11px; color: #475569; line-height: 1.4; }
     .flow-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 8px 0; font-size: 12px; color: #475569; }
     .flow-bar button { font: inherit; font-weight: 600; padding: 2px 10px; border: 1px solid #94a3b8; border-radius: 12px; background: #ffffff; color: #0f172a; cursor: pointer; }
@@ -1070,8 +1071,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         <path id="pipe_bypass_flow" data-line="bypass" d="M 720 160 L 720 460 L 820 460" stroke="#ffffff" stroke-width="1.8" class="pipe-line pipe-flow pipe-clickable pipe-byp" onclick="selectEquipment('pipe_bypass')"/>
 
         <!-- 6. Series Intermediate Oil Line: Superheater Bottom Shell Outlet -> Preheater U-Tube Inlet -->
-        <path id="pipe_oil_mid" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ea580c" stroke-width="5" class="pipe-line"/>
-        <path id="pipe_oil_mid_flow" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow"/>
+        <path id="pipe_oil_mid" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ea580c" stroke-width="5" class="pipe-line pipe-clickable pipe-mid" onclick="selectEquipment('pipe_oil_mid')"/>
+        <path id="pipe_oil_mid_flow" data-line="oil_mid" d="M 980 185 L 980 280" stroke="#ffffff" stroke-width="2" class="pipe-line pipe-flow pipe-clickable pipe-mid" onclick="selectEquipment('pipe_oil_mid')"/>
 
         <!-- 7. Oil Return from Preheater to Mixer -->
         <path id="pipe_oil_ret" data-line="oil_ret" d="M 860 350 L 820 350 L 820 460" stroke="#ca8a04" stroke-width="5" class="pipe-line pipe-clickable pipe-ret" onclick="selectEquipment('pipe_return')" title="Kızgın Yağ Dönüş / Emiş Hattı (Tıkla & Düzenle)"/>
@@ -1808,7 +1809,53 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       `;
     }
 
+    // Oil streams in each pipe panel: [line, column title, pump side for a line whose pressure depends on it]
+    const PIPE_OILS = {
+      pipe_supply: [['oil_sup', 'Kazan çıkışı'], ['oil_sh_in', 'Kızdırıcı girişi']],
+      pipe_boiler_inlet: [['oil_mixed', 'Pompa çıkışı', 'out']],
+      pipe_bypass: [['bypass', 'By-pass']],
+      pipe_return: [['oil_ret', 'Evaporatör çıkışı'], ['oil_mixed', 'Pompa girişi', 'in']],
+      pipe_oil_mid: [['oil_mid', 'Kızdırıcı çıkışı']]
+    };
+
+    // The oil flowing in one line right now
+    function lineOil(line, pumpSide) {
+      const res = window.latestCalcResult;
+      const m = { oil_sup: state.m_oil, oil_mixed: state.m_oil, bypass: res.valve.m_bypass_kg_s }[line] ?? res.valve.m_active_kg_s;
+      return { ...oilProps(res.lines[line]), m, bar: pumpSide ? res.pump_oil_bar[pumpSide] : res.lines_bar[line] };
+    }
+
+    function oilLineTable(eq) {
+      if (!window.latestCalcResult || !PIPE_OILS[eq]) return '';
+      const oils = PIPE_OILS[eq].map(([line, , side]) => lineOil(line, side));
+      const row = (name, get) => `<tr><th scope="row">${name}</th>${oils.map(o => `<td>${get(o)}</td>`).join('')}</tr>`;
+      return `
+        <table class="oil-table">
+          <caption>Bu hattaki yağ, canlı (${state.oil_fluid_sel})</caption>
+          <thead><tr><th scope="col"></th>${PIPE_OILS[eq].map(x => `<th scope="col">${x[1]}</th>`).join('')}</tr></thead>
+          <tbody>
+            ${row('Sıcaklık, °C', o => o.t.toFixed(1))}
+            ${row('Basınç, bar', o => o.bar.toFixed(2))}
+            ${row('Debi, kg/s', o => o.m.toFixed(1))}
+            ${row('Yoğunluk, kg/m³', o => o.rho.toFixed(0))}
+            ${row('Özgül ısı, J/kgK', o => o.cp.toFixed(0))}
+            ${row('Viskozite, mPa·s', o => (o.mu * 1000).toFixed(2))}
+            ${row('Kinematik viskozite, cSt', o => (o.mu / o.rho * 1e6).toFixed(2))}
+            ${row('Isıl iletkenlik, W/mK', o => o.k.toFixed(4))}
+          </tbody>
+        </table>`;
+    }
+
+    // Where and at what temperature the locked oil fields are read
+    function oilLiveNote() {
+      const t = window.latestCalcResult ? window.latestCalcResult.operating_point.T_oil_return_C : 250.0;
+      return OIL_TABLES[state.oil_fluid_sel] ? `🔒 Canlı değerler: pompa girişindeki yağ, ${t.toFixed(1)} °C` : '';
+    }
+
     function refreshOilFields() {
+      const table = document.getElementById('oil_line_live'), note = document.getElementById('oil_live_note');
+      if (table) table.innerHTML = oilLineTable(state.selected_eq);
+      if (note) note.textContent = oilLiveNote();
       Object.entries(shownOil()).forEach(([k, v]) => ['num_oil_', 'rng_oil_'].forEach(id => {
         const field = document.getElementById(id + k);
         if (field && field !== document.activeElement) field.value = v;
@@ -3017,9 +3064,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         },
         // Pressures shown on the line badges, for the pipe tooltips
         lines_bar: {
-          oil_sup: Number(p_oil_sup_bar), oil_mid: Number(p_oil_mid_bar), oil_ret: Number(p_oil_ret_bar),
+          oil_sup: Number(p_oil_sup_bar), oil_sh_in: p_ret + dp_hx_bar, bypass: p_ret + dp_hx_bar, oil_mid: Number(p_oil_mid_bar), oil_ret: Number(p_oil_ret_bar),
           cp_vap: p_evap, cp_sup: p_evap, cp_exh: p_cond_actual, cp_cond: p_cond_actual, cp_liq: p_evap
         },
+        pump_oil_bar: { in: OIL_PUMP_INLET_BAR, out: OIL_PUMP_INLET_BAR + dp_bar },
         fluids: { oil: oilName, orc: orcName, coolant: isAirCond ? 'Hava' : 'Su' },
         orc: { W_net_kW: w_net_kw, fluid: state.orc_fluid_sel, eta_cycle: (q_orc_total > 0 ? (w_net_kw / (q_orc_total / 1000.0)) : 0.0) }
       };
@@ -3084,6 +3132,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Kazan Pinch Farkı (ΔT_pinch):', val: pinchStatus, color: pinchSafe ? '#16a34a' : '#dc2626' },
           { label: 'Hidrolik Direnç (ΔP):', val: `${dp_b.toFixed(2)} bar`, color: '#475569' }
         ];
+      } else if (eq === 'pipe_oil_mid') {
+        hud.innerHTML = ''; // no pipe size of its own, so no friction figures
+        return;
       } else if (eq.startsWith('pipe_')) {
         let pKey = eq.replace('pipe_', '');
         if (pKey === 'return') pKey = 'return_line';
@@ -3451,6 +3502,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         document.querySelectorAll('.pipe-byp').forEach(el => el.classList.add('active'));
       } else if (eq === 'pipe_return') {
         document.querySelectorAll('.pipe-ret').forEach(el => el.classList.add('active'));
+      } else if (eq === 'pipe_oil_mid') {
+        document.querySelectorAll('.pipe-mid').forEach(el => el.classList.add('active'));
       }
 
       const title = document.getElementById('insp_title');
@@ -3604,6 +3657,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               <button class="btn-balance-action" onclick="autoBalanceBoilerFlows()">⚖️ Otomatik Dengele (%${(100/state.n_boilers).toFixed(0)} Eşit Paylaştır)</button>
             </div>
           ` : ''}
+          <p class="oil-note" id="oil_live_note" style="margin-bottom:6px;">${oilLiveNote()}</p>
           ${oilField('cp', 'Kızgın Yağ Özgül Isı (Cp,oil)', 1500, 3000, 10, 'J/kgK')}
           ${oilField('rho', 'Kızgın Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, 'kg/m³')}
         `;
@@ -3623,11 +3677,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       } else if (eq.startsWith('pipe_')) {
         let pKey = eq.replace('pipe_', '');
         if (pKey === 'return') pKey = 'return_line';
-        if (!state.pipes || !state.pipes[pKey]) pKey = 'supply';
+        const isMid = pKey === 'oil_mid';
+        if (!isMid && (!state.pipes || !state.pipes[pKey])) pKey = 'supply';
 
         const pData = state.pipes[pKey];
-        title.innerHTML = `🔄 ${pData.name}`;
-        desc.innerText = `Darcy-Weisbach ve Swamee-Jain formülleriyle hat sürtünmesi ve basınç kaybı hesabı.`;
+        title.innerHTML = isMid ? '🔄 Kızdırıcı ile Evaporatör Arası Yağ Hattı' : `🔄 ${pData.name}`;
+        desc.innerText = isMid ? 'Bu kısa hattın boru kaybı ayrı hesaplanmaz, eşanjör kaybının içindedir.'
+          : 'Darcy-Weisbach ve Swamee-Jain formülleriyle hat sürtünmesi ve basınç kaybı hesabı.';
 
         let tabsHtml = `
           <div class="pipe-tab-group">
@@ -3635,7 +3691,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
             <button class="pipe-tab-btn ${pKey === 'boiler_inlet' ? 'active' : ''}" onclick="selectEquipment('pipe_boiler_inlet')">📥 Kazan Giriş</button>
             <button class="pipe-tab-btn ${pKey === 'bypass' ? 'active' : ''}" onclick="selectEquipment('pipe_bypass')">🔀 By-Pass</button>
             <button class="pipe-tab-btn ${pKey === 'return_line' ? 'active' : ''}" onclick="selectEquipment('pipe_return')">📤 Soğuk Dönüş</button>
+            <button class="pipe-tab-btn ${isMid ? 'active' : ''}" onclick="selectEquipment('pipe_oil_mid')">♨️ Eşanjör Arası</button>
           </div>
+          <div id="oil_line_live">${oilLineTable(eq)}</div>
         `;
 
         const dnOptions = [
@@ -3647,7 +3705,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { val: 'Custom', label: 'Özel / Manuel' }
         ];
 
-        let selectDnHtml = `
+        let selectDnHtml = isMid ? '' : `
           <div class="param-group">
             <div class="param-title"><span>Boru Nominal Çapı (DN)</span></div>
             <select class="param-select" onchange="onPipeDnSelect('${pKey}', this.value)">
@@ -3656,7 +3714,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           </div>
         `;
 
-        let controlsHtml = tabsHtml + selectDnHtml +
+        let controlsHtml = isMid ? tabsHtml : tabsHtml + selectDnHtml +
           makeParamControl(`pipe_${pKey}_di_mm`, 'Boru İç Çapı (Di)', 40, 300, 1, pData.di_mm, 'mm') +
           makeParamControl(`pipe_${pKey}_length_m`, 'Eşdeğer Hat Uzunluğu (Leq)', 2, 250, 1, pData.length_m, 'm') +
           makeParamControl(`pipe_${pKey}_roughness_mm`, 'Boru Yüzey Pürüzlülüğü (ε)', 0.01, 0.20, 0.005, pData.roughness_mm, 'mm') +
@@ -3868,12 +3926,13 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
               ${oilOptions.map(opt => `<option value="${opt.val}" ${state.oil_fluid_sel === opt.val ? 'selected' : ''}>${opt.label}</option>`).join('')}
             </select>
           </div>
+          <p class="oil-note" id="oil_live_note" style="margin-bottom:6px;">${oilLiveNote()}</p>
           ${oilField('rho', 'Yağ Yoğunluğu (ρ_oil)', 700, 1100, 5, 'kg/m³')}
           ${oilField('cp', 'Özgül Isı (Cp,oil)', 1500, 3000, 10, 'J/kgK')}
           ${oilField('mu', 'Dinamik Viskozite (μ_oil)', 0.0002, 0.0100, 0.0001, 'Pa.s')}
           ${oilField('k', 'Isıl İletkenlik (k_oil)', 0.08, 0.20, 0.005, 'W/mK')}
           <p class="oil-note">${OIL_TABLES[state.oil_fluid_sel]
-            ? 'Bu alanlar pompa girişindeki değeri gösterir, her hatta sıcaklığa göre yağın tablosundan yeniden hesaplanır ve elle değiştirilemez. Kendi değerlerinizi girmek için listeden Özel Yağ seçin.'
+            ? 'Değerler her hatta sıcaklığa göre yağın tablosundan hesaplanır ve elle değiştirilemez. Bir hattın değerlerini görmek için o hatta tıklayın. Kendi değerlerinizi girmek için listeden Özel Yağ seçin.'
             : 'Bu yağın sıcaklık tablosu yok: yoğunluk, viskozite ve ısıl iletkenlik bütün hatlarda sabit alınır.'}</p>
           <p class="oil-note">${oilSource(state.oil_fluid_sel)}</p>
         `;

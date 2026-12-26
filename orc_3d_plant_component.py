@@ -143,6 +143,8 @@ def get_orc_3d_plant_js() -> str:
     coolant: { fluid: "coolant", flow: "coolant_water", name: "Soğutucu akışkan, giriş" },
     coolant_out: { fluid: "coolant", flow: "coolant_water", name: "Soğutucu akışkan, çıkış" }
   };
+  // Panel that a clicked 3D oil pipe opens
+  const OIL_LINE_PANEL = { oil_sup: "pipe_supply", oil_sh_in: "pipe_supply", oil_mid: "pipe_oil_mid", oil_ret: "pipe_return", oil_mixed: "pipe_boiler_inlet", bypass: "pipe_bypass" };
   const FLUIDS = ["oil", "vapour", "liquid", "coolant"];
   let flowOff = new Set(); // fluids the user switched off
 
@@ -218,8 +220,10 @@ def get_orc_3d_plant_js() -> str:
     const res = window.latestCalcResult || {}, info = FLOW_LINES[line];
     const part = (v, digits, unit) => Number.isFinite(v) ? [`${v.toFixed(digits)} ${unit}`] : [];
     const values = [...part(massFlows()[info.flow], 1, "kg/s"), ...part((res.lines || {})[line], 1, "°C"), ...part((res.lines_bar || {})[line], 1, "bar")];
+    const oil = info.fluid === "oil" && res.lines ? lineOil(line) : {};
+    const props = [...part(oil.rho, 0, "kg/m³"), ...part(oil.cp, 0, "J/kgK"), ...part(oil.mu * 1000, 2, "mPa·s"), ...part(oil.k, 3, "W/mK")];
     const fluidName = (res.fluids || {})[info.fluid === "vapour" || info.fluid === "liquid" ? "orc" : info.fluid];
-    tip.textContent = [info.name + (fluidName ? ` (${fluidName})` : ""), values.join(" · ")].filter(Boolean).join(String.fromCharCode(10));
+    tip.textContent = [info.name + (fluidName ? ` (${fluidName})` : ""), values.join(" · "), props.join(" · ")].filter(Boolean).join(String.fromCharCode(10));
     tip.style.display = "block";
     tip.style.left = `${Math.max(4, Math.min(x + 14, window.innerWidth - tip.offsetWidth - 6))}px`;
     tip.style.top = `${Math.max(4, y - tip.offsetHeight - 10)}px`;
@@ -2168,6 +2172,7 @@ def get_orc_3d_plant_js() -> str:
       const line = obj.material.userData.line;
       if (line) {
         window.focusFluid(FLOW_LINES[line].fluid);
+        if (OIL_LINE_PANEL[line]) selectEquipment(OIL_LINE_PANEL[line]);
         showFlowTip(line, event.clientX, event.clientY);
         return;
       }
@@ -2184,6 +2189,11 @@ def get_orc_3d_plant_js() -> str:
   window.sync3DSelectedEquipment = function(eqId) {
     if (!is3DInitialized || !interactiveObjects.length) return;
     const canon = String(eqId || "").replace(/^node_/, "");
+    if (PIPE_OILS[canon]) {
+      window.selected3DObject = { userData: { type: "oil_line", id: canon, name: "Kızgın Yağ Hattı" } };
+      show3DTelemetryHUD(window.selected3DObject.userData);
+      return;
+    }
     const match = interactiveObjects.find(obj => {
       if (!isObjectVisibleInHierarchy(obj) || !obj.userData) return false;
       const uid = String(obj.userData.id || "").replace(/^node_/, "");
@@ -2210,7 +2220,9 @@ def get_orc_3d_plant_js() -> str:
     let html = "";
     const res = window.latestCalcResult || {};
 
-    if (data.type === "boiler") {
+    if (data.type === "oil_line") {
+      html = oilLineTable(data.id);
+    } else if (data.type === "boiler") {
       const bIdx = data.boilerIndex || 1;
       const bData = (res.boilers && res.boilers[bIdx - 1]) ? res.boilers[bIdx - 1] : null;
       const qVal = bData ? bData.Q_kW.toFixed(1) : "–";
