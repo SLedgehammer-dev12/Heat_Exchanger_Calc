@@ -5,13 +5,12 @@ değerler o girdilere yazılır; hepsi ayrıca `live_state` içinde saklanır. B
 konfigürasyon sekmesinden değiştirilirse son yazan kazanır ve canlı değer düşer.
 """
 
-import atexit
+import base64
 import copy
 import functools
+import gzip
 import math
-import os
-import shutil
-import tempfile
+import urllib.parse
 from typing import Any
 
 import fluids_db
@@ -383,21 +382,25 @@ def fix_design(ss: Any, current_data: dict[str, Any]) -> None:
     current_data[DESIGN_KEY] = ss[DESIGN_KEY]
 
 
+# Sayfa sıkıştırılmış gelir ve kendini açar: adres her yeniden çalıştırmada tarayıcıya gider
+_LOADER = """<meta charset="utf-8"><script>
+new Response(new Blob([Uint8Array.from(atob("__PAGE__"), c => c.charCodeAt(0))]).stream()
+  .pipeThrough(new DecompressionStream("gzip"))).text().then(t => { document.open(); document.write(t); document.close(); });
+</script><!--"""
+
+
 @functools.lru_cache(maxsize=1)
 def _component() -> Any:
+    """Canlı sayfayı data: adresiyle ver; portalın giriş kapısı sitenin kendi sayfalarını çerçevede engelliyor."""
     import streamlit.components.v1 as components
 
-    folder = tempfile.mkdtemp(prefix="orc_live_")
-    atexit.register(shutil.rmtree, folder, ignore_errors=True)
-    return components.declare_component("orc_live", path=folder), os.path.join(folder, "index.html")
+    from orc_schematic_component import get_orc_schematic_html
+
+    packed = base64.b64encode(gzip.compress(get_orc_schematic_html(live_link=True).encode())).decode()
+    page = urllib.parse.quote(_LOADER.replace("__PAGE__", packed))  # sondaki "<!--" Streamlit'in eklediği sorguyu yutar
+    return components.declare_component("orc_live", url="data:text/html;charset=utf-8," + page)
 
 
 def render_live(ss: Any, current_data: dict[str, Any]) -> None:
-    component, page = _component()
-    if not os.path.exists(page):  # ilk çizim ya da geçici klasör temizlenmiş
-        from orc_schematic_component import get_orc_schematic_html
-
-        os.makedirs(os.path.dirname(page), exist_ok=True)
-        with open(page, "w", encoding="utf-8") as f:
-            f.write(get_orc_schematic_html(live_link=True))
+    component = _component()
     component(data=current_data, ack=ss.get(ACK_KEY), key=EVENT_KEY, default=None)
