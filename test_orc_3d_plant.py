@@ -110,6 +110,15 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("accPipingGroup.visible = isAir", js)
         self.assertIn("waterPipingGroup.visible = !isAir", js)
 
+    def test_pipe_rack_stands_clear_of_boilers(self):
+        """Rack columns and beams must not run through a boiler or its platform (radius 4.8 m)."""
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        racks, boilers = (
+            [float(v) for v in re.search(rf"const {name} = \[(.*?)\]", js).group(1).split(",")]
+            for name in ("rackXPositions", "whruXCoords")
+        )
+        self.assertGreater(min(abs(r - b) for r in racks for b in boilers), 4.8 + 0.25)
+
     def test_condenser_camera_preset_and_toolbar(self):
         """Toolbar and camera presets must provide dedicated condenser focus."""
         html = orc_3d_plant_component.get_orc_3d_plant_container_html()

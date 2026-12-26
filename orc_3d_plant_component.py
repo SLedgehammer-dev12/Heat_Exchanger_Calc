@@ -509,8 +509,8 @@ def get_orc_3d_plant_js() -> str:
       roughness: 0.40,
     });
 
-    // Pipe Rack 1: WHRU Kazanları Önünde Boylu Boyunca Uzanan Çelik Boru Köprüsü (x = -55 .. +13)
-    const rackXPositions = [-55, -40, -25, -10, 2, 13];
+    // Pipe Rack 1: WHRU Kazanları Önünde Boylu Boyunca Uzanan Çelik Boru Köprüsü (x = -58.5 .. +13.5)
+    const rackXPositions = [-58.5, -44.5, -29.5, -14.5, 0.5, 13.5]; // between the boilers, clear of their platforms
     rackXPositions.forEach(rx => {
       // Dikey H-Kolonlar (Vertical Columns)
       [-26, -10].forEach(rz => {
@@ -541,8 +541,8 @@ def get_orc_3d_plant_js() -> str:
 
     // Boyuna Bağlantı Kirişleri (Longitudinal Stringers)
     [-26, -10].forEach(rz => {
-      const longBeam = new THREE.Mesh(new THREE.BoxGeometry(70, 0.45, 0.45), steelMat);
-      longBeam.position.set(-21.0, 11.2, rz);
+      const longBeam = new THREE.Mesh(new THREE.BoxGeometry(72, 0.45, 0.45), steelMat);
+      longBeam.position.set(-22.5, 11.2, rz);
       plant3DGroup.add(longBeam);
     });
 
@@ -745,6 +745,55 @@ def get_orc_3d_plant_js() -> str:
     return lineMats3D[line];
   }
 
+  // Collects many small parts and draws them as one mesh per material
+  function partKit() {
+    const turn = { x: [0, 0, Math.PI / 2], y: [0, 0, 0], z: [Math.PI / 2, 0, 0] }, byMat = new Map();
+    const kit = {
+      add(geo, mat, x, y, z, axis) {
+        const g = geo.index ? geo.toNonIndexed() : geo.clone();
+        g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...turn[axis || "y"])).setPosition(x, y, z));
+        if (!byMat.has(mat)) byMat.set(mat, []);
+        byMat.get(mat).push(g);
+      },
+      box(w, h, d, mat, x, y, z) { kit.add(new THREE.BoxGeometry(w, h, d), mat, x, y, z); },
+      rod(r, len, mat, x, y, z, axis) { kit.add(new THREE.CylinderGeometry(r, r, len, r > 1 ? 40 : r > 0.2 ? 20 : 8), mat, x, y, z, axis); },
+      // n bolts on a circle of radius r around the axis
+      bolts(r, n, mat, x, y, z, axis, size, len) {
+        for (let i = 0; i < n; i++) {
+          const a = r * Math.cos(2 * Math.PI * i / n), b = r * Math.sin(2 * Math.PI * i / n);
+          const [dx, dy, dz] = axis === "x" ? [0, a, b] : axis === "z" ? [a, b, 0] : [a, 0, b];
+          kit.add(new THREE.CylinderGeometry(size, size, len || 0.35, 6), mat, x + dx, y + dy, z + dz, axis);
+        }
+      },
+      // Caged ladder on the west side of a round body
+      ladder(x, z, y0, y1) {
+        const steel = kit.ladderMat || (kit.ladderMat = new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.20, roughness: 0.45 }));
+        [-0.28, 0.28].forEach(d => kit.rod(0.045, y1 - y0, steel, x, (y0 + y1) / 2, z + d));
+        for (let y = y0 + 0.3; y < y1; y += 0.4) kit.rod(0.03, 0.56, steel, x, y, z, "z");
+        const hoop = new THREE.TorusGeometry(0.42, 0.03, 5, 10, Math.PI).rotateX(Math.PI / 2).rotateY(-Math.PI / 2);
+        for (let y = y0 + 2.2; y < y1; y += 1.0) kit.add(hoop, steel, x, y, z);
+        if (y1 - y0 > 2.6) [-0.3, 0, 0.3].forEach(d => kit.rod(0.025, y1 - y0 - 2.2, steel, x - Math.sqrt(0.176 - d * d), (y0 + 2.2 + y1) / 2, z + d));
+      },
+      bake() {
+        const out = new THREE.Group();
+        byMat.forEach((geos, mat) => {
+          const merged = new THREE.BufferGeometry();
+          [["position", 3], ["normal", 3], ["uv", 2]].forEach(([name, size]) => {
+            const data = new Float32Array(geos.reduce((n, g) => n + g.attributes[name].array.length, 0));
+            let at = 0;
+            geos.forEach(g => { data.set(g.attributes[name].array, at); at += g.attributes[name].array.length; });
+            merged.setAttribute(name, new THREE.BufferAttribute(data, size));
+          });
+          const mesh = new THREE.Mesh(merged, mat);
+          mesh.castShadow = mesh.receiveShadow = true;
+          out.add(mesh);
+        });
+        return out;
+      }
+    };
+    return kit;
+  }
+
   /* -------------------------------------------------------------------------
    * 3. Industrial Plant Equipment Models (Gerçekçi 3D Ekipmanlar)
    * ------------------------------------------------------------------------- */
@@ -755,45 +804,100 @@ def get_orc_3d_plant_js() -> str:
     const darkExhaustMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.30, roughness: 0.45 });
     const turbineGoldMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.40, roughness: 0.30 });
 
+    const paintMat = new THREE.MeshStandardMaterial({ color: 0x7b8fa3, metalness: 0.30, roughness: 0.45 });
+    const gratingMat = new THREE.MeshStandardMaterial({ color: 0x9aa7b5, metalness: 0.40, roughness: 0.50, side: THREE.DoubleSide });
+    const railMat = new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.20, roughness: 0.45 });
+    const jointMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.05, roughness: 0.85 });
+    const guardMat = new THREE.MeshStandardMaterial({ color: 0xf97316, metalness: 0.15, roughness: 0.50 });
+    // Aluminium insulation cladding with sheet seams; cloned per vessel so that hovering tints only that vessel
+    const cladding = (around, along) => {
+      const c = document.createElement("canvas");
+      c.width = c.height = 128;
+      const p = c.getContext("2d");
+      p.fillStyle = "#e6ebf0";
+      p.fillRect(0, 0, 128, 128);
+      p.fillStyle = "#8b98a6";
+      p.fillRect(0, 0, 128, 4);
+      p.fillRect(0, 0, 2, 128);
+      p.fillStyle = "#ffffff";
+      p.fillRect(0, 4, 128, 2);
+      const seams = new THREE.CanvasTexture(c);
+      seams.wrapS = seams.wrapT = THREE.RepeatWrapping;
+      seams.repeat.set(around, along);
+      seams.anisotropy = 8;
+      return new THREE.MeshStandardMaterial({ map: seams, metalness: 0.40, roughness: 0.42 });
+    };
+    const plainCladMat = new THREE.MeshStandardMaterial({ color: 0xd5dce3, metalness: 0.40, roughness: 0.42 });
+    const ellipsoidHead = (r, depth) => new THREE.SphereGeometry(r, 28, 12, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, depth / r, 1);
+
     // A. WHRU Atık Isı Kazanları (1..5 Dynamic WHRU Boilers)
+    // One set of details, shared by all boilers: skirt, bands, flue gas duct, stack, platforms, ladders, manways
+    const bk = partKit();
+    bk.rod(3.95, 0.25, steelShellMat, 0, 0.92, 0);
+    bk.bolts(4.35, 16, stainlessMat, 0, 1.0, 0, "y", 0.12);
+    bk.rod(4.6, 0.12, steelShellMat, 0, 0.86, 0);
+    [3.4, 6.0, 11.2].forEach(y => bk.rod(3.67, 0.14, stainlessMat, 0, y, 0));
+    bk.add(new THREE.CylinderGeometry(1.45, 3.6, 2.0, 32), plainCladMat, 0, 12.8, 0);
+    bk.rod(1.4, 6.8, plainCladMat, 0, 17.2, 0);
+    [13.9, 15.5, 18.6].forEach(y => bk.rod(1.5, 0.16, steelShellMat, 0, y, 0));
+    bk.bolts(1.62, 16, stainlessMat, 0, 13.9, 0, "y", 0.07);
+    bk.rod(1.62, 0.14, steelShellMat, 0, 13.82, 0);
+    bk.rod(1.5, 0.3, darkExhaustMat, 0, 20.6, 0);
+    bk.rod(1.25, 0.04, jointMat, 0, 20.77, 0); // dark stack mouth
+    // Flue gas duct from the south: stiffeners, fabric expansion joint, damper, legs
+    bk.box(2.9, 2.9, 1.6, plainCladMat, 0, 2.9, 3.9);
+    bk.box(2.4, 2.4, 5.6, plainCladMat, 0, 2.9, 7.2);
+    [4.75, 6.3, 7.3, 9.0, 9.95].forEach(z => bk.box(2.75, 2.75, 0.14, steelShellMat, 0, 2.9, z));
+    bk.box(2.6, 2.6, 0.75, jointMat, 0, 2.9, 5.55);
+    bk.box(2.1, 2.1, 0.06, jointMat, 0, 2.9, 10.02); // open end towards the gas turbine, which is not drawn
+    bk.rod(0.09, 3.2, stainlessMat, 0.2, 2.9, 8.2, "x");
+    bk.box(0.5, 0.8, 0.5, motorBlueMat, 1.7, 2.9, 8.2);
+    [6.3, 9.0].forEach(z => [-1.1, 1.1].forEach(x => {
+      bk.box(0.22, 1.6, 0.22, steelShellMat, x, 0.8, z);
+      bk.box(0.6, 0.08, 0.6, steelShellMat, x, 0.05, z);
+    }));
+    // Platforms: around the casing and at the stack sampling ports
+    [[3.65, 4.8, 8.4], [1.42, 2.4, 16.4]].forEach(([r0, r1, y]) => {
+      bk.add(new THREE.RingGeometry(r0, r1, 40).rotateX(-Math.PI / 2), gratingMat, 0, y, 0);
+      bk.add(new THREE.CylinderGeometry(r1, r1, 0.22, 40, 1, true), railMat, 0, y, 0);
+      [0.6, 1.1].forEach(h => bk.add(new THREE.TorusGeometry(r1, 0.045, 6, 40).rotateX(Math.PI / 2), railMat, 0, y + h, 0));
+      const n = r1 > 3 ? 14 : 8;
+      for (let i = 0; i < n; i++) {
+        const a = (i + 0.5) * 2 * Math.PI / n;
+        bk.rod(0.045, 1.1, railMat, r1 * Math.cos(a), y + 0.55, r1 * Math.sin(a));
+        bk.add(new THREE.BoxGeometry(r1 - r0, 0.3, 0.1).translate((r0 + r1) / 2, 0, 0).rotateY(-a), steelShellMat, 0, y - 0.17, 0);
+      }
+    });
+    bk.rod(0.2, 0.7, stainlessMat, 0, 17.3, 1.6, "z");
+    bk.rod(0.2, 0.7, stainlessMat, 1.6, 17.3, 0, "x");
+    bk.ladder(-4.95, 0, 0.8, 9.6);
+    bk.ladder(-3.75, 0.9, 8.4, 11.9);
+    bk.ladder(-1.65, 0, 13.0, 17.6);
+    // Manways at the lower casing and above the platform
+    [[5.0, -0.75], [9.7, -0.75], [5.0, 0.8]].forEach(([y, a]) => {
+      const put = (r, len, d, mat) => bk.add(new THREE.CylinderGeometry(r, r, len, 24).rotateX(Math.PI / 2).translate(0, 0, d).rotateY(a), mat, 0, y, 0);
+      put(0.62, 0.6, 3.75, plainCladMat);
+      put(0.8, 0.12, 4.05, steelShellMat);
+      put(0.78, 0.1, 4.18, stainlessMat);
+    });
+    // Oil nozzles
+    [10.0, 2.5].forEach(y => {
+      bk.rod(0.45, 1.2, stainlessMat, 3.8, y, 0, "x");
+      bk.rod(0.66, 0.14, stainlessMat, 3.75, y, 0, "x");
+    });
+    const boilerDetail = bk.bake();
+
     const whruXCoords = [-52, -37, -22, -7, 8];
     whruXCoords.forEach((x, idx) => {
       const boilerGrp = new THREE.Group();
       boilerGrp.position.set(x, 0, -18);
 
       // Ana Dikey Kazan Gövdesi
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 3.6, 11.0, 24), steelShellMat);
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 3.6, 11.0, 40), cladding(8, 5));
       body.position.y = 6.3;
       body.castShadow = true;
       body.receiveShadow = true;
-      boilerGrp.add(body);
-
-      // Alt Baca Gazı Giriş Kanalı & Brülör Kutusu
-      const ductIn = new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.4, 2.0), darkExhaustMat);
-      ductIn.position.set(0, 2.0, 3.8);
-      boilerGrp.add(ductIn);
-
-      // Üst Baca Borusu & Çıkış Flanş Ringi
-      const stack = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.6, 7.0, 20), darkExhaustMat);
-      stack.position.y = 15.3;
-      stack.castShadow = true;
-      boilerGrp.add(stack);
-
-      const stackRing = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.18, 12, 24), steelShellMat);
-      stackRing.rotation.x = Math.PI / 2;
-      stackRing.position.y = 18.6;
-      boilerGrp.add(stackRing);
-
-      // Flanşlı Nozullar
-      const nozOut = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.2, 16), stainlessMat);
-      nozOut.rotation.z = Math.PI / 2;
-      nozOut.position.set(3.8, 10.0, 0);
-      boilerGrp.add(nozOut);
-
-      const nozIn = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.2, 16), stainlessMat);
-      nozIn.rotation.z = Math.PI / 2;
-      nozIn.position.set(3.8, 2.5, 0);
-      boilerGrp.add(nozIn);
+      boilerGrp.add(body, boilerDetail.clone());
 
       boilerGrp.userData = {
         id: "boiler_" + (idx + 1),
@@ -808,60 +912,61 @@ def get_orc_3d_plant_js() -> str:
       body.userData = boilerGrp.userData;
     });
 
+    // Saddle support of a horizontal vessel: web, ribs, base plate, wear plate
+    const saddle = (kit, x, r, axisY, width) => {
+      const h = axisY - 0.6 * r - 0.9;
+      kit.box(0.3, h, width, paintMat, x, 0.9 + h / 2, 0);
+      [-0.42, 0, 0.42].forEach(k => kit.box(0.9, h * 0.9, 0.12, paintMat, x, 0.9 + h * 0.45, k * width));
+      kit.box(1.3, 0.14, width + 0.3, paintMat, x, 0.97, 0);
+      kit.add(new THREE.CylinderGeometry(r + 0.06, r + 0.06, 1.1, 32, 1, true, -Math.PI / 3, 2 * Math.PI / 3).rotateY(-Math.PI / 2), paintMat, x, axisY, 0, "x");
+    };
+    const girthFlange = (kit, x, y, r) => {
+      kit.rod(r, 0.22, stainlessMat, x - 0.14, y, 0, "x");
+      kit.rod(r, 0.22, stainlessMat, x + 0.14, y, 0, "x");
+      kit.bolts(r - 0.14, 24, darkExhaustMat, x, y, 0, "x", 0.07, 0.75);
+    };
+    // Relief valve on a vessel top: inlet, body, bonnet, side outlet
+    const reliefValve = (kit, x, y) => {
+      kit.rod(0.14, 0.5, stainlessMat, x, y, 0);
+      kit.rod(0.26, 0.1, stainlessMat, x, y + 0.25, 0);
+      kit.rod(0.22, 0.5, guardMat, x, y + 0.55, 0);
+      kit.rod(0.13, 0.6, guardMat, x, y + 1.05, 0);
+      kit.rod(0.14, 0.5, stainlessMat, x, y + 0.55, 0.4, "z");
+    };
+
     // B. Siklopentan Aşırı Kızdırıcı (Superheater - SH)
     const shGrp = new THREE.Group();
     shGrp.position.set(26, 0, -18);
 
-    const shBody = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 9.5, 24), stainlessMat);
+    const shBody = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 9.5, 40), cladding(6, 4));
     shBody.rotation.z = Math.PI / 2;
     shBody.position.y = 3.6;
     shBody.castShadow = true;
     shGrp.add(shBody);
 
-    const shHead1 = new THREE.Mesh(new THREE.SphereGeometry(2.4, 20, 16, 0, Math.PI * 2, 0, Math.PI / 2), stainlessMat);
-    shHead1.rotation.z = -Math.PI / 2;
-    shHead1.position.set(-4.75, 3.6, 0);
-    shGrp.add(shHead1);
-
-    const shHead2 = new THREE.Mesh(new THREE.SphereGeometry(2.4, 20, 16, 0, Math.PI * 2, 0, Math.PI / 2), stainlessMat);
-    shHead2.rotation.z = Math.PI / 2;
-    shHead2.position.set(4.75, 3.6, 0);
-    shGrp.add(shHead2);
-
-    [-2, 2].forEach(sx => {
-      const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.8, 5.0), steelShellMat);
-      saddle.position.set(sx * 1.5, 1.8, 0);
-      saddle.castShadow = true;
-      shGrp.add(saddle);
-    });
+    const shKit = partKit();
+    [-4.75, 4.75].forEach(x => girthFlange(shKit, x, 3.6, 2.75));
+    // West: bolted channel with flat cover; east: bonnet
+    shKit.rod(2.4, 1.3, paintMat, -5.6, 3.6, 0, "x");
+    shKit.rod(2.75, 0.3, paintMat, -6.35, 3.6, 0, "x");
+    shKit.bolts(2.58, 24, darkExhaustMat, -6.35, 3.6, 0, "x", 0.07, 0.5);
+    shKit.rod(2.4, 0.3, paintMat, 5.0, 3.6, 0, "x");
+    shKit.add(ellipsoidHead(2.4, 1.0).rotateZ(-Math.PI / 2), paintMat, 5.15, 3.6, 0);
+    [-3, 3].forEach(x => saddle(shKit, x, 2.4, 3.6, 4.4));
+    reliefValve(shKit, 1.6, 6.2);
 
     // Flanşlı Nozullar
-    // 1. Gövde Üstü Kızgın Yağ Girişi (Shell Top Oil Inlet - Above shell y=6.0)
-    const shNozIn = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 1.0, 16), stainlessMat);
-    shNozIn.position.set(-1.5, 6.0, 0);
-    shGrp.add(shNozIn);
-    const shFlangeIn = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.2, 16), stainlessMat);
-    shFlangeIn.position.set(-1.5, 6.5, 0);
-    shGrp.add(shFlangeIn);
-
-    // 2. Gövde Altı Kızgın Yağ Çıkışı (Shell Bottom Oil Outlet)
-    const shNozOut = new THREE.Mesh(new THREE.CylinderGeometry(0.40, 0.40, 0.8, 16), stainlessMat);
-    shNozOut.position.set(2.0, 1.8, 0);
-    shGrp.add(shNozOut);
-    const shFlangeOut = new THREE.Mesh(new THREE.CylinderGeometry(0.60, 0.60, 0.2, 16), stainlessMat);
-    shFlangeOut.position.set(2.0, 1.5, 0);
-    shGrp.add(shFlangeOut);
-
-    // 3. Doğu Ayna/Kanal Buhar Girişi (East Channel Head Vapor Inlet from PH)
-    const shVapIn = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 1.6, 16), stainlessMat);
-    shVapIn.rotation.z = Math.PI / 2;
-    shVapIn.position.set(5.5, 3.6, 0);
-    shGrp.add(shVapIn);
-
-    // 4. Batı Ayna/Kanal Kızgın Buhar Çıkışı (West Channel Head Superheated Vapor Outlet to Turbine)
-    const shVapOut = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 1.4, 16), stainlessMat);
-    shVapOut.position.set(-5.5, 5.0, 0);
-    shGrp.add(shVapOut);
+    const shNozIn = [-1.5, 6.0, 0];    // Gövde üstü kızgın yağ girişi
+    const shNozOut = [2.0, 1.6, 0];    // Gövde altı kızgın yağ çıkışı
+    const shVapIn = [5.9, 3.6, 0];     // Doğu ayna buhar girişi
+    const shVapOut = [-5.5, 6.0, 0];   // Batı ayna kızgın buhar çıkışı
+    shKit.rod(0.42, 1.0, stainlessMat, ...shNozIn);
+    shKit.rod(0.66, 0.2, stainlessMat, shNozIn[0], 6.5, 0);
+    shKit.rod(0.40, 1.0, stainlessMat, ...shNozOut);
+    shKit.rod(0.38, 0.8, stainlessMat, ...shVapIn, "x");
+    shKit.rod(0.45, 0.8, stainlessMat, ...shVapOut);
+    shKit.rod(0.62, 0.2, stainlessMat, shVapOut[0], 6.4, 0);
+    shGrp.add(shKit.bake());
 
     shGrp.userData = { id: "node_sh", name: "Siklopentan Aşırı Kızdırıcı (SH)", type: "sh" };
     plant3DGroup.add(shGrp);
@@ -872,52 +977,41 @@ def get_orc_3d_plant_js() -> str:
     const phGrp = new THREE.Group();
     phGrp.position.set(45, 0, -18);
 
-    const phBody = new THREE.Mesh(new THREE.CylinderGeometry(2.8, 2.8, 11.0, 24), stainlessMat);
+    const phBody = new THREE.Mesh(new THREE.CylinderGeometry(2.8, 2.8, 9.9, 40), cladding(7, 4));
     phBody.rotation.z = Math.PI / 2;
-    phBody.position.y = 3.9;
+    phBody.position.set(0.55, 3.9, 0);
     phBody.castShadow = true;
     phGrp.add(phBody);
 
-    const phHead1 = new THREE.Mesh(new THREE.SphereGeometry(2.8, 20, 16, 0, Math.PI * 2, 0, Math.PI / 2), stainlessMat);
-    phHead1.rotation.z = -Math.PI / 2;
-    phHead1.position.set(-5.5, 3.9, 0);
-    phGrp.add(phHead1);
+    const phKit = partKit();
+    // Kettle shape: the bundle enters through a smaller channel, the shell widens over an eccentric cone (flat bottom line)
+    const cone = new THREE.CylinderGeometry(1.7, 2.8, 1.2, 40, 1, true), cp = cone.attributes.position;
+    for (let i = 0; i < cp.count; i++) if (cp.getY(i) > 0) cp.setX(i, cp.getX(i) - 1.1);
+    phKit.add(cone, plainCladMat, -5.0, 3.9, 0, "x");
+    girthFlange(phKit, -5.75, 2.8, 2.0);
+    phKit.rod(1.7, 0.5, paintMat, -6.1, 2.8, 0, "x");
+    phKit.rod(2.0, 0.2, paintMat, -6.4, 2.8, 0, "x");
+    phKit.add(ellipsoidHead(2.8, 1.3).rotateZ(-Math.PI / 2), plainCladMat, 5.5, 3.9, 0);
+    [-3.75, 3.75].forEach(x => saddle(phKit, x, 2.8, 3.9, 5.2));
+    [2.2, 3.4].forEach(x => reliefValve(phKit, x, 6.9));
+    // Level gauge on the south side, manway in the east head
+    phKit.rod(0.13, 2.6, stainlessMat, 1.0, 4.4, 3.2);
+    [3.3, 5.5].forEach(y => phKit.rod(0.07, 1.0, stainlessMat, 1.0, y, 2.75, "z"));
+    phKit.box(0.1, 2.0, 0.06, guardMat, 1.0, 4.4, 3.35);
+    phKit.rod(0.7, 0.8, plainCladMat, 6.75, 3.9, 0, "x");
+    phKit.rod(0.92, 0.2, stainlessMat, 7.2, 3.9, 0, "x");
 
-    const phHead2 = new THREE.Mesh(new THREE.SphereGeometry(2.8, 20, 16, 0, Math.PI * 2, 0, Math.PI / 2), stainlessMat);
-    phHead2.rotation.z = Math.PI / 2;
-    phHead2.position.set(5.5, 3.9, 0);
-    phGrp.add(phHead2);
-
-    [-2.5, 2.5].forEach(sx => {
-      const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.6, 2.1, 5.8), steelShellMat);
-      saddle.position.set(sx * 1.5, 2.0, 0);
-      saddle.castShadow = true;
-      phGrp.add(saddle);
-    });
-
-    // PH Top Vapor Disengagement Dome (TEMA Kettle / Evaporator Dome)
-    const phDome = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.6, 1.4, 24), stainlessMat);
-    phDome.position.set(0, 7.1, 0);
-    phGrp.add(phDome);
-    const phDomeFlange = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 1.8, 0.22, 24), stainlessMat);
-    phDomeFlange.position.set(0, 7.8, 0);
-    phGrp.add(phDomeFlange);
-
-    // PH Shell Top Oil Inlet Nozzle (Above shell y=6.7, clear of saddle)
-    const phNozOilIn = new THREE.Mesh(new THREE.CylinderGeometry(0.40, 0.40, 1.2, 16), stainlessMat);
-    phNozOilIn.position.set(-3.5, 7.0, 0);
-    phGrp.add(phNozOilIn);
-
-    // PH Shell Bottom Oil Outlet Nozzle
-    const phNozOilOut = new THREE.Mesh(new THREE.CylinderGeometry(0.40, 0.40, 0.8, 16), stainlessMat);
-    phNozOilOut.position.set(3.0, 1.8, 0);
-    phGrp.add(phNozOilOut);
-
-    // PH Front Channel Head Liquid Inlet Nozzle
-    const phNozLiqIn = new THREE.Mesh(new THREE.CylinderGeometry(0.30, 0.30, 1.4, 16), stainlessMat);
-    phNozLiqIn.rotation.z = Math.PI / 2;
-    phNozLiqIn.position.set(-6.2, 3.5, 0);
-    phGrp.add(phNozLiqIn);
+    // Buhar kubbesi ve nozullar
+    const phDome = [0, 7.1, 0], phDomeFlange = [0, 7.8, 0];
+    const phNozOilIn = [-3.5, 7.0, 0], phNozOilOut = [3.0, 1.6, 0], phNozLiqIn = [-6.7, 3.5, 0];
+    phKit.rod(1.6, 1.4, plainCladMat, ...phDome);
+    phKit.rod(1.85, 0.22, stainlessMat, ...phDomeFlange);
+    phKit.bolts(1.7, 20, darkExhaustMat, ...phDomeFlange, "y", 0.07, 0.42);
+    phKit.rod(0.40, 1.2, stainlessMat, ...phNozOilIn);
+    phKit.rod(0.62, 0.2, stainlessMat, phNozOilIn[0], 7.4, 0);
+    phKit.rod(0.40, 1.0, stainlessMat, ...phNozOilOut);
+    phKit.rod(0.30, 0.8, stainlessMat, ...phNozLiqIn, "x");
+    phGrp.add(phKit.bake());
 
     phGrp.userData = { id: "node_ph", name: "Siklopentan Evaporatör & Ön Isıtıcı (PH)", type: "ph" };
     plant3DGroup.add(phGrp);
@@ -928,57 +1022,60 @@ def get_orc_3d_plant_js() -> str:
     const turbGrp = new THREE.Group();
     turbGrp.position.set(38, 0, 32);
 
-    const skid = new THREE.Mesh(new THREE.BoxGeometry(15, 0.6, 8.5), steelShellMat);
-    skid.position.y = 1.7;
-    turbGrp.add(skid);
-
-    const turbCasing = new THREE.Mesh(new THREE.TorusGeometry(2.0, 1.2, 16, 24, Math.PI * 1.7), turbineGoldMat);
+    // Inlet volute: takes the mouse and carries the label for the whole set
+    const turbCasing = new THREE.Mesh(new THREE.TorusGeometry(1.5, 0.7, 20, 40), turbineGoldMat);
     turbCasing.rotation.y = Math.PI / 2;
     turbCasing.position.set(-3.5, 4.4, 0);
     turbCasing.castShadow = true;
     turbGrp.add(turbCasing);
 
-    // Turbine High-Pressure (HP) Vapor Inlet Nozzle & Flange (World: x=34.5, y=5.6, z=32.0)
-    const turbInletNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.48, 1.2, 16), stainlessMat);
-    turbInletNoz.position.set(-3.5, 5.2, 0);
-    turbGrp.add(turbInletNoz);
+    const tk = partKit();
+    // Skid frame with cross members
+    [-3.95, 3.95].forEach(z => tk.box(15, 0.6, 0.5, steelShellMat, 0, 1.7, z));
+    [-7.2, -4.8, -2.0, 0.6, 5.2, 7.2].forEach(x => tk.box(0.5, 0.6, 7.6, steelShellMat, x, 1.7, 0));
+    tk.box(14.6, 0.06, 8.0, gratingMat, 0, 2.02, 0);
+    // Casing, turned profile along the shaft: bearing end, wheel casing, exhaust hood
+    const turbExhaustHood = new THREE.LatheGeometry([[0, 2.0], [0.75, 2.0], [0.8, 2.5], [1.5, 2.6], [1.6, 4.2], [1.95, 4.7], [1.95, 6.5], [1.5, 7.0], [0, 7.1]].map(([r, d]) => new THREE.Vector2(r, d)), 40);
+    tk.add(turbExhaustHood, paintMat, 0, 4.4, 0, "x");
+    tk.box(4.6, 0.24, 4.3, paintMat, -4.8, 4.4, 0); // horizontal split flange
+    [-2.0, 2.0].forEach(z => [-6.8, -6.1, -5.4, -4.7, -4.0, -3.3].forEach(x => tk.rod(0.09, 0.46, darkExhaustMat, x, 4.4, z)));
+    [[-6.3, 1.2], [-3.0, 1.0]].forEach(([x, w]) => tk.box(w, 1.5, 3.0, steelShellMat, x, 2.7, 0));
+    // HP inlet nozzle (world 34.5, 5.6, 32) and LP exhaust nozzle (world 32.5, 6.2, 32)
+    const turbInletNoz = [-3.5, 6.4, 0], turbExhaustNoz = [-5.5, 6.2, 0];
+    tk.rod(0.48, 0.9, stainlessMat, ...turbInletNoz);
+    tk.rod(0.7, 0.2, stainlessMat, -3.5, 6.8, 0);
+    tk.rod(0.75, 0.9, stainlessMat, ...turbExhaustNoz);
+    tk.rod(1.05, 0.2, stainlessMat, -5.5, 6.65, 0);
+    // Shaft, bearing pedestals
+    tk.rod(0.28, 2.4, stainlessMat, -1.1, 4.4, 0, "x");
+    [-1.9, -0.55].forEach(x => {
+      tk.rod(0.65, 0.5, paintMat, x, 4.4, 0, "x");
+      tk.box(0.5, 2.3, 1.2, paintMat, x, 3.1, 0);
+    });
+    // Generator: ribbed frame, end shields, feet, top cooler, terminal box, exciter
+    tk.rod(2.0, 5.4, motorBlueMat, 2.8, 4.4, 0, "x");
+    [0.1, 5.5].forEach(x => tk.rod(2.2, 0.35, motorBlueMat, x, 4.4, 0, "x"));
+    for (let x = 0.9; x < 5.0; x += 0.45) tk.rod(2.14, 0.1, motorBlueMat, x, 4.4, 0, "x");
+    [-1.7, 1.7].forEach(z => tk.box(4.6, 0.9, 0.6, motorBlueMat, 2.8, 2.5, z));
+    tk.box(4.4, 1.3, 2.9, motorBlueMat, 2.8, 6.8, 0);
+    tk.box(4.6, 0.12, 3.1, steelShellMat, 2.8, 7.5, 0);
+    [-1.48, 1.48].forEach(z => { for (let y = 6.4; y < 7.3; y += 0.2) tk.box(3.8, 0.07, 0.08, darkExhaustMat, 2.8, y, z); });
+    tk.box(1.8, 1.5, 0.9, darkExhaustMat, 3.4, 4.6, 2.5);
+    tk.rod(1.0, 1.1, paintMat, 6.2, 4.4, 0, "x");
+    // Lube oil unit beside the turbine: tank, twin filter, pump, cooler, supply pipe
+    tk.box(2.6, 1.1, 1.2, paintMat, -1.2, 2.6, 3.2);
+    [-2.1, -1.4].forEach(x => tk.rod(0.24, 0.9, stainlessMat, x, 3.6, 3.2));
+    tk.rod(0.3, 0.8, motorBlueMat, -0.5, 3.55, 3.2);
+    tk.rod(0.09, 3.2, stainlessMat, -1.9, 3.3, 1.9, "z");
+    turbGrp.add(tk.bake());
 
-    // Turbine Low-Pressure (LP) Axial-Radial Exhaust Diffuser Hood & Top Nozzle (World: x=32.5, y=6.2, z=32.0)
-    const turbExhaustHood = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.45, 2.4, 20), steelShellMat);
-    turbExhaustHood.position.set(-5.5, 4.6, 0);
-    turbExhaustHood.castShadow = true;
-    turbGrp.add(turbExhaustHood);
-
-    const turbExhaustNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.68, 0.9, 20), stainlessMat);
-    turbExhaustNoz.position.set(-5.5, 6.0, 0);
-    turbGrp.add(turbExhaustNoz);
-
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 2.2, 16), stainlessMat);
-    shaft.rotation.z = Math.PI / 2;
-    shaft.position.set(-1.0, 4.4, 0);
-    turbGrp.add(shaft);
-
-    const gen = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 6.0, 24), motorBlueMat);
-    gen.rotation.z = Math.PI / 2;
-    gen.position.set(2.8, 4.4, 0);
-    gen.castShadow = true;
-    turbGrp.add(gen);
-
-    const termBox = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.0, 1.4), darkExhaustMat);
-    termBox.position.set(2.8, 6.8, 0);
-    turbGrp.add(termBox);
-
-    // Bladed coupling between casing and generator: the visible turning part
+    // Coupling between turbine and generator: the visible turning part
     turbineRotor = new THREE.Group();
-    turbineRotor.position.set(-1.25, 4.4, 0);
-    for (let b = 0; b < 6; b++) {
-      const blade = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.5, 0.45), b % 2 ? stainlessMat : darkExhaustMat);
-      blade.position.y = 1.2;
-      const arm = new THREE.Group();
-      arm.rotation.x = (b * Math.PI) / 3;
-      arm.add(blade);
-      turbineRotor.add(arm);
-    }
+    turbineRotor.position.set(-1.22, 4.4, 0);
+    const ck = partKit();
+    [-0.3, 0.3].forEach(x => ck.rod(0.85, 0.14, stainlessMat, x, 0, 0, "x"));
+    ck.bolts(0.62, 6, guardMat, 0, 0, 0, "x", 0.11, 0.8);
+    turbineRotor.add(ck.bake());
     turbGrp.add(turbineRotor);
 
     turbGrp.userData = { id: "node_turbine", name: "ORC Türbini & Jeneratör (Expander)", type: "turbine" };
@@ -1215,6 +1312,14 @@ def get_orc_3d_plant_js() -> str:
       sCondGrp.add(chFlange);
     });
 
+    const sk = partKit();
+    [-3.5, 3.5].forEach(x => girthFlange(sk, x, 2.4, 1.75));
+    sk.bolts(1.18, 16, darkExhaustMat, 0, 4.4, 0, "y", 0.06, 0.45);
+    [-1.8, 1.8].forEach(x => sk.rod(1.53, 0.12, stainlessMat, x, 2.4, 0, "x"));
+    [-2.8, 2.8].forEach(x => [-0.42, 0, 0.42].forEach(k => sk.box(1.0, 0.7, 0.12, gantryMat, x, 0.85, k * 3.2)));
+    reliefValve(sk, 2.4, 4.0);
+    sCondGrp.add(sk.bake());
+
     // Top Large Steam Inlet Nozzle Dome
     const sDome = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.1, 1.6, 20), steelShellMat);
     sDome.position.set(0, 3.7, 0);
@@ -1267,6 +1372,24 @@ def get_orc_3d_plant_js() -> str:
     towerBody.position.set(0, 6.4, 0);
     towerBody.castShadow = true;
     towerGrp.add(towerBody);
+
+    const wk = partKit();
+    for (let x = -7; x <= 7; x += 0.7) [-5.34, 5.34].forEach(z => wk.box(0.16, 6.2, 0.1, frpTowerMat, x, 6.4, z));
+    for (let z = -4.9; z <= 4.9; z += 0.7) [-7.24, 7.24].forEach(x => wk.box(0.1, 6.2, 0.16, frpTowerMat, x, 6.4, z));
+    wk.box(14.8, 0.18, 11.0, gratingMat, 0, 9.55, 0);
+    [10.1, 10.65].forEach(y => {
+      [-5.4, 5.4].forEach(z => wk.rod(0.05, 14.6, railMat, 0, y, z, "x"));
+      [-7.3, 7.3].forEach(x => wk.rod(0.05, 10.8, railMat, x, y, 0, "z"));
+    });
+    for (let x = -7.3; x <= 7.4; x += 1.825) [-5.4, 5.4].forEach(z => wk.rod(0.05, 1.1, railMat, x, 10.1, z));
+    [-2.7, 0, 2.7].forEach(z => [-7.3, 7.3].forEach(x => wk.rod(0.05, 1.1, railMat, x, 10.1, z)));
+    [-6.9, 0, 6.9].forEach(x => [-4.9, 4.9].forEach(z => wk.box(0.35, 2.4, 0.35, frpTowerMat, x, 2.3, z)));
+    wk.ladder(-7.6, 3.5, 0.2, 10.6);
+    // Fan motor on the deck, shaft through the stack wall
+    wk.rod(0.5, 1.3, motorBlueMat, 5.6, 10.3, 0, "x");
+    wk.box(1.5, 0.3, 1.0, steelShellMat, 5.6, 9.75, 0);
+    wk.rod(0.12, 5.0, stainlessMat, 2.6, 10.3, 0, "x");
+    towerGrp.add(wk.bake());
 
     // Lower Air Intake Louver Slats (Panjurlar)
     [-5.3, 5.3].forEach(lz => {
@@ -1338,7 +1461,16 @@ def get_orc_3d_plant_js() -> str:
       mistPos[m * 3 + 2] = Math.sin(ang) * rad;
     }
     mistGeo.setAttribute("position", new THREE.BufferAttribute(mistPos, 3));
+    const puff = document.createElement("canvas");
+    puff.width = puff.height = 64;
+    const pc = puff.getContext("2d"), fade = pc.createRadialGradient(32, 32, 0, 32, 32, 32);
+    fade.addColorStop(0, "rgba(255,255,255,1)");
+    fade.addColorStop(1, "rgba(255,255,255,0)");
+    pc.fillStyle = fade;
+    pc.fillRect(0, 0, 64, 64);
     const mistMat = new THREE.PointsMaterial({
+      map: new THREE.CanvasTexture(puff),
+      depthWrite: false,
       color: 0xe2e8f0,
       size: 1.8,
       transparent: true,
@@ -1409,30 +1541,40 @@ def get_orc_3d_plant_js() -> str:
     accGroup.visible = isAirInit;
     waterCondenserGroup.visible = !isAirInit;
 
+    // Centrifugal pump set along x: base frame, bearing housing, coupling guard, finned motor with fan cowl and terminal box
+    const pumpSet = (axisY, s) => {
+      const k = partKit(), X = d => -1.0 * s + d * s;
+      k.box(4.9 * s, 0.16, 2.0 * s, steelShellMat, X(1.25), 0.78, 0);
+      k.box(0.5 * s, axisY - 0.8, 1.0 * s, paintMat, X(0), (axisY + 0.8) / 2, 0);
+      k.rod(1.12 * s, 0.16 * s, paintMat, X(0.42), axisY, 0, "x");
+      k.bolts(1.02 * s, 12, stainlessMat, X(0.42), axisY, 0, "x", 0.06 * s, 0.32 * s);
+      k.rod(0.5 * s, 0.9 * s, paintMat, X(0.95), axisY, 0, "x");
+      k.box(0.4 * s, axisY - 0.8, 0.7 * s, paintMat, X(1.1), (axisY + 0.8) / 2, 0);
+      k.rod(0.42 * s, 0.55 * s, guardMat, X(1.6), axisY, 0, "x");
+      k.rod(0.78 * s, 1.5 * s, motorBlueMat, X(2.65), axisY, 0, "x");
+      for (let i = 0; i < 20; i++) k.add(new THREE.BoxGeometry(1.4 * s, 0.05 * s, 0.16 * s).translate(0, 0, 0.84 * s).rotateX(i * Math.PI / 10), motorBlueMat, X(2.65), axisY, 0);
+      k.rod(0.86 * s, 0.35 * s, darkExhaustMat, X(3.55), axisY, 0, "x");
+      k.box(0.6 * s, 0.45 * s, 0.5 * s, darkExhaustMat, X(2.5), axisY + 1.05 * s, 0);
+      [2.2, 3.1].forEach(d => k.box(0.3 * s, axisY - 0.8, 1.4 * s, motorBlueMat, X(d), (axisY + 0.8) / 2, 0));
+      return k;
+    };
+
     // F. Kızgın Yağ Sirkülasyon Pompası (P-101 - API 610 End-Suction Centrifugal)
     const pumpGrp = new THREE.Group();
     pumpGrp.position.set(34, 0, -2);
 
-    const pumpVolute = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 1.0, 16), motorBlueMat);
+    const pumpVolute = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.75, 32), paintMat.clone());
     pumpVolute.rotation.z = Math.PI / 2;
-    pumpVolute.position.set(-1.0, 1.8, 0);
+    pumpVolute.position.set(-1.0, 1.85, 0);
+    pumpVolute.castShadow = true;
     pumpGrp.add(pumpVolute);
 
-    // Volute Axial Suction Nozzle (facing -X)
-    const pumpSuctionNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 1.2, 16), stainlessMat);
-    pumpSuctionNoz.rotation.z = Math.PI / 2;
-    pumpSuctionNoz.position.set(-1.8, 1.8, 0);
-    pumpGrp.add(pumpSuctionNoz);
-
-    // Volute Top Discharge Nozzle (facing +Y)
-    const pumpDischargeNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.8, 16), stainlessMat);
-    pumpDischargeNoz.position.set(-1.0, 2.5, 0);
-    pumpGrp.add(pumpDischargeNoz);
-
-    const pumpMotor = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.2, 2.4, 16), motorBlueMat);
-    pumpMotor.rotation.z = Math.PI / 2;
-    pumpMotor.position.set(1.2, 1.8, 0);
-    pumpGrp.add(pumpMotor);
+    const pk = pumpSet(1.8, 1);
+    pk.rod(0.42, 1.0, stainlessMat, -1.8, 1.8, 0, "x");
+    pk.rod(0.42 * 1.55, 0.16, stainlessMat, -2.2, 1.8, 0, "x");
+    pk.rod(0.38, 1.0, stainlessMat, -1.0, 2.8, 0, "y");
+    pk.rod(0.38 * 1.55, 0.16, stainlessMat, -1.0, 3.05, 0, "y");
+    pumpGrp.add(pk.bake());
 
     pumpGrp.userData = { id: "node_pump", name: "Kızgın Yağ Sirkülasyon Pompası", type: "pump" };
     plant3DGroup.add(pumpGrp);
@@ -1443,26 +1585,18 @@ def get_orc_3d_plant_js() -> str:
     const cpPumpGrp = new THREE.Group();
     cpPumpGrp.position.set(-15, 0, 12);
 
-    const cpVolute = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.1, 0.8, 16), motorBlueMat);
+    const cpVolute = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.72, 0.65, 32), paintMat.clone());
     cpVolute.rotation.z = Math.PI / 2;
-    cpVolute.position.set(-0.8, 1.5, 0);
+    cpVolute.position.set(-0.8, 1.52, 0);
+    cpVolute.castShadow = true;
     cpPumpGrp.add(cpVolute);
 
-    // CP Volute Suction Port (facing +Z)
-    const cpSuctionNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 1.5, 16), stainlessMat);
-    cpSuctionNoz.rotation.x = Math.PI / 2;
-    cpSuctionNoz.position.set(-0.8, 1.5, 0.75);
-    cpPumpGrp.add(cpSuctionNoz);
-
-    // CP Volute Top Discharge Port (facing +Y)
-    const cpDischargeNoz = new THREE.Mesh(new THREE.CylinderGeometry(0.30, 0.30, 0.8, 16), stainlessMat);
-    cpDischargeNoz.position.set(-0.8, 2.1, 0);
-    cpPumpGrp.add(cpDischargeNoz);
-
-    const cpMotor = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 1.8, 16), motorBlueMat);
-    cpMotor.rotation.z = Math.PI / 2;
-    cpMotor.position.set(0.8, 1.5, 0);
-    cpPumpGrp.add(cpMotor);
+    const cpk = pumpSet(1.5, 0.8);
+    cpk.rod(0.32, 1.0, stainlessMat, -0.8, 1.5, 0.95, "z");
+    cpk.rod(0.32 * 1.55, 0.16, stainlessMat, -0.8, 1.5, 1.35, "z");
+    cpk.rod(0.30, 1.0, stainlessMat, -0.8, 2.3, 0, "y");
+    cpk.rod(0.30 * 1.55, 0.16, stainlessMat, -0.8, 2.55, 0, "y");
+    cpPumpGrp.add(cpk.bake());
 
     cpPumpGrp.userData = { id: "node_cp_pump", name: "Siklopentan Besleme Pompası", type: "cp_pump" };
     plant3DGroup.add(cpPumpGrp);
@@ -1654,7 +1788,7 @@ def get_orc_3d_plant_js() -> str:
     buildOrthogonalRun(hotToShWaypoints, 0.42, pipeMat('oil_sh_in'));
 
     // 3-Yollu By-pass Vana Gövdesi (V-101)
-    const valveBody = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.4, 1.2), valveMat);
+    const valveBody = new THREE.Mesh(new THREE.SphereGeometry(0.85, 24, 18), valveMat);
     valveBody.position.set(16.5, 9.5, -12.0);
     valveBody.userData = { id: "node_valve", name: "Oransal 3-Yollu By-Pass Vanası (V-101)", type: "valve" };
     plant3DGroup.add(valveBody);
