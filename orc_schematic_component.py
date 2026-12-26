@@ -3695,6 +3695,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         title.innerHTML = '⚡ Siklopentan Sıvı Besleme Pompası';
         desc.innerText = 'Kondenserden sıvıyı emerek yüksek basınca (P_evap) basar.';
         c.innerHTML =
+          makeParamControl('m_cp', 'Siklopentan Tasarım Debisi', 4, 25, 0.5, state.m_cp, 'kg/s') +
           makeParamControl('z_hw', 'Kondenser Hotwell Emiş Yüksekliği', 0.5, 4.0, 0.2, state.z_hw, 'm') +
           makeParamControl('feed_pump_eff', 'Besleme Pompa Verimi', 0.4, 0.9, 0.05, state.feed_pump_eff, '%', true);
       } else if (eq === 'turbine') {
