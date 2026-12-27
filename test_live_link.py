@@ -4,6 +4,7 @@ import base64
 import gzip
 import re
 import urllib.parse
+from pathlib import Path
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -272,3 +273,12 @@ def test_live_page_is_not_served_by_the_site(monkeypatch):
     assert loader.endswith("<!--")
     packed = re.search(r'atob\("([^"]+)"\)', loader).group(1)
     assert gzip.decompress(base64.b64decode(packed)).decode() == get_orc_schematic_html(live_link=True)
+
+
+def test_view_stays_on_screen_while_a_value_is_edited():
+    """Dar pencerede ayar paneli kendi içinde kayar, ana hesap yenilenirken canlı sekme soluklaşmaz."""
+    html = get_orc_schematic_html(live_link=True)
+    assert re.search(r"\.main-grid \.inspector-box \{ max-height: 40vh; overflow-y: auto; \}", html)
+    app_css = Path("app_web.py").read_text(encoding="utf-8")
+    # Streamlit çerçeve başlığını modül ve bileşen adından kurar; ad değişirse kural sessizce boşa düşer
+    assert f'iframe[title="{orc_live_link.__name__}.orc_live"]' in app_css
