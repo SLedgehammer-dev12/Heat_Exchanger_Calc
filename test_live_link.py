@@ -1,6 +1,9 @@
 """Canlı P&ID sekmesindeki değişikliklerin ana hesaba ulaştığını doğrular."""
 
+import base64
+import gzip
 import re
+import urllib.parse
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -254,3 +257,18 @@ def test_each_exchanger_gets_only_its_own_ua(app):
     assert {k: fresh.session_state["sent"][k] for k in ("UA_boilers", "UA_ph")} == {
         k: sent[k] for k in ("UA_boilers", "UA_ph")
     }
+
+
+def test_live_page_is_not_served_by_the_site(monkeypatch):
+    """Portalın giriş kapısı X-Frame-Options: DENY gönderir; sayfa adresin içinde gelmeli ve bozulmadan açılmalı."""
+    import streamlit.components.v1 as components
+
+    seen = {}
+    monkeypatch.setattr(components, "declare_component", lambda name, **kw: seen.update(kw))
+    orc_live_link._component.__wrapped__()
+    head, body = seen["url"].split(",", 1)
+    assert head == "data:text/html;charset=utf-8" and len(body) < 300_000
+    loader = urllib.parse.unquote(body)
+    assert loader.endswith("<!--")
+    packed = re.search(r'atob\("([^"]+)"\)', loader).group(1)
+    assert gzip.decompress(base64.b64decode(packed)).decode() == get_orc_schematic_html(live_link=True)
