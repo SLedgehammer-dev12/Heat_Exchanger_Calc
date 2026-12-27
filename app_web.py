@@ -784,6 +784,11 @@ st.markdown(
         line-height: 1.4 !important;
     }
 
+    /* Canlı sekme kendi hesabını yapar; ana hesap yenilenirken soluklaşmasın */
+    .stElementContainer:has(iframe[title="orc_live_link.orc_live"]) {
+        opacity: 1 !important;
+    }
+
     /* Professional Top Banner */
     .app-header-banner {
         background: linear-gradient(135deg, #0f3a5d 0%, #1e293b 100%);

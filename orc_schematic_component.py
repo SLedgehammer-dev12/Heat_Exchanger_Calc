@@ -96,6 +96,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     @media (max-width: 1500px) {
       .main-grid { grid-template-columns: minmax(0, 1fr); }
       #schematic_svg { min-width: 960px; }
+      /* Panel kendi içinde kayar: değer değiştirilirken şema ve 3D görünüm ekranda kalır */
+      .main-grid .inspector-box { max-height: 40vh; overflow-y: auto; }
     }
     .schematic-box {
       background: #ffffff;
@@ -3619,6 +3621,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
     function selectEquipment(rawEq) {
       const eq = normalizeEquipmentId(rawEq);
+      if (eq !== state.selected_eq) document.querySelector('.inspector-box').scrollTop = 0;
       state.selected_eq = eq;
       if (typeof window.sync3DSelectedEquipment === "function") {
         try { window.sync3DSelectedEquipment(eq); } catch (e) {}
@@ -4602,15 +4605,16 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       URL.revokeObjectURL(url);
     };
 
-    // Panel şemanın altındayken seçilen ekipmanın ayarları görünür alana gelsin
-    document.getElementById('schematic_svg').addEventListener('click', (e) => {
+    // Panel şemanın altındayken seçilen ekipmanın ayarları, şema ekrandan çıkmadan görünür alana gelsin
+    function showInspector() {
       const panel = document.querySelector('.inspector-box');
-      if (e.target.closest('.equipment-node') && panel.getBoundingClientRect().top > innerHeight * 0.7) {
-        panel.scrollIntoView({ block: 'start' });
-      }
+      if (panel.getBoundingClientRect().top > innerHeight * 0.7) panel.scrollIntoView({ block: 'end' });
+    }
+    document.getElementById('schematic_svg').addEventListener('click', (e) => {
+      if (e.target.closest('.equipment-node')) showInspector();
     });
 
-    window.selectNode = selectEquipment;
+    window.selectNode = (id) => { selectEquipment(id); showInspector(); };
     window.setCondenserType = setCondenserType;
     window.setBoilerCount = setBoilerCount;
     window.changeBoilerCount = changeBoilerCount;
