@@ -22,6 +22,14 @@ python app_desktop.py
 streamlit run app_web.py
 ```
 
+## Machine design skill (optional)
+
+Installs [machine-design](https://github.com/arminkhaleghirod/machine-design) v1.0.0 for Antigravity, OpenCode and Claude Code. It is not part of this repository because upstream has no license.
+
+```bash
+./tools/install_machine_design.sh
+```
+
 ## Windows build
 
 ```powershell
