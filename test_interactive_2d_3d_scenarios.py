@@ -1,0 +1,541 @@
+"""60-scenario dynamic cyclic 2D/3D verification, transition tests & Advanced menu checks."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from orc_schematic_component import get_orc_schematic_html
+
+NODE = shutil.which("node")
+pytestmark = pytest.mark.skipif(NODE is None, reason="node bulunamadı")
+
+LINE_KEYS_13 = [
+    "oil_sup",
+    "oil_sh_in",
+    "oil_mid",
+    "oil_ret",
+    "oil_mixed",
+    "bypass",
+    "cp_vap",
+    "cp_sup",
+    "cp_exh",
+    "cp_cond",
+    "cp_liq",
+    "coolant",
+    "coolant_out",
+]
+LINE_BAR_KEYS_10 = [
+    "oil_sup",
+    "oil_sh_in",
+    "bypass",
+    "oil_mid",
+    "oil_ret",
+    "cp_vap",
+    "cp_sup",
+    "cp_exh",
+    "cp_cond",
+    "cp_liq",
+]
+
+
+def _make_dom_harness() -> str:
+    return """
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => force === undefined ? (s.has(x) ? (s.delete(x), false) : (s.add(x), true)) : (force ? (s.add(x), true) : (s.delete(x), false)),
+    contains: x => s.has(x),
+    list: () => [...s]
+  };
+};
+const elems = {};
+const getEl = (id) => {
+  if (!elems[id]) {
+    elems[id] = {
+      id,
+      innerHTML: '',
+      innerText: '',
+      textContent: '',
+      value: '',
+      style: { display: '', opacity: '', stroke: '', strokeWidth: '', strokeDasharray: '', color: '', visibility: '', transform: '', setProperty() {} },
+      classList: makeClassList(),
+      dataset: {},
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v; },
+      getAttribute(k) { return this.attributes[k]; },
+      addEventListener() {},
+      removeAttribute() {},
+      insertAdjacentHTML() {},
+      replaceChildren() {},
+      appendChild() {},
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ top: 100, width: 800, height: 600 }),
+      getComputedTextLength: () => 40,
+      matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      clientWidth: 800,
+      clientHeight: 600,
+    };
+  }
+  return elems[id];
+};
+const scrollBox = getEl('__schematic_scroll__');
+const docListeners = {};
+const document = {
+  hidden: false,
+  getElementById: (id) => getEl(id),
+  querySelector: (sel) => sel === '.schematic-scroll' ? scrollBox : sel === '.inspector-box' ? getEl('__insp_box__') : null,
+  querySelectorAll: () => [],
+  activeElement: null,
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+  createElement: () => getEl('__tmp_' + Math.random()),
+  body: getEl('__body__'),
+};
+const window = {
+  innerWidth: 1280,
+  innerHeight: 800,
+  addEventListener() {},
+  removeEventListener() {},
+  parent: { postMessage() {} },
+  matchMedia: () => ({ matches: false }),
+};
+const requestAnimationFrame = () => 1;
+const cancelAnimationFrame = () => {};
+"""
+
+
+def _run_both_scripts(runner_js: str) -> dict:
+    html = get_orc_schematic_html()
+    scripts = [s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if s.strip()]
+    assert len(scripts) == 2
+    payload = _make_dom_harness() + scripts[0] + "\n" + scripts[1] + "\n" + runner_js
+    assert NODE is not None
+    done = subprocess.run([NODE, "-"], input=payload, capture_output=True, encoding="utf-8", timeout=90)
+    assert done.returncode == 0, done.stderr[-2500:]
+    return json.loads(done.stdout)
+
+
+def _build_60_scenarios() -> list[dict]:
+    scenarios: list[dict] = []
+
+    def add(name: str, **cfg):
+        scenarios.append({"name": name, **cfg})
+
+    # 1-5: Boiler train counts (1..5)
+    for n in (1, 2, 3, 4, 5):
+        add(f"boilers_{n}", n_boilers=n)
+
+    # 6-9: Asymmetric boiler oil splits
+    add("asym_2", n_boilers=2, splits=[0.7, 0.3])
+    add("asym_3", n_boilers=3, splits=[0.6, 0.2, 0.2])
+    add("asym_4", n_boilers=4, splits=[0.4, 0.3, 0.2, 0.1])
+    add("asym_5", n_boilers=5, splits=[0.35, 0.25, 0.2, 0.1, 0.1])
+
+    # 10-21: All 6 ORC fluids across ACC (air) and Water condensers
+    fluid_specs = [
+        ("Cyclopentane", 14.0, 2.0, 1.5),
+        ("n-Pentane", 14.0, 2.0, 1.5),
+        ("Isopentane", 14.0, 2.0, 1.5),
+        ("R245fa", 16.0, 3.0, 2.2),
+        ("R1233zd(E)", 16.0, 2.8, 2.0),
+        ("Toluene", 8.0, 0.4, 0.3),
+    ]
+    for fl, pe, pc_air, pc_wat in fluid_specs:
+        add(
+            f"fluid_{fl}_air",
+            set={"orc_fluid_sel": fl, "condenser_type": "air", "P_evap_bar": pe, "P_cond_bar": pc_air},
+        )
+        add(
+            f"fluid_{fl}_water",
+            set={"orc_fluid_sel": fl, "condenser_type": "water", "P_evap_bar": pe, "P_cond_bar": pc_wat},
+        )
+
+    # 22-26: Bypass ratio sweep (ACC)
+    for byp in (0.0, 0.2, 0.5, 0.8, 1.0):
+        add(f"bypass_air_{byp}", set={"condenser_type": "air", "bypass_ratio": byp})
+
+    # 27-29: Bypass ratio sweep (Water)
+    for byp in (0.3, 0.7, 1.0):
+        add(f"bypass_water_{byp}", set={"condenser_type": "water", "P_cond_bar": 1.5, "bypass_ratio": byp})
+
+    # 30-33: Thermal oils
+    for oil in ("Therminol 66", "Therminol VP-1", "Dowtherm J", "Custom Oil"):
+        extra = {"oil_rho": 860.0, "oil_cp": 2200.0, "oil_mu": 0.0009, "oil_k": 0.115} if oil == "Custom Oil" else {}
+        add(f"oil_{oil}", set={"oil_fluid_sel": oil, **extra})
+
+    # 34-36: Pipe heat losses
+    for loss in (0.0, 15.0, 35.0):
+        add(f"pipe_loss_{loss}", set={"delta_T_pipe_loss": loss})
+
+    # 37-38: Manual SH inlet temperature
+    add("manual_sh_280", set={"is_manual_t_sh_in": True, "T_oil_sh_in": 280.0})
+    add("manual_sh_320", set={"is_manual_t_sh_in": True, "T_oil_sh_in": 320.0})
+
+    # 39-41: Fouling basis & heavy fouling
+    add("fouling_clean", set={"ua_basis": "clean", "sh_shell_fouling": 0.0001, "ph_shell_fouling": 0.0001})
+    add("fouling_design_heavy", set={"ua_basis": "design", "sh_shell_fouling": 0.0006, "ph_shell_fouling": 0.0006})
+    add("fouling_clean_heavy", set={"ua_basis": "clean", "sh_shell_fouling": 0.0005, "ph_tube_fouling": 0.0003})
+
+    # 42-45: UA sweeps
+    add("ua_low_sh", set={"UA_sh": 5.0, "UA_ph": 45.0})
+    add("ua_high_sh", set={"UA_sh": 45.0, "UA_ph": 45.0})
+    add("ua_low_ph", set={"UA_sh": 15.0, "UA_ph": 15.0})
+    add("ua_high_ph", set={"UA_sh": 15.0, "UA_ph": 120.0})
+
+    # 46-49: Flue gas temperature sweeps
+    for tf in (300.0, 380.0, 540.0, 620.0):
+        add(f"flue_T_{tf}", b_all={"T_flue_in": tf})
+
+    # 50-52: Flue gas mass flow sweeps
+    for mf in (10.0, 24.0, 35.0):
+        add(f"flue_m_{mf}", b_all={"m_flue": mf})
+
+    # 53-55: Ambient air temperature sweeps (ACC)
+    for ta in (10.0, 25.0, 42.0):
+        add(f"air_T_{ta}", set={"condenser_type": "air", "T_air_in": ta})
+
+    # 56-57: Cooling water temperature sweeps (Water)
+    for tw in (15.0, 32.0):
+        add(f"cw_T_{tw}", set={"condenser_type": "water", "P_cond_bar": 1.5, "T_cw_in": tw})
+
+    # 58-59: Multizone subcooling target
+    add("multizone_sub_45", set={"enable_multizone": True, "t_subcool": 45.0, "P_cond_bar": 2.0})
+    add("multizone_sub_62", set={"enable_multizone": True, "t_subcool": 62.0, "P_cond_bar": 2.0})
+
+    # 60-63: Pressure & oil flow sweeps
+    add("pevap_8", set={"P_evap_bar": 8.0, "P_cond_bar": 1.5})
+    add("pevap_22", set={"P_evap_bar": 22.0, "P_cond_bar": 2.0})
+    add("moil_16", set={"m_oil": 16.0})
+    add("moil_64", set={"m_oil": 64.0})
+
+    assert len(scenarios) >= 60
+    return scenarios
+
+
+def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
+    scenarios = _build_60_scenarios()
+    runner = (
+        f"const SCENARIOS = {json.dumps(scenarios)};\n"
+        """
+        const out = SCENARIOS.map(sc => {
+          applyInitData({});
+          state.bypass_ratio = 0.0;
+          if (sc.n_boilers) setBoilerCount(sc.n_boilers, sc.splits ? [...sc.splits, 0, 0, 0, 0, 0].slice(0, 5) : null);
+          if (sc.b_all) state.boilers.forEach(b => Object.assign(b, sc.b_all));
+          if (sc.set) Object.entries(sc.set).forEach(([k, v]) => { state[k] = v; });
+          const r = solvePlant(state, solveDesignPoint());
+          recalculate();
+          const t3d = window.latestCalcResult;
+          const flows = massFlows();
+          const rates = {};
+          Object.entries(FLOW_LINES).forEach(([k, info]) => { rates[k] = flowRate(info.flow, flows); });
+          return {
+            name: sc.name,
+            n_boilers: state.n_boilers,
+            bypass_ratio: state.bypass_ratio,
+            converged: r.converged,
+            balance_kw: r.balance_kw,
+            condInfeasible: r.condInfeasible,
+            t_cp_liq_in: r.t_cp_liq_in,
+            tCool: r.tCool,
+            w_turb_kw: r.w_turb_kw,
+            q_orc_total: r.q_orc_total,
+            q_boiler: r.q_boiler,
+            q_cond: r.q_cond,
+            w_cond_parasitic_kw: r.w_cond_parasitic_kw,
+            eta_carnot: r.eta_carnot,
+            w_net_kw: netPowerKw(r),
+            plant_eff: r.q_boiler > 10000.0 ? (netPowerKw(r) / (r.q_boiler / 1000.0) * 100.0) : 0.0,
+            t3d_ok: Boolean(t3d && t3d.turbine && t3d.condenser && t3d.pump_oil && t3d.pump_cp && t3d.valve && t3d.operating_point),
+            t3d_boilers_len: t3d && t3d.boilers ? t3d.boilers.length : -1,
+            t3d_wt: t3d && t3d.turbine ? t3d.turbine.W_el_kW : null,
+            t3d_qc: t3d && t3d.condenser ? t3d.condenser.Q_kW : null,
+            lines: t3d ? t3d.lines : {},
+            lines_bar: t3d ? t3d.lines_bar : {},
+            rates,
+          };
+        });
+        console.log(JSON.stringify(out));
+        """
+    )
+    results = _run_both_scripts(runner)
+    assert len(results) >= 60
+
+    for res in results:
+        tag = res["name"]
+        assert res["converged"], f"{tag}: did not converge"
+        assert abs(res["balance_kw"]) <= 0.5, f"{tag}: balance_kw={res['balance_kw']}"
+        if not res["condInfeasible"]:
+            if res["q_cond"] > 1000.0:
+                assert res["t_cp_liq_in"] > res["tCool"], (
+                    f"{tag}: 2nd law violation t_liq={res['t_cp_liq_in']} <= tCool={res['tCool']}"
+                )
+            else:
+                assert res["t_cp_liq_in"] >= res["tCool"], (
+                    f"{tag}: 2nd law violation t_liq={res['t_cp_liq_in']} < tCool={res['tCool']}"
+                )
+        carnot_cap = (res["q_orc_total"] / 1000.0) * res["eta_carnot"] + 0.05
+        assert res["w_turb_kw"] <= carnot_cap, f"{tag}: w_turb={res['w_turb_kw']} > carnot_cap={carnot_cap}"
+        if res["q_cond"] <= 1000.0:
+            assert res["w_cond_parasitic_kw"] == 0.0, f"{tag}: fan/pump active at zero condenser duty"
+        if res["bypass_ratio"] == 1.0:
+            assert res["plant_eff"] == 0.0, f"{tag}: plant_eff={res['plant_eff']} at 100% bypass"
+            assert res["rates"]["oil_sh_in"] == 0.0, f"{tag}: oil_sh_in rate nonzero at 100% bypass"
+        if res["bypass_ratio"] == 0.0:
+            assert res["rates"]["bypass"] == 0.0, f"{tag}: bypass rate nonzero at 0% bypass"
+
+        assert res["t3d_ok"], f"{tag}: missing 3D telemetry objects"
+        assert res["t3d_boilers_len"] == res["n_boilers"], f"{tag}: 3D boiler count mismatch"
+        assert res["t3d_wt"] == pytest.approx(res["w_turb_kw"], abs=0.2), f"{tag}: 3D turbine parity mismatch"
+        assert res["t3d_qc"] == pytest.approx(res["q_cond"] / 1000.0, abs=0.5), f"{tag}: 3D condenser parity mismatch"
+        for k in LINE_KEYS_13:
+            v = res["lines"].get(k)
+            assert isinstance(v, (int, float)) and abs(v) < 2000.0, f"{tag}: invalid lines[{k}]={v}"
+        for k in LINE_BAR_KEYS_10:
+            v = res["lines_bar"].get(k)
+            assert isinstance(v, (int, float)) and 0.0 <= v < 200.0, f"{tag}: invalid lines_bar[{k}]={v}"
+        for k, rate in res["rates"].items():
+            assert 0.0 <= rate <= 3.0, f"{tag}: invalid flowRate[{k}]={rate}"
+
+
+def test_2d_3d_transitions_state_sync_and_lifecycle():
+    res = _run_both_scripts(
+        """
+        applyInitData({});
+        // Start in 2D, switch to 3D
+        window.switchViewMode('3d');
+        const snap3D_1 = {
+          scroll: scrollBox.style.display,
+          svg: elems['schematic_svg'].style.display,
+          cont3d: elems['container_3d'].style.display,
+          zoom: elems['svg_zoom_controls'].style.display,
+          btn2d: elems['btn_view_2d'].classList.contains('active'),
+          btn3d: elems['btn_view_3d'].classList.contains('active'),
+        };
+
+        // Edit plant state from 3D controls & sliders
+        window.change3DBoilerCount(1);
+        window.set3DCondenserType('water');
+        window.setAccLook('aframe');
+        onParamInput('bypass_ratio', '40', 'slider', true);
+        onParamInput('m_oil', '42', 'num', false);
+        const mid = {
+          n_boilers: state.n_boilers,
+          cond: state.condenser_type,
+          bypass: state.bypass_ratio,
+          m_oil: state.m_oil,
+          t3d_n: window.latestCalcResult.n_boilers,
+          t3d_cond: window.latestCalcResult.condenser.type,
+          has_change: Boolean(window.latestPlantChange && Array.isArray(window.latestPlantChange.items)),
+        };
+
+        // Verify dead RAF loop does NOT spin when Three.js is absent
+        const activeWhenNoThree = is3DActive;
+
+        // Verify hoveredObject & selected3DObject clear on 3D->2D switch (no stuck HUD)
+        hoveredObject = { userData: { type: 'turbine' }, material: { emissive: { setHex() {} } } };
+        elems['hud_3d_card'].style.display = 'block';
+        window.switchViewMode('2d');
+        const snap2D = {
+          scroll: scrollBox.style.display,
+          svg: elems['schematic_svg'].style.display,
+          cont3d: elems['container_3d'].style.display,
+          zoom: elems['svg_zoom_controls'].style.display,
+          hud3d: elems['hud_3d_card'].style.display,
+          hoveredCleared: hoveredObject === null,
+          btn2d: elems['btn_view_2d'].classList.contains('active'),
+          btn3d: elems['btn_view_3d'].classList.contains('active'),
+          is3DActive,
+          n_boilers: state.n_boilers,
+          cond: state.condenser_type,
+        };
+
+        // Switch back to 3D again
+        window.switchViewMode('3d');
+        const snap3D_2 = {
+          scroll: scrollBox.style.display,
+          cont3d: elems['container_3d'].style.display,
+          btn3d: elems['btn_view_3d'].classList.contains('active'),
+        };
+
+        console.log(JSON.stringify({ snap3D_1, mid, snap2D, activeWhenNoThree, snap3D_2 }));
+        """
+    )
+
+    assert res["snap3D_1"]["scroll"] == "none"
+    assert res["snap3D_1"]["svg"] == "none"
+    assert res["snap3D_1"]["cont3d"] == "block"
+    assert res["snap3D_1"]["zoom"] == "none"
+    assert not res["snap3D_1"]["btn2d"] and res["snap3D_1"]["btn3d"]
+
+    assert res["mid"]["n_boilers"] == 3 and res["mid"]["t3d_n"] == 3
+    assert res["mid"]["cond"] == "water" and res["mid"]["t3d_cond"] == "water"
+    assert res["mid"]["bypass"] == pytest.approx(0.4)
+    assert res["mid"]["m_oil"] == pytest.approx(42.0)
+    assert res["mid"]["has_change"]
+
+    assert res["snap2D"]["scroll"] == ""
+    assert res["snap2D"]["svg"] == "block"
+    assert res["snap2D"]["cont3d"] == "none"
+    assert res["snap2D"]["zoom"] == "inline-flex"
+    assert res["snap2D"]["hud3d"] == "none"
+    assert res["snap2D"]["hoveredCleared"]
+    assert res["snap2D"]["btn2d"] and not res["snap2D"]["btn3d"]
+    assert not res["snap2D"]["is3DActive"]
+    assert res["snap2D"]["n_boilers"] == 3 and res["snap2D"]["cond"] == "water"
+
+    assert not res["activeWhenNoThree"]
+    assert res["snap3D_2"]["scroll"] == "none" and res["snap3D_2"]["cont3d"] == "block" and res["snap3D_2"]["btn3d"]
+
+
+def test_cyclopentane_exchangers_advanced_menu_and_recalc():
+    res = _run_both_scripts(
+        """
+        applyInitData({});
+        selectEquipment('preheater');
+        const phClosed = elems['insp_controls'].innerHTML;
+
+        advancedOpen.preheater = true;
+        selectEquipment('preheater');
+        const phOpen = elems['insp_controls'].innerHTML;
+
+        const qBefore = window.latestCalcResult.turbine.W_el_kW;
+        onParamInput('ph_shell_fouling', '0.0007', 'num', false);
+        const qAfter = window.latestCalcResult.turbine.W_el_kW;
+
+        selectEquipment('superheater');
+        const shClosed = elems['insp_controls'].innerHTML;
+
+        advancedOpen.superheater = true;
+        selectEquipment('superheater');
+        const shOpen = elems['insp_controls'].innerHTML;
+
+        const snapHasAdv = 'advancedOpen' in liveSnapshot();
+        console.log(JSON.stringify({ phClosed, phOpen, shClosed, shOpen, qBefore, qAfter, snapHasAdv }));
+        """
+    )
+
+    # Preheater: closed by default, core controls BEFORE <details>, advanced INSIDE <details>
+    ph = res["phClosed"]
+    assert '<details class="insp-advanced" id="adv_preheater"' in ph
+    det_idx = ph.index("<details")
+    assert " open " not in ph[det_idx : det_idx + 120]
+    for core_key in ("num_P_evap_bar", "num_m_cp", "num_UA_ph"):
+        assert ph.index(core_key) < det_idx, f"{core_key} should be outside Advanced"
+    for adv_key in ("num_st_kettle_dome_ratio", "num_st_baffle_cut", "num_ph_shell_fouling", "num_glide_c"):
+        assert ph.index(adv_key) > det_idx, f"{adv_key} should be inside Advanced"
+    assert " open " in res["phOpen"][res["phOpen"].index("<details") : res["phOpen"].index("<details") + 140]
+
+    # Superheater: closed by default, UA_sh BEFORE <details>, TEMA/pressure/fouling INSIDE <details>
+    sh = res["shClosed"]
+    assert '<details class="insp-advanced" id="adv_superheater"' in sh
+    sh_det = sh.index("<details")
+    assert " open " not in sh[sh_det : sh_det + 120]
+    assert sh.index("num_UA_sh") < sh_det
+    for adv_key in ("num_sh_shell_p_des", "num_sh_tube_p_des", "num_sh_shell_fouling"):
+        assert sh.index(adv_key) > sh_det, f"{adv_key} should be inside Advanced"
+    assert " open " in res["shOpen"][res["shOpen"].index("<details") : res["shOpen"].index("<details") + 140]
+
+    # Advanced menu open state must NOT pollute liveSnapshot(), and fouling edits must recalculate
+    assert not res["snapHasAdv"]
+    assert res["qAfter"] != res["qBefore"]
+
+
+def test_all_equipment_panels_basic_vs_advanced_grouping():
+    res = _run_both_scripts(
+        """
+        applyInitData({});
+        const panels = {};
+        ['boiler_1', 'pipe_supply', 'superheater', 'preheater', 'condenser', 'cp_pump', 'turbine', 'pump'].forEach(eq => {
+          selectEquipment(eq);
+          panels[eq] = elems['insp_controls'].innerHTML;
+        });
+
+        // Auto-open checks: Custom DN on pipe_supply, Custom Oil on pump
+        state.pipes.supply.dn = 'Custom';
+        selectEquipment('pipe_supply');
+        const pipeCustom = elems['insp_controls'].innerHTML;
+        state.pipes.supply.dn = 'DN150';
+
+        state.oil_fluid_sel = 'Custom Oil';
+        selectEquipment('pump');
+        const pumpCustom = elems['insp_controls'].innerHTML;
+        state.oil_fluid_sel = 'Therminol 66';
+
+        // Editing values inside Advanced must still recalculate live
+        const w0 = window.latestCalcResult.turbine.W_el_kW;
+        onParamInput('turb_eta_gen', '90', 'num', true);
+        const wAfterGen = window.latestCalcResult.turbine.W_el_kW;
+
+        onParamInput('flue_gas_cp', '1300', 'num', false);
+        const qAfterFlueCp = window.latestCalcResult.boilers[0].Q_kW;
+
+        const dp0 = window.latestCalcResult.pump_oil.dp_bar;
+        onParamInput('fit_dp_bar', '1.0', 'num', false);
+        const dpAfterFit = window.latestCalcResult.pump_oil.dp_bar;
+
+        const snapHasAdv = 'advancedOpen' in liveSnapshot();
+        console.log(JSON.stringify({ panels, pipeCustom, pumpCustom, w0, wAfterGen, qAfterFlueCp, dp0, dpAfterFit, snapHasAdv }));
+        """
+    )
+
+    specs = {
+        "boiler_1": (
+            "adv_boiler",
+            ("num_b1_T_flue_in", "num_b1_m_flue", "num_b1_UA", "num_b1_split"),
+            ("num_flue_gas_cp", "num_flue_gas_rho", "setWhruSolverMethod"),
+        ),
+        "pipe_supply": (
+            "adv_pipe",
+            ("num_pipe_supply_length_m", "onPipeDnSelect"),
+            ("num_pipe_supply_di_mm", "num_pipe_supply_roughness_mm"),
+        ),
+        "superheater": (
+            "adv_superheater",
+            ("num_UA_sh",),
+            ("num_sh_shell_p_des", "num_sh_tube_p_des", "num_sh_shell_fouling"),
+        ),
+        "preheater": (
+            "adv_preheater",
+            ("num_P_evap_bar", "num_m_cp", "num_UA_ph"),
+            ("num_st_kettle_dome_ratio", "num_st_baffle_cut", "num_ph_shell_fouling"),
+        ),
+        "condenser": ("adv_condenser", ("num_T_air_in", "num_P_cond_bar"), ("num_acc_fan_eff", "chk_multizone")),
+        "cp_pump": ("adv_cp_pump", ("num_m_cp",), ("num_z_hw", "num_feed_pump_eff")),
+        "turbine": ("adv_turbine", ("setOrcFluid", "num_turb_eta_is"), ("num_turb_eta_gen",)),
+        "pump": (
+            "adv_pump",
+            ("setThermalOil", "num_m_oil", "num_pump_eff"),
+            ("num_static_elevation_m", "num_hx_dp_bar", "num_fit_dp_bar", "num_pump_motor_kw"),
+        ),
+    }
+    for eq, (adv_id, basic_keys, adv_keys) in specs.items():
+        html = res["panels"][eq]
+        marker = f'<details class="insp-advanced" id="{adv_id}"'
+        assert marker in html, f"{eq}: missing {marker}"
+        idx = html.index(marker)
+        assert " open " not in html[idx : idx + len(marker) + 20], f"{eq}: should be closed by default"
+        for k in basic_keys:
+            assert html.index(k) < idx, f"{eq}: basic control {k} must be before Advanced"
+        for k in adv_keys:
+            assert html.index(k) > idx, f"{eq}: advanced control {k} must be inside Advanced"
+
+    assert (
+        " open " in res["pipeCustom"][res["pipeCustom"].index("<details") : res["pipeCustom"].index("<details") + 120]
+    )
+    assert (
+        " open " in res["pumpCustom"][res["pumpCustom"].index("<details") : res["pumpCustom"].index("<details") + 120]
+    )
+    assert not res["snapHasAdv"]
+    assert res["wAfterGen"] < res["w0"]
+    assert res["dpAfterFit"] > res["dp0"]
+    assert res["qAfterFlueCp"] > 0.0

@@ -33,7 +33,7 @@ def _hx(ntu, flow, kind, cr=1.0, **attrs):
     [(2.0, 1.0, 1, 0.5572), (3.0, 1.0, 1, 0.5788), (1.5, 0.5, 1, 0.6385), (4.0, 1.0, 2, 0.7153)],
 )
 def test_multipass_shell_effectiveness(ntu, cr, shells, expected):
-    hx, args = _hx(ntu, "counter", "shell_and_tube", cr, tube_passes=2, shell_passes=shells)
+    hx, args = _hx(ntu, "counter", "shell_and_tube", cr, tube_passes=2 * shells, shell_passes=shells)
     results = [
         hx.solve_ntu(*args),
         hx.solve_ntu(*args, source="ht"),
@@ -205,7 +205,10 @@ def test_multizone_condenser_counts_area_once():
     cold = Fluid("water", cp=4180.0, density=1000.0, mu=1e-3, k_cond=0.6)
     hx = FinTubeHeatExchanger(hot, cold, U=200.0, A=5.0, flow_type="counter", exchanger_type="shell_and_tube")
     args = {"m_hot": 0.5, "m_cold": 2.0, "T_sat": 100.0, "T_cold_in": 20.0, "h_fg": 2257e3}
-    q = {t: hx.solve_multizone_condenser(T_hot_in=t, **args)["Q [W]"] for t in (100.0, 150.0)}
+    q = {
+        t: hx.solve_multizone_condenser(T_hot_in=t, U_desup=200.0, U_cond=200.0, U_sub=200.0, **args)["Q [W]"]
+        for t in (100.0, 150.0)
+    }
     assert q[100.0] == pytest.approx(hx.solve_condenser(**args)["Q [W]"], rel=1e-6)
     # Kızgın girişte iki bölgenin alanları toplamı mevcut alana eşit olmalı
     c_cold, q_desup = 2.0 * 4180.0, 0.5 * 2000.0 * 50.0

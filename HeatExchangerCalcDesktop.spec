@@ -11,12 +11,15 @@ hiddenimports = [
     'config', 'units', 'model_types', 'i18n', 'openpyxl', 'iapws',
     'exceptions', 'helpers', 'correlations', 'plot_theme', 'standards', 'mechanical',
     'fluids_db', 'heat_exchanger', 'logging_config', 'reporting', 'updater', 'version',
+    'orc_schematic_component', 'orc_3d_plant_component', 'exchanger_3d_component',
+    'tubesheet_component', 'orc_system_model',
 ]
 datas += collect_data_files('chemicals')
 datas += collect_data_files('thermo')
 datas += collect_data_files('fluids')
 datas += collect_data_files('ht')
 datas += collect_data_files('iapws')
+datas += collect_data_files('matplotlib', includes=['mpl-data/fonts/ttf/DejaVuSans*.ttf'])
 for pkg in ['reportlab', 'numpy', 'scipy', 'certifi']:
     tmp_ret = collect_all(pkg)
     datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

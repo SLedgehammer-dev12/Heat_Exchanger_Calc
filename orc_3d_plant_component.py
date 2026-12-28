@@ -81,7 +81,7 @@ def get_orc_3d_plant_container_html() -> str:
         <div id="hud_3d_card" style="display: none; position: absolute; top: 12px; right: 12px; z-index: 25; width: 270px; background: rgba(15, 23, 42, 0.94); backdrop-filter: blur(10px); border: 1px solid rgba(59, 130, 246, 0.55); border-radius: 8px; padding: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.65); color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, sans-serif;">
           <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(51, 65, 85, 0.6); padding-bottom: 6px; margin-bottom: 8px;">
             <div id="hud_3d_title" style="font-size: 13px; font-weight: 800; color: #60a5fa;">Ekipman Telemetrisi</div>
-            <button type="button" onclick="document.getElementById('hud_3d_card').style.display='none'" style="background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 14px;">✕</button>
+            <button type="button" onclick="document.getElementById('hud_3d_card').style.display='none'; if (window.selected3DObject && window.selected3DObject.material && window.selected3DObject.material.emissive) window.selected3DObject.material.emissive.setHex(0x000000); window.selected3DObject=null;" style="background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 14px;" aria-label="Kapat">✕</button>
           </div>
           <div id="hud_3d_content" style="font-size: 11.5px; line-height: 1.6; color: #cbd5e1;"></div>
         </div>
@@ -96,6 +96,7 @@ def get_orc_3d_plant_js() -> str:
    * 3D DIGITAL TWIN & INDUSTRIAL PLANT VISUALIZER (Three.js WebGL Engine)
    * ========================================================================= */
   let scene3D, camera3D, renderer3D, controls3D;
+  let _plantRO3D = null;
   let is3DInitialized = false;
   let themeLights = {};
   let themeGrounds = []; // [material, light colour, dark colour]
@@ -185,6 +186,7 @@ def get_orc_3d_plant_js() -> str:
   }
 
   function refreshFlowView3D(flows) {
+    if (!accGroup) return;
     const isAir = accGroup.visible;
     const lookSel = document.getElementById("sel_3d_acc_look");
     if (lookSel) lookSel.style.display = isAir ? "" : "none";
@@ -315,6 +317,24 @@ def get_orc_3d_plant_js() -> str:
     renderer3D.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer3D.shadowMap.enabled = true;
     renderer3D.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer3D.shadowMap.autoUpdate = false;
+    renderer3D.shadowMap.needsUpdate = true;
+    renderer3D.domElement.addEventListener("webglcontextlost", (e) => { e.preventDefault(); stop3DAnimation(); }, false);
+    renderer3D.domElement.addEventListener("webglcontextrestored", () => { if (renderer3D) renderer3D.shadowMap.needsUpdate = true; start3DAnimation(); }, false);
+    if (!window._orc3dLifecycleBound) {
+      window._orc3dLifecycleBound = true;
+      document.addEventListener("visibilitychange", () => {
+        const box = document.getElementById("container_3d");
+        if (document.hidden) stop3DAnimation();
+        else if (is3DInitialized && box && box.style.display !== "none") start3DAnimation();
+      });
+      window.addEventListener("pagehide", () => {
+        stop3DAnimation();
+        if (_plantRO3D) { _plantRO3D.disconnect(); _plantRO3D = null; }
+        is3DInitialized = false;
+        if (renderer3D) { renderer3D.dispose(); renderer3D = null; }
+      });
+    }
     if (typeof THREE.ACESFilmicToneMapping !== "undefined") {
       renderer3D.toneMapping = THREE.ACESFilmicToneMapping;
       renderer3D.toneMappingExposure = 0.62; // the light rig sums to ~5, higher values clip to white
@@ -415,8 +435,8 @@ def get_orc_3d_plant_js() -> str:
     window.addEventListener("resize", on3DWindowResize, false);
     if (window.ResizeObserver && container) {
       try {
-        const ro = new ResizeObserver(() => on3DWindowResize());
-        ro.observe(container);
+        _plantRO3D = new ResizeObserver(() => on3DWindowResize());
+        _plantRO3D.observe(container);
       } catch (e) { /* fallback to window resize */ }
     }
 
@@ -1670,13 +1690,13 @@ def get_orc_3d_plant_js() -> str:
     aFrameGroup.add(accSteamInNoz);
 
     // Two Sloped A-Frame Finned Tube Banks
-    const bank1 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat);
+    const bank1 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat.clone());
     bank1.rotation.x = 0.65;
     bank1.position.set(0, 8.5, -3.2);
     bank1.castShadow = true;
     aFrameGroup.add(bank1);
 
-    const bank2 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat);
+    const bank2 = new THREE.Mesh(new THREE.BoxGeometry(30.0, 8.8, 0.7), bundleMat.clone());
     bank2.rotation.x = -0.65;
     bank2.position.set(0, 8.5, 3.2);
     bank2.castShadow = true;
@@ -1775,7 +1795,7 @@ def get_orc_3d_plant_js() -> str:
     });
 
     // Horizontal Cylindrical Shell (TEMA E-Type)
-    const sShell = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 7.2, 24), steelShellMat);
+    const sShell = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 7.2, 24), steelShellMat.clone());
     sShell.rotation.z = Math.PI / 2;
     sShell.position.set(0, 2.4, 0);
     sShell.castShadow = true;
@@ -1850,7 +1870,7 @@ def get_orc_3d_plant_js() -> str:
     towerGrp.add(waterSurf);
 
     // Tower Main Casing (Upper Housing)
-    const towerBody = new THREE.Mesh(new THREE.BoxGeometry(14.4, 6.2, 10.6), frpTowerMat);
+    const towerBody = new THREE.Mesh(new THREE.BoxGeometry(14.4, 6.2, 10.6), frpTowerMat.clone());
     towerBody.position.set(0, 6.4, 0);
     towerBody.castShadow = true;
     towerGrp.add(towerBody);
@@ -2274,7 +2294,7 @@ def get_orc_3d_plant_js() -> str:
     buildOrthogonalRun(hotToShWaypoints, 0.42, pipeMat('oil_sh_in'));
 
     // 3-Yollu By-pass Vana Gövdesi (V-101)
-    const valveBody = new THREE.Mesh(new THREE.SphereGeometry(0.85, 24, 18), valveMat);
+    const valveBody = new THREE.Mesh(new THREE.SphereGeometry(0.85, 24, 18), valveMat.clone());
     valveBody.position.set(16.5, 9.5, -12.0);
     valveBody.userData = { id: "node_valve", name: "Oransal 3-Yollu By-Pass Vanası (V-101)", type: "valve" };
     plant3DGroup.add(valveBody);
@@ -2512,14 +2532,16 @@ def get_orc_3d_plant_js() -> str:
   }
 
   // Rings are alike, so moving each one by less than a spacing looks like endless flow
+  let _ringMat = null;
+  let _ringAt = null;
   function placeFlowRings(st) {
-    const m = new THREE.Matrix4(), at = new THREE.Vector3();
+    if (!_ringMat) { _ringMat = new THREE.Matrix4(); _ringAt = new THREE.Vector3(); }
     let k = 0, start = 0;
     for (let i = 0; i < st.count; i++) {
       const d = st.offset + i * st.spacing;
       while (k < st.segs.length - 1 && d > start + st.segs[k].len) start += st.segs[k++].len;
       const seg = st.segs[k];
-      st.mesh.setMatrixAt(i, m.compose(at.copy(seg.from).addScaledVector(seg.dir, d - start), seg.turn, seg.scale));
+      st.mesh.setMatrixAt(i, _ringMat.compose(_ringAt.copy(seg.from).addScaledVector(seg.dir, d - start), seg.turn, seg.scale));
     }
     st.mesh.instanceMatrix.needsUpdate = true;
   }
@@ -2529,15 +2551,19 @@ def get_orc_3d_plant_js() -> str:
    * ------------------------------------------------------------------------- */
   let animFrameId = null;
   let is3DActive = false;
+  let lastFrameTs3D = 0;
 
-  function animate3D() {
+  function animate3D(ts) {
     if (!is3DActive) {
       animFrameId = null;
       return;
     }
     animFrameId = requestAnimationFrame(animate3D);
+    const dt = lastFrameTs3D && ts ? Math.min(0.05, (ts - lastFrameTs3D) / 1000) : 1 / 60;
+    lastFrameTs3D = ts || 0;
+    const step = dt * 60;
 
-    if (!reduceMotion3D) advance3D();
+    if (!reduceMotion3D) advance3D(step);
     place3DLabels();
 
     if (controls3D) controls3D.update();
@@ -2547,25 +2573,25 @@ def get_orc_3d_plant_js() -> str:
   }
 
   // Fans, turbine and fluid particles move at speeds taken from the solved plant
-  function advance3D() {
-    if (turbineRotor) turbineRotor.rotation.x += 0.09 * turbineRate3D;
+  function advance3D(step = 1) {
+    if (turbineRotor) turbineRotor.rotation.x += 0.09 * turbineRate3D * step;
 
     if (accGroup && accGroup.visible) {
       accFanRotors.forEach(r => {
-        r.rotation.y += 0.045 * fanRate3D;
+        r.rotation.y += 0.045 * fanRate3D * step;
       });
     }
 
     // Cooling Tower Induced-Draft Top Fan Rotation
     if (waterCondenserGroup && waterCondenserGroup.visible && towerFanRotor) {
-      towerFanRotor.rotation.y += 0.040 * fanRate3D;
+      towerFanRotor.rotation.y += 0.040 * fanRate3D * step;
     }
 
     // Cooling Tower Rising Vapor / Mist Particles Drift
     if (waterCondenserGroup && waterCondenserGroup.visible && coolingTowerMist) {
       const mistPos = coolingTowerMist.geometry.attributes.position.array;
       for (let m = 0; m < mistPos.length / 3; m++) {
-        mistPos[m * 3 + 1] += 0.035;
+        mistPos[m * 3 + 1] += 0.035 * step;
         if (mistPos[m * 3 + 1] > 19.0) {
           mistPos[m * 3 + 1] = 11.4;
         }
@@ -2574,20 +2600,20 @@ def get_orc_3d_plant_js() -> str:
     }
 
     walkers3D.forEach(w => {
-      w.at += 0.022; // about 1.3 m/s
+      w.at += 0.022 * step; // about 1.3 m/s
       placeWalker(w);
     });
 
     // Flow rings along the pipes, cooling air through the fans
     flowStreams3D.forEach(st => {
       if (!st.mesh.visible) return;
-      st.offset = (st.offset + 0.12 * st.rate) % st.spacing;
+      st.offset = (st.offset + 0.12 * st.rate * step) % st.spacing;
       placeFlowRings(st);
     });
     if (accGroup && accGroup.visible) {
       airArrows3D.forEach(a => {
         if (!a.mesh.visible || !a.mesh.parent.visible) return;
-        a.progress = (a.progress + 0.012 * fanRate3D) % 1;
+        a.progress = (a.progress + 0.012 * fanRate3D * step) % 1;
         placeAirArrows(a);
       });
     }
@@ -2595,6 +2621,7 @@ def get_orc_3d_plant_js() -> str:
 
   function start3DAnimation() {
     is3DActive = true;
+    lastFrameTs3D = 0;
     if (!animFrameId) {
       animFrameId = requestAnimationFrame(animate3D);
     }
@@ -2602,6 +2629,7 @@ def get_orc_3d_plant_js() -> str:
 
   function stop3DAnimation() {
     is3DActive = false;
+    lastFrameTs3D = 0;
     if (animFrameId) {
       cancelAnimationFrame(animFrameId);
       animFrameId = null;
@@ -2756,7 +2784,7 @@ def get_orc_3d_plant_js() -> str:
       const qSH = shData.Q_kW !== undefined ? shData.Q_kW.toFixed(1) : "–";
       const tOilIn = shData.T_oil_in !== undefined ? uT(shData.T_oil_in, 1) : "–";
       const tCpOut = shData.T_cp_out !== undefined ? uT(shData.T_cp_out, 1) : "–";
-      const fluidName = (res.orc && res.orc.fluid) ? res.orc.fluid : "Siklopentan";
+      const fluidName = String((res.orc && res.orc.fluid) ? res.orc.fluid : "Siklopentan").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
       html = `
         <div><b>Isıl Görev:</b> <span style="color:#ef4444;font-weight:700;">${qSH} kW</span></div>
         <div><b>Kızgın Yağ Giriş:</b> ${tOilIn}</div>
@@ -2890,6 +2918,7 @@ def get_orc_3d_plant_js() -> str:
       layWalkerRounds();
       flowStreams3D.filter(st => st.path.some(p => p[0] === "west")).forEach(layFlowStream);
       aimSun();
+      if (renderer3D) renderer3D.shadowMap.needsUpdate = true;
       if (cameraPreset3D === "iso") window.set3DCameraPreset("iso");
     }
 
@@ -2932,6 +2961,7 @@ def get_orc_3d_plant_js() -> str:
     if (waterCondenserGroup) waterCondenserGroup.visible = !isAir;
     if (accPipingGroup) accPipingGroup.visible = isAir;
     if (waterPipingGroup) waterPipingGroup.visible = !isAir;
+    if (renderer3D) renderer3D.shadowMap.needsUpdate = true;
     refreshFlowView();
 
     // Pipe colour follows temperature, ring speed follows mass flow, rotor speed follows power
@@ -3117,34 +3147,54 @@ def get_orc_3d_plant_js() -> str:
   // View Switcher (2D P&ID <-> 3D Digital Twin)
   window.switchViewMode = function(mode) {
     const svgEl = document.getElementById("schematic_svg");
+    const scroll2D = document.querySelector(".schematic-scroll");
     const container3D = document.getElementById("container_3d");
     const btn2D = document.getElementById("btn_view_2d");
     const btn3D = document.getElementById("btn_view_3d");
+    const zoomCtrl = document.getElementById("svg_zoom_controls");
+    const hud3D = document.getElementById("hud_3d_card");
+
+    if (typeof showFlowTip === "function") showFlowTip(null);
 
     if (mode === "3d") {
+      if (scroll2D) scroll2D.style.display = "none";
       if (svgEl) svgEl.style.display = "none";
+      if (zoomCtrl) zoomCtrl.style.display = "none";
       if (container3D) container3D.style.display = "block";
       if (btn2D) btn2D.classList.remove("active");
       if (btn3D) btn3D.classList.add("active");
       init3DPlant();
-      start3DAnimation();
+      if (is3DInitialized) start3DAnimation();
       on3DWindowResize();
       setTimeout(function() {
         on3DWindowResize();
       }, 50);
-      if (typeof window.recalculate === "function") {
-        window.recalculate();
-      }
       if (window.latestCalcResult) {
         window.updatePlant3D(window.latestCalcResult);
+      } else if (typeof window.recalculate === "function") {
+        window.recalculate();
       }
-      window.showPlantChange3D(window.latestPlantChange);
+      if (is3DInitialized && typeof requestAnimationFrame === "function") requestAnimationFrame(place3DLabels);
     } else {
       stop3DAnimation();
-      if (svgEl) svgEl.style.display = "block";
+      if (hoveredObject && hoveredObject.material && hoveredObject.material.emissive) {
+        hoveredObject.material.emissive.setHex(0x000000);
+      }
+      hoveredObject = null;
+      if (hud3D) hud3D.style.display = "none";
+      if (window.selected3DObject && window.selected3DObject.material && window.selected3DObject.material.emissive) {
+        window.selected3DObject.material.emissive.setHex(0x000000);
+      }
+      window.selected3DObject = null;
       if (container3D) container3D.style.display = "none";
+      if (scroll2D) scroll2D.style.display = "";
+      if (svgEl) svgEl.style.display = "block";
+      if (zoomCtrl) zoomCtrl.style.display = "inline-flex";
       if (btn2D) btn2D.classList.add("active");
       if (btn3D) btn3D.classList.remove("active");
+      if (typeof window.applySchematicViewBox === "function") window.applySchematicViewBox();
+      refreshFlowView();
+      if (typeof window.recalculate === "function") window.recalculate();
     }
   };
 

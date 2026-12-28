@@ -76,3 +76,78 @@ msgstr "Energy balance deviation"
 
 msgid "Heat Exchanger"
 msgstr "Heat Exchanger"
+
+msgid "ISI DEGISTIRICI TEKNIK SARTNAME VERI SAYFASI (DATASHEET)"
+msgstr "HEAT EXCHANGER TECHNICAL SPECIFICATION DATASHEET"
+
+msgid "Modern Isı Değiştirici Termodinamik Analiz ve Canlı Sistem Simülatörü"
+msgstr "Modern Heat Exchanger Thermodynamic Analysis and Live System Simulator"
+
+msgid "⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yükle)"
+msgstr "⚡ Quick Engineering Templates (One-Click Scenario Load)"
+
+msgid "⚙️ Eşanjör & Tesis Konfigürasyonu"
+msgstr "⚙️ Exchanger & Plant Configuration"
+
+msgid "📐 Geometri ve Malzeme"
+msgstr "📐 Geometry and Material"
+
+msgid "📊 Sonuçlar"
+msgstr "📊 Results"
+
+msgid "🏭 Canlı P&ID & 3D Dijital İkiz"
+msgstr "🏭 Live P&ID & 3D Digital Twin"
+
+msgid "🔍 Cross-Check"
+msgstr "🔍 Cross-Check"
+
+msgid "📝 Sistem Logları"
+msgstr "📝 System Logs"
+
+msgid "🚀 HESAPLA"
+msgstr "🚀 CALCULATE"
+
+msgid "Mühendislik Sürümü"
+msgstr "Engineering Release"
+
+msgid "🛠️ İleri Ayarlar (Pompa/Fan/Dil)"
+msgstr "🛠️ Advanced Settings (Pump/Fan/Language)"
+
+msgid "💾 Proje & Veri Yönetimi"
+msgstr "💾 Project & Data Management"
+
+msgid "💾 Mevcut Girdileri Kaydet (.json)"
+msgstr "💾 Save Current Inputs (.json)"
+
+msgid "Pompa Verimi (sıvı)"
+msgstr "Pump Efficiency (liquid)"
+
+msgid "Fan Verimi (gaz)"
+msgstr "Fan Efficiency (gas)"
+
+msgid "Kayıtlı verileri yükle (.json)"
+msgstr "Load saved inputs (.json)"
+
+msgid "Güncellemeyi Kontrol Et"
+msgstr "Check for Updates"
+
+msgid "Sürüm"
+msgstr "Version"
+
+msgid "⚙️ Atık Isı Baca Kazanı (WHRU) Mimarisi & Çözücü Yöntemi"
+msgstr "⚙️ Waste Heat Recovery Boiler (WHRU) Architecture & Solver"
+
+msgid "🛢️ Kızgın Yağ & Siklopentan S&T Eşanjörü (Therminol 66 / ORC)"
+msgstr "🛢️ Thermal Oil & Cyclopentane S&T Exchanger (Therminol 66 / ORC)"
+
+msgid "📊 Hesaplama Çıktıları ve Özet"
+msgstr "📊 Calculation Outputs and Summary"
+
+msgid "📥 Mühendislik Çıktıları ve Dışa Aktarma"
+msgstr "📥 Engineering Outputs and Export"
+
+msgid "📐 Eşanjör Akış Şeması"
+msgstr "📐 Exchanger Flow Schematic"
+
+msgid "🌡️ 1D Sıcaklık Profili"
+msgstr "🌡️ 1D Temperature Profile"

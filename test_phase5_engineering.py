@@ -171,7 +171,7 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
         # T_hot_in=100, T_cold_in=20, T_hot_out=30, T_cold_out=90 -> P = (90-20)/80 = 0.875, R = 1.0
         # S_max for 1 shell with R=1 is 2 / (1 + 1 + sqrt(2)) = 2 / 3.414 = 0.586. P=0.875 > S_max!
         F = _bowman_lmtd_factor(100.0, 20.0, 30.0, 90.0, C_h=1000.0, C_c=1000.0, N_shell_passes=1, warnings=warns)
-        self.assertEqual(F, 0.01)
+        self.assertEqual(F, 0.0)
         self.assertTrue(any("Sıcaklık çakışması" in w for w in warns))
 
     def test_orc_pipe_loss_watts_unit_consistency(self):
@@ -329,9 +329,9 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
 
         D_o = 0.0254  # 1 inç
         CA = 0.003
-        # Very low pressure (1 bar): calculated bending is tiny, must hit 0.75*D_o + CA
+        # Very low pressure (1 bar): calculated bending is tiny, must hit TEMA R-7.131 floor max(19.05 mm, D_o + CA)
         t_ts = tema_tubesheet_thickness(P=1.0e5, D_shell=0.3, S=115e6, pitch=0.03175, D_o=D_o, CA=CA)
-        expected_floor = 0.75 * D_o + CA
+        expected_floor = max(0.01905, D_o + CA)
         self.assertAlmostEqual(t_ts, expected_floor, places=5)
 
     def test_tema_fiv_acoustic_resonance_in_report(self):
@@ -688,7 +688,7 @@ class TestPhase5EngineeringEnhancements(unittest.TestCase):
             C_c=1000.0,
             warnings=warnings,
         )
-        self.assertEqual(f_cross, 0.01)
+        self.assertEqual(f_cross, 0.0)
         self.assertTrue(any("Sıcaklık çakışması" in w for w in warnings))
 
     def test_temperature_cross_strict_raises_and_rating_marks_infeasible(self):

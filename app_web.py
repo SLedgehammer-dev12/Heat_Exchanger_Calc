@@ -1,9 +1,12 @@
 import contextlib
+import hashlib
+import html
 import io
 import json
 import logging
 import os
 import sys
+import threading
 from typing import Any
 
 # Ensure application base directory and PyInstaller bundle directory are in sys.path
@@ -22,17 +25,14 @@ from engineering_utils import (
     to_celsius,
     to_kg_s,
 )
-from i18n import set_language
+from i18n import _, set_language
 from logging_config import setup_logging
 
 LOG_FILE = setup_logging("web")
 logger = logging.getLogger(__name__)
 
 
-import importlib
-
 import orc_live_link
-import version as _version_mod
 from app_shared import MIXTURE_PRESETS, safe_index
 from config import EXCHANGER_ALLOWED_FLOWS, EXCHANGER_TYPES, TEMA_DESIGNATIONS, TUBE_MATERIALS
 from exceptions import FluidPropertyError
@@ -55,10 +55,47 @@ from reporting import (
 )
 from standards import ache_fin_names, fouling_preset_options, tube_preset_options
 from updater import check_for_update, default_download_dir, download_release_asset
-
-if not getattr(sys, "frozen", False):
-    importlib.reload(_version_mod)
 from version import APP_NAME, VERSION
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_check_for_update(timeout: int = 3) -> dict[str, Any]:
+    return check_for_update(timeout=timeout)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_tubesheet_svg(
+    D_shell_mm: float,
+    D_o_mm: float,
+    D_i_mm: float,
+    pitch_mm: float,
+    layout_angle: str,
+    N_tubes: int,
+    tube_passes: int,
+    shell_passes: int,
+    baffle_cut: float | None,
+) -> str:
+    from tubesheet_component import generate_tubesheet_svg
+
+    return generate_tubesheet_svg(
+        D_shell_mm=D_shell_mm,
+        D_o_mm=D_o_mm,
+        D_i_mm=D_i_mm,
+        pitch_mm=pitch_mm,
+        layout_angle=layout_angle,
+        N_tubes=N_tubes,
+        tube_passes=tube_passes,
+        shell_passes=shell_passes,
+        baffle_cut=baffle_cut,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_exchanger_3d_html(geom_json: str) -> str:
+    from exchanger_3d_component import get_exchanger_3d_html
+
+    return get_exchanger_3d_html(json.loads(geom_json))
+
 
 _bwg_presets = tube_preset_options()
 _fouling_presets = fouling_preset_options()
@@ -140,6 +177,24 @@ STATE_KEY_ALIASES = {
     "k_hot": "k_hot",
     "mu_cold": "mu_cold",
     "k_cold": "k_cold",
+    # Desktop JSON schema aliases
+    "hot_mixture_data": "hot_mix_data",
+    "cold_mixture_data": "cold_mix_data",
+    "hot_mixture_basis": "hot_mix_basis",
+    "cold_mixture_basis": "cold_mix_basis",
+    "design_p_bar": "P_design_bar",
+    "design_s_mpa": "S_stress_mpa",
+    "ca_mm": "CA_mm",
+    "joint_eff": "joint_eff_str",
+    "tema_class": "tema_class_str",
+    "exchanger_type": "exch_type",
+    "baffle_spacing": "baffle_spacing_mm",
+    "tube_mat": "tube_material",
+    "hot_tube": "hot_is_tube",
+    "fin_h": "fin_h_mm",
+    "fin_t": "fin_t_mm",
+    "fin_dens": "fin_density",
+    "fin_mat": "fin_material",
 }
 
 DEFAULT_STATE = {
@@ -316,10 +371,183 @@ ENGINEERING_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+_EXTRA_UPLOAD_KEYS = {
+    "P_cond_bar",
+    "P_evap_bar",
+    "R_f_i",
+    "R_f_o",
+    "S_test_mpa",
+    "T_air_in",
+    "T_cp_in",
+    "T_cw_in",
+    "T_flue_in",
+    "T_oil_sh_in_C",
+    "UA_boilers",
+    "UA_ph",
+    "UA_sh",
+    "baffle_cut",
+    "baffle_spacing_mm",
+    "bwg_preset",
+    "bypass_ratio",
+    "cold_props_typed",
+    "delta_T_pipe_loss_C",
+    "flue_gas_cp",
+    "flue_gas_k",
+    "flue_gas_mu",
+    "flue_gas_rho",
+    "flue_typed",
+    "fouling_preset",
+    "hot_props_typed",
+    "m_cold_raw",
+    "m_cp",
+    "m_flue",
+    "m_hot_raw",
+    "m_oil",
+    "n_boilers",
+    "oil_cp",
+    "oil_fluid_sel",
+    "oil_k",
+    "oil_mu",
+    "oil_rho",
+    "orc_fluid_sel",
+    "sh_t_oil_in",
+    "shell_passes",
+    "synced_from_calc",
+    "tema_designation",
+    "tube_layout_angle",
+    "tube_passes",
+    orc_live_link.STATE_KEY,
+    orc_live_link.DESIGN_KEY,
+    orc_live_link.PARTS_KEY,
+    *(f"{prefix}_{i}" for prefix in ("m_flue", "t_flue_in", "split") for i in range(1, 6)),
+}
+ALLOWED_UPLOAD_STATE_KEYS = frozenset(DEFAULT_STATE) | frozenset(_EXTRA_UPLOAD_KEYS)
+
+
+_VOLATILE_FP_KEYS = frozenset(
+    {
+        "live_state",
+        "design",
+        "plant_parts",
+        "synced_from_calc",
+        "pending_inputs",
+        "orc_live_event",
+        "live_ack",
+        "UA_boilers",
+        "UA_ph",
+        "UA_sh",
+    }
+)
+
+
+def calc_input_fingerprint(data: dict[str, Any]) -> str:
+    """Stable SHA-256 fingerprint of calculation inputs to detect stale cached results."""
+    skip = _VOLATILE_FP_KEYS
+    if data.get("u_calc_mode") == U_MODE_OPTIONS[1]:
+        skip = skip | {"U_value", "Area"}
+    filtered = {k: v for k, v in data.items() if k not in skip}
+    payload = json.dumps(filtered, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _flatten_live_export(data: dict[str, Any]) -> dict[str, Any]:
+    """Flatten nested orc_schematic_component exportSimulationJSON() payload if present."""
+    cfg = data.get("plant_configuration")
+    if not isinstance(cfg, dict):
+        return data
+    flat = dict(data)
+    if "n_boilers" in cfg:
+        flat.setdefault("n_boilers", cfg["n_boilers"])
+    oil = cfg.get("thermal_oil") or {}
+    if isinstance(oil, dict):
+        if "fluid" in oil:
+            flat.setdefault("oil_fluid_sel", oil["fluid"])
+        if "m_total_kg_s" in oil:
+            flat.setdefault("m_oil", oil["m_total_kg_s"])
+    sh = cfg.get("superheater") or {}
+    if isinstance(sh, dict) and "UA_kW_K" in sh:
+        flat.setdefault("UA_sh", sh["UA_kW_K"])
+    ph = cfg.get("preheater_evaporator") or {}
+    if isinstance(ph, dict) and "UA_kW_K" in ph:
+        flat.setdefault("UA_ph", ph["UA_kW_K"])
+    orc = cfg.get("orc_power_cycle") or {}
+    if isinstance(orc, dict):
+        for src_k, dst_k in (
+            ("fluid", "orc_fluid_sel"),
+            ("m_cp_kg_s", "m_cp"),
+            ("P_evap_bar", "P_evap_bar"),
+            ("P_cond_bar", "P_cond_bar"),
+        ):
+            if src_k in orc:
+                flat.setdefault(dst_k, orc[src_k])
+    cond = cfg.get("condenser") or {}
+    if isinstance(cond, dict):
+        for src_k, dst_k in (
+            ("type", "condenser_type"),
+            ("multizone", "enable_multizone"),
+            ("t_subcool_C", "t_subcool"),
+        ):
+            if src_k in cond:
+                flat.setdefault(dst_k, cond[src_k])
+    if "P_evap_bar" in flat:
+        flat.setdefault("st_shell_p_des_bar", flat["P_evap_bar"])
+    live_entries = {
+        k: {"v": flat[k], "src": None}
+        for k in (
+            "n_boilers",
+            "oil_fluid_sel",
+            "m_oil",
+            "UA_sh",
+            "UA_ph",
+            "orc_fluid_sel",
+            "m_cp",
+            "P_evap_bar",
+            "P_cond_bar",
+            "condenser_type",
+            "enable_multizone",
+            "t_subcool",
+        )
+        if k in flat
+    }
+    if live_entries:
+        existing = flat.get(orc_live_link.STATE_KEY)
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        for k, entry in live_entries.items():
+            merged.setdefault(k, entry)
+        flat[orc_live_link.STATE_KEY] = merged
+    return flat
+
+
+def sanitize_loaded_state(data):
+    """Flatten live exports, map legacy/desktop aliases, and strip unknown/internal session_state keys."""
+    if not isinstance(data, dict):
+        return {}
+    cleaned = {}
+    for key, value in _flatten_live_export(data).items():
+        mapped = STATE_KEY_ALIASES.get(key, key)
+        if mapped in ALLOWED_UPLOAD_STATE_KEYS:
+            cleaned[mapped] = value
+    return cleaned
+
+
 def normalize_loaded_state(data):
-    normalized = {}
-    for key, value in data.items():
-        normalized[STATE_KEY_ALIASES.get(key, key)] = value
+    normalized = sanitize_loaded_state(data)
+
+    if normalized.get("exch_type") in EXCHANGER_TYPES:
+        normalized["exch_type"] = EXCHANGER_TYPES[normalized["exch_type"]]
+
+    if isinstance(normalized.get("joint_eff_str"), str):
+        je = normalized["joint_eff_str"].strip()
+        for opt in ("0.85 (Noktasal RT / Spot)", "1.00 (Tam RT / Full)", "0.70 (RT Yok / No RT)"):
+            if opt.startswith(je):
+                normalized["joint_eff_str"] = opt
+                break
+    if isinstance(normalized.get("tema_class_str"), str):
+        tc = normalized["tema_class_str"].strip()
+        for opt in ("R (Petrol & Ağır Sanayi)", "C (Genel Ticari Proses)", "B (Kimyasal Proses)"):
+            if opt.startswith(tc):
+                normalized["tema_class_str"] = opt
+                break
 
     flow_value = normalized.get("flow_type")
     if flow_value in FLOW_MAP_REVERSE:
@@ -379,10 +607,11 @@ def fluid_at(label, data, T_in, T_c, used, mix, basis):
         at_t[name] if at_inlet.get(name) and abs(value - at_inlet[name]) <= 1e-9 * abs(at_inlet[name]) else value
         for name, value in zip(("cp", "density", "mu", "k_cond"), used, strict=True)
     ]
-    return build_manual_fluid(data, *values)
+    return build_manual_fluid(data, *values, calc_temp_c=T_c)
 
 
-def build_manual_fluid(fluid_data, cp, density, mu, k_cond):
+def build_manual_fluid(fluid_data, cp, density, mu, k_cond, calc_temp_c=None):
+    has_dynamic = bool(fluid_data.get("property_table") or fluid_data.get("is_correlation"))
     return Fluid(
         name=fluid_data["name"],
         cp=cp,
@@ -390,6 +619,8 @@ def build_manual_fluid(fluid_data, cp, density, mu, k_cond):
         mu=mu,
         k_cond=k_cond,
         is_coolprop=False,
+        calc_temp_c=calc_temp_c,
+        property_data=fluid_data if has_dynamic else None,
     )
 
 
@@ -500,7 +731,7 @@ def crosscheck_row(result, reference_q=None):
     }
 
 
-def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
+def _render_calc_results(data, tab_results, tab_crosscheck, tab_log, current_hash=None):
     """Render previously computed results from cached data dict."""
     hx_data = data["hx_data"]
     geo_res = data.get("geo_res")
@@ -513,6 +744,9 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
     log_text = data.get("log_text", "")
     u_t_hot = data.get("u_t_hot", "°C")
     u_t_cold = data.get("u_t_cold", "°C")
+    if current_hash and data.get("input_hash") and data["input_hash"] != current_hash:
+        with tab_results:
+            st.warning("⚠️ Girdiler son hesaplamadan sonra değişti — güncel sonuçlar için yeniden **HESAPLA**'ya basın.")
     U_value = data.get("U_value", 0.0)
     Area = data.get("Area", 0.0)
 
@@ -531,7 +765,7 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
     )
 
     with tab_results:
-        st.markdown("### 📊 Hesaplama Çıktıları ve Özet")
+        st.markdown(f"### {_('📊 Hesaplama Çıktıları ve Özet')}")
         t_ho_disp = from_celsius(res_main.get("T_hot_out [C]", 0.0), u_t_hot)
         t_co_disp = from_celsius(res_main.get("T_cold_out [C]", 0.0), u_t_cold)
         q_disp = res_main.get("Q [W]", 0.0) / 1000.0
@@ -584,9 +818,9 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
             st.markdown(
                 f"""
                 <div style="display:flex; width:100%; height:26px; border-radius:6px; overflow:hidden; box-shadow:0 1px 3px rgba(0,0,0,0.1); margin:4px 0 16px 0;">
-                    <div style="width:{p_desup}%; background:#f97316; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Kızgınlık Alma: {q_desup:.1f} kW (%{p_desup:.1f})">%{p_desup:.0f}</div>
-                    <div style="width:{p_cond}%; background:#3b82f6; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Yoğuşma: {q_cond:.1f} kW (%{p_cond:.1f})">%{p_cond:.0f}</div>
-                    <div style="width:{p_sub}%; background:#10b981; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Aşırı Soğutma: {q_sub:.1f} kW (%{p_sub:.1f})">%{p_sub:.0f}</div>
+                    <div style="width:{p_desup}%; background:#c2410c; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Kızgınlık Alma: {q_desup:.1f} kW (%{p_desup:.1f})">%{p_desup:.0f}</div>
+                    <div style="width:{p_cond}%; background:#1d4ed8; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Yoğuşma: {q_cond:.1f} kW (%{p_cond:.1f})">%{p_cond:.0f}</div>
+                    <div style="width:{p_sub}%; background:#047857; display:flex; align-items:center; justify-content:center; color:#fff; font-size:11px; font-weight:bold;" title="Aşırı Soğutma: {q_sub:.1f} kW (%{p_sub:.1f})">%{p_sub:.0f}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -596,10 +830,10 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
         # Visualizations Side-by-Side in 2 columns
         c_plot1, c_plot2 = st.columns(2)
         with c_plot1:
-            st.markdown("#### 📐 Eşanjör Akış Şeması")
+            st.markdown(f"#### {_('📐 Eşanjör Akış Şeması')}")
             st.pyplot(_hx.plot_enhanced_schematic(result=res_main))
         with c_plot2:
-            st.markdown("#### 🌡️ 1D Sıcaklık Profili")
+            st.markdown(f"#### {_('🌡️ 1D Sıcaklık Profili')}")
             st.pyplot(_hx.plot_temperature_profile(res_main))
 
         # 1D Segmented Finite-Volume Detailed Distribution Expander
@@ -635,9 +869,18 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
         from mechanical import mechanical_design_report
 
         geom_for_mech = dict(report_context.get("geometry", {}))
+        t_hot_ctx = report_context.get("T_hot_in")
+        t_cold_ctx = report_context.get("T_cold_in")
+        t_shell_ctx = t_cold_ctx if report_context.get("hot_is_tube", False) else t_hot_ctx
+        if t_shell_ctx is not None:
+            geom_for_mech.setdefault("T_shell_in", t_shell_ctx)
         if geo_res:
             for k in ("v_cross", "rho_shell", "rho_tube", "api_face_velocity", "bundle_width", "bundle_length"):
-                geom_for_mech.setdefault(k, geo_res.get(k, 0.0))
+                val = geo_res.get(k)
+                if val is not None:
+                    geom_for_mech[k] = val
+                else:
+                    geom_for_mech.setdefault(k, 0.0)
 
         mech_rows = mechanical_design_report(geom_for_mech)
         if mech_rows:
@@ -652,17 +895,17 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
                     target_col = col_m1 if (idx % 2 == 0) else col_m2
                     is_ok = bool(r.get("ok", True))
                     badge = "✅ UYGUN" if is_ok else "⚠️ DİKKAT"
-                    badge_color = "#16a34a" if is_ok else "#dc2626"
+                    badge_color = "#15803d" if is_ok else "#dc2626"
                     with target_col:
                         st.markdown(
                             f"""
                             <div style="background:#ffffff; border:1px solid #e2e8f0; border-left:4px solid {badge_color}; border-radius:6px; padding:10px 14px; margin-bottom:8px;">
                                 <div style="display:flex; justify-content:space-between; align-items:center;">
-                                    <span style="font-weight:600; font-size:13px; color:#1e293b;">{r["label"]}</span>
+                                    <span style="font-weight:600; font-size:13px; color:#1e293b;">{html.escape(str(r["label"]))}</span>
                                     <span style="font-size:11px; font-weight:700; color:{badge_color}; background:#f1f5f9; padding:2px 8px; border-radius:4px;">{badge}</span>
                                 </div>
-                                <div style="font-size:15px; font-weight:700; color:#0f3a5d; margin-top:4px;">{r["value"]}</div>
-                                <div style="font-size:11.5px; color:#64748b; margin-top:2px;">Durum: <i>{r["status"]}</i></div>
+                                <div style="font-size:15px; font-weight:700; color:#0f3a5d; margin-top:4px;">{html.escape(str(r["value"]))}</div>
+                                <div style="font-size:11.5px; color:#64748b; margin-top:2px;">Durum: <i>{html.escape(str(r["status"]))}</i></div>
                             </div>
                             """,
                             unsafe_allow_html=True,
@@ -671,30 +914,31 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
         # Cached Export Document Generation (compiled once per calculation run)
         exports = data.setdefault("exports", {})
         if "tema_pdf" not in exports:
-            pdf_images = []
-            for fig_fn, caption, h_mm in (
-                (_hx.plot_enhanced_schematic, "Akış Şeması", 60.0),
-                (_hx.plot_temperature_profile, "Sıcaklık Profili", 55.0),
-            ):
-                try:
-                    fig = fig_fn(result=res_main)
-                    buf = io.BytesIO()
-                    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
-                    pdf_images.append({"buffer": buf, "caption": caption, "width_mm": 170.0, "height_mm": h_mm})
-                except Exception as exc:
-                    logger.warning("Rapor görseli üretilemedi: %s", exc)
-            if pdf_images:
-                report_context["images"] = pdf_images
+            with st.spinner("Rapor ve dışa aktarma dosyaları oluşturuluyor..."):
+                pdf_images = []
+                for fig_fn, caption, h_mm in (
+                    (_hx.plot_enhanced_schematic, "Akış Şeması", 60.0),
+                    (_hx.plot_temperature_profile, "Sıcaklık Profili", 55.0),
+                ):
+                    try:
+                        fig = fig_fn(result=res_main)
+                        buf = io.BytesIO()
+                        fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+                        pdf_images.append({"buffer": buf, "caption": caption, "width_mm": 170.0, "height_mm": h_mm})
+                    except Exception as exc:
+                        logger.warning("Rapor görseli üretilemedi: %s", exc)
+                if pdf_images:
+                    report_context["images"] = pdf_images
 
-            exports["tema_pdf"] = generate_tema_datasheet_pdf(report_context)
-            exports["report_pdf"] = build_calculation_report_pdf(report_context)
-            exports["calc_csv"] = export_calculation_csv(report_context)
-            exports["profile_csv"] = export_profile_csv(report_context)
-            exports["calc_xlsx"] = export_calculation_excel(report_context)
+                exports["tema_pdf"] = generate_tema_datasheet_pdf(report_context)
+                exports["report_pdf"] = build_calculation_report_pdf(report_context)
+                exports["calc_csv"] = export_calculation_csv(report_context)
+                exports["profile_csv"] = export_profile_csv(report_context)
+                exports["calc_xlsx"] = export_calculation_excel(report_context)
 
         # Export Grid Toolbar
         st.markdown("---")
-        st.markdown("#### 📥 Mühendislik Çıktıları ve Dışa Aktarma")
+        st.markdown(f"#### {_('📥 Mühendislik Çıktıları ve Dışa Aktarma')}")
         c_dl1, c_dl2, c_dl3 = st.columns(3)
         c_dl1.download_button(
             "📑 TEMA/API 661 Föyü (.pdf)",
@@ -756,6 +1000,7 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log):
 
 
 st.set_page_config(page_title=APP_NAME, page_icon="🌡️", layout="wide")
+set_language("en" if "EN" in str(st.session_state.get("ui_lang", "")) else "tr")
 
 st.markdown(
     """
@@ -798,6 +1043,8 @@ st.markdown(
         color: #ffffff;
         box-shadow: 0 4px 14px rgba(15, 58, 93, 0.15);
         display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
         justify-content: space-between;
         align-items: center;
     }
@@ -888,9 +1135,9 @@ st.markdown(
     }
     .stTabs [data-baseweb="tab"] {
         border-radius: 8px;
-        padding: 9px 18px;
+        padding: 8px 10px;
         font-weight: 600;
-        font-size: 13.5px;
+        font-size: 13px;
         background-color: transparent;
         color: #475569;
         transition: all 0.2s ease;
@@ -1093,6 +1340,15 @@ st.markdown(
         box-shadow: 0 4px 12px rgba(15, 58, 93, 0.2) !important;
         transform: translateY(-1px) !important;
     }
+    [data-testid="stMetricValue"] {
+        font-size: clamp(1.05rem, 1.8vw, 1.55rem) !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+    }
+    [data-testid="stMetricLabel"] {
+        white-space: normal !important;
+        overflow-wrap: break-word !important;
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -1102,10 +1358,10 @@ st.markdown(
     f"""
 <div class="app-header-banner">
     <div>
-        <div class="app-header-title">🌡️ {APP_NAME}</div>
-        <div class="app-header-sub">Modern Isı Değiştirici Termodinamik Analiz ve Canlı Sistem Simülatörü</div>
+        <div class="app-header-title">🌡️ {html.escape(str(APP_NAME))}</div>
+        <div class="app-header-sub">{html.escape(_("Modern Isı Değiştirici Termodinamik Analiz ve Canlı Sistem Simülatörü"))}</div>
     </div>
-    <div class="app-header-badge">v{VERSION} | Mühendislik Sürümü</div>
+    <div class="app-header-badge">v{html.escape(str(VERSION))} | {html.escape(_("Mühendislik Sürümü"))}</div>
 </div>
 """,
     unsafe_allow_html=True,
@@ -1137,16 +1393,16 @@ orc_live_link.apply_event(
 )
 
 # --- SIDEBAR: Yapılandırılmış ve Ergonomik Kontroller ---
-with st.sidebar.expander("🛠️ İleri Ayarlar (Pompa/Fan/Dil)", expanded=False):
+with st.sidebar.expander(_("🛠️ İleri Ayarlar (Pompa/Fan/Dil)"), expanded=False):
     pump_eff = st.slider(
-        "Pompa Verimi (sıvı)", 0.05, 1.0, float(get_val("pump_efficiency") or 0.70), 0.01, key="cfg_pump_efficiency"
+        _("Pompa Verimi (sıvı)"), 0.05, 1.0, float(get_val("pump_efficiency") or 0.70), 0.01, key="cfg_pump_efficiency"
     )
-    fan_eff = st.slider("Fan Verimi (gaz)", 0.05, 1.0, float(get_val("fan_efficiency") or 0.60), 0.01)
-    _ui_lang = st.selectbox("Dil / Language", ["Türkçe (TR)", "English (EN)"], index=0)
+    fan_eff = st.slider(_("Fan Verimi (gaz)"), 0.05, 1.0, float(get_val("fan_efficiency") or 0.60), 0.01)
+    _ui_lang = st.selectbox("Dil / Language", ["Türkçe (TR)", "English (EN)"], index=0, key="ui_lang")
     set_language("en" if "EN" in _ui_lang else "tr")
 
-with st.sidebar.expander("💾 Proje & Veri Yönetimi", expanded=False):
-    uploaded_file = st.file_uploader("Kayıtlı verileri yükle (.json)", type=["json"])
+with st.sidebar.expander(_("💾 Proje & Veri Yönetimi"), expanded=False):
+    uploaded_file = st.file_uploader(_("Kayıtlı verileri yükle (.json)"), type=["json"])
     if uploaded_file is not None:
         try:
             loaded_data = normalize_loaded_state(json.load(uploaded_file))
@@ -1160,35 +1416,44 @@ with st.sidebar.expander("💾 Proje & Veri Yönetimi", expanded=False):
             logger.exception("Saved input file could not be loaded.")
             st.error(f"Dosya yüklenemedi: {exc}")
 
-    st.caption(f"Sürüm: v{VERSION}")
+    st.caption(f"{_('Sürüm')}: v{VERSION}")
     if "update_checked" not in st.session_state:
         st.session_state["update_checked"] = True
-        st.session_state["update_result"] = check_for_update(timeout=3)
+        st.session_state["update_result"] = _cached_check_for_update(timeout=3)
     update_result = st.session_state.get("update_result")
     if update_result and update_result.get("update_available"):
         st.warning(update_result["message"])
-        target_dir = st.text_input(
-            "İndirme klasörü",
-            value=st.session_state.get("update_download_dir", default_download_dir()),
-            key="update_download_dir",
-        )
-        if st.button("Güncelleme Paketini İndir"):
-            try:
-                with st.status("Güncelleme indiriliyor...", expanded=False):
-                    download_result = download_release_asset(update_result, target_dir, app_kind="web", timeout=120)
-                st.success(f"İndirildi: {download_result['path']}")
-                logger.info("Update downloaded: %s (%s bytes)", download_result["path"], download_result["size"])
-            except Exception as exc:
-                logger.exception("Update download failed.")
-                st.error(f"Güncelleme indirilemedi: {exc}")
+        allow_local_updater = getattr(sys, "frozen", False) or os.environ.get("ALLOW_LOCAL_UPDATER") == "1"
+        if allow_local_updater:
+            target_dir = st.text_input(
+                "İndirme klasörü",
+                value=st.session_state.get("update_download_dir", default_download_dir()),
+                key="update_download_dir",
+            )
+            if st.button("Güncelleme Paketini İndir"):
+                try:
+                    with st.status("Güncelleme indiriliyor...", expanded=False):
+                        download_result = download_release_asset(update_result, target_dir, app_kind="web", timeout=120)
+                    st.success(f"İndirildi: {download_result['path']}")
+                    if not download_result.get("sha256_verified"):
+                        st.warning(
+                            "Not: Yayın SHA256 doğrulama özeti içermiyordu; dosyayı çalıştırmadan önce kaynağını doğrulayın."
+                        )
+                    logger.info("Update downloaded: %s (%s bytes)", download_result["path"], download_result["size"])
+                except Exception as exc:
+                    logger.exception("Update download failed.")
+                    st.error(f"Güncelleme indirilemedi: {exc}")
+        elif update_result.get("release_url"):
+            st.link_button("Sürüm Sayfasını Aç", update_result["release_url"])
     elif update_result and not update_result.get("ok"):
         st.info(update_result.get("message"))
-    if st.button("Güncellemeyi Kontrol Et"):
+    if st.button(_("Güncellemeyi Kontrol Et")):
+        _cached_check_for_update.clear()
         st.session_state["update_result"] = check_for_update(timeout=5)
         st.rerun()
 
 # --- HIZLI MÜHENDİSLİK ŞABLONLARI ---
-with st.expander("⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yükle)", expanded=False):
+with st.expander(_("⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yükle)"), expanded=False):
     st.caption("Farklı eşanjör tiplerini ve çalışma koşullarını hazır parametrelerle anında test edin:")
     p_c1, p_c2, p_c3 = st.columns(3)
     for col, (p_id, p_info) in zip((p_c1, p_c2, p_c3), ENGINEERING_PRESETS.items(), strict=False):
@@ -1205,17 +1470,17 @@ with st.expander("⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yük
 
 tab_config, tab_geom, tab_results, tab_orc, tab_crosscheck, tab_log = st.tabs(
     [
-        "⚙️ Eşanjör & Tesis Konfigürasyonu",
-        "📐 Geometri ve Malzeme",
-        "📊 Sonuçlar",
-        "🏭 Canlı P&ID & 3D Dijital İkiz",
-        "🔍 Cross-Check",
-        "📝 Sistem Logları",
+        _("⚙️ Eşanjör & Tesis Konfigürasyonu"),
+        _("📐 Geometri ve Malzeme"),
+        _("📊 Sonuçlar"),
+        _("🏭 Canlı P&ID & 3D Dijital İkiz"),
+        _("🔍 Cross-Check"),
+        _("📝 Sistem Logları"),
     ]
 )
 
 with tab_config:
-    st.markdown("### ⚙️ Eşanjör & Tesis Konfigürasyonu")
+    st.markdown(f"### {_('⚙️ Eşanjör & Tesis Konfigürasyonu')}")
     st.caption(
         "Termodinamik çözücü mimarisi, akışkan özellikleri, WHRU Atık Isı Kazanları, TEMA S&T ve ORC çevrim parametreleri."
     )
@@ -1224,7 +1489,7 @@ with tab_config:
 
     with cfg_col1:
         st.markdown(
-            '<div class="side-card-header hot">⚙️ Atık Isı Baca Kazanı (WHRU) Mimarisi & Çözücü Yöntemi</div>',
+            f'<div class="side-card-header hot">{html.escape(_("⚙️ Atık Isı Baca Kazanı (WHRU) Mimarisi & Çözücü Yöntemi"))}</div>',
             unsafe_allow_html=True,
         )
         exch_type_label = st.selectbox(
@@ -1291,6 +1556,10 @@ with tab_config:
                     key="cfg_enable_multizone",
                 )
                 if enable_multizone:
+                    if glide_c > 0:
+                        st.info(
+                            "3 bölgeli yoğuşturucu analizi sabit doyma sıcaklığı (T_sat) kullanır; zeotropik glide yalnızca tek bölgeli yoğuşturucuda uygulanır."
+                        )
                     t_subcool = st.number_input(
                         "Aşırı Soğutma Hedefi T_sub (°C)",
                         value=float(get_val("t_subcool") or 95.0),
@@ -1505,7 +1774,7 @@ with tab_config:
 
     with cfg_col2:
         st.markdown(
-            '<div class="side-card-header cold">🛢️ Kızgın Yağ & Siklopentan S&T Eşanjörü (Therminol 66 / ORC)</div>',
+            f'<div class="side-card-header cold">{html.escape(_("🛢️ Kızgın Yağ & Siklopentan S&T Eşanjörü (Therminol 66 / ORC)"))}</div>',
             unsafe_allow_html=True,
         )
 
@@ -2031,9 +2300,10 @@ with tab_geom:
                 index=matched_idx,
             )
             geom_dict["k_wall"] = mat_options[tube_material]
+            geom_dict["tube_material"] = tube_material
             current_data["tube_material"] = tube_material
 
-            if FLOW_MAP[flow_type].startswith("cross"):
+            if exch_type_internal == "finned_tube":
                 pitch_mm = st.number_input("Transverse Pitch (mm)", value=float(get_val("pitch_mm")))
                 if pitch_mm <= D_o_mm:
                     st.error(
@@ -2113,6 +2383,7 @@ with tab_geom:
                 index=safe_index(["Soğuk Akışkan", "Sıcak Akışkan"], get_val("hot_is_tube")),
             )
             hot_is_tube = hot_is_tube_str == "Sıcak Akışkan"
+            geom_dict["hot_is_tube"] = bool(hot_is_tube)
             current_data["hot_is_tube"] = hot_is_tube_str
 
             fouling_labels = [lbl for lbl, _v in _fouling_presets]
@@ -2136,7 +2407,7 @@ with tab_geom:
                 '<div class="side-card-header" style="background:#f1f5f9; color:#0f3a5d; border-left:4px solid #0f3a5d;">🪶 Kanatçıklar (Fins)</div>',
                 unsafe_allow_html=True,
             )
-            if not FLOW_MAP[flow_type].startswith("cross"):
+            if exch_type_internal != "finned_tube":
                 st.caption(
                     "Kanatçık alanı özellikle çapraz akış/finned tube ön tasarımı için anlamlıdır; counter/parallel modda hesaba katılmaz."
                 )
@@ -2264,15 +2535,13 @@ with tab_geom:
                 f"Gövde İç Çapı = {D_shell_mm:.1f} mm, Do = {D_o_mm:.1f} mm, "
                 f"Pitch = {geom_dict.get('pitch', D_o_mm * 1.25 / 1000.0) * 1000.0:.1f} mm | {tube_passes} Geçiş"
             )
-            from tubesheet_component import generate_tubesheet_svg
-
             ts_pitch = geom_dict.get("pitch", (D_o_mm * 1.25) / 1000.0) * 1000.0
-            ts_svg = generate_tubesheet_svg(
-                D_shell_mm=D_shell_mm,
-                D_o_mm=D_o_mm,
-                D_i_mm=D_i_mm,
-                pitch_mm=ts_pitch,
-                layout_angle=layout_angle,
+            ts_svg = _cached_tubesheet_svg(
+                D_shell_mm=float(D_shell_mm),
+                D_o_mm=float(D_o_mm),
+                D_i_mm=float(D_i_mm),
+                pitch_mm=float(ts_pitch),
+                layout_angle=str(layout_angle),
                 N_tubes=int(N_tubes),
                 tube_passes=int(tube_passes),
                 shell_passes=int(shell_passes),
@@ -2282,13 +2551,14 @@ with tab_geom:
 
     if u_calc_mode != U_MODE_OPTIONS[0]:
         with st.expander("🔬 3D Eşanjör Modeli (girilen geometriyle)", expanded=False):
-            from exchanger_3d_component import get_exchanger_3d_html
-
             geom_3d = {**current_data, "exchanger_type": exch_type_internal, "hot_is_tube": hot_is_tube}
             # Shell inputs are hidden for crossflow; use the same values as the 2D tubesheet, not the model's defaults
             geom_3d.update(D_shell_mm=D_shell_mm, tube_passes=int(tube_passes), tube_layout_angle=layout_angle)
             geom_3d["pitch_mm"] = geom_dict.get("pitch", D_o_mm * 1.25 / 1000.0) * 1000.0
-            _st_components.html(get_exchanger_3d_html(geom_3d), height=620)
+            _st_components.html(
+                _cached_exchanger_3d_html(json.dumps(geom_3d, sort_keys=True, ensure_ascii=False, default=str)),
+                height=620,
+            )
 
 with tab_orc:
     st.markdown("### 🏭 Tümleşik ORC & Kızgın Yağ Döngüsü Canlı P&ID ve 3D Dijital İkiz Simülatörü")
@@ -2325,7 +2595,7 @@ with tab_orc:
     orc_live_link.render_live(st.session_state, current_data)
 
 st.sidebar.download_button(
-    label="💾 Mevcut Girdileri Kaydet (.json)",
+    label=_("💾 Mevcut Girdileri Kaydet (.json)"),
     data=save_state(current_data),
     file_name="heat_exchanger_save.json",
     mime="application/json",
@@ -2407,8 +2677,10 @@ if is_cond_chk or is_evap_chk:
         validation_errors.append("İki-fazlı hesaplamalar için buharlaşma gizli ısısı (h_fg) sıfırdan büyük olmalıdır.")
     if glide_c < 0:
         validation_errors.append("Sıcaklık kayması (glide) negatif olamaz.")
-    if t_subcool < 0:
-        validation_errors.append("Aşırı soğutma derecesi (subcooling) negatif olamaz.")
+    if is_cond_chk and enable_multizone and t_subcool >= T_hot_in:
+        validation_errors.append(
+            f"Aşırı soğutma hedef sıcaklığı ({t_subcool:.1f} °C), sıcak akışkan giriş sıcaklığından ({T_hot_in:.1f} °C) düşük olmalıdır."
+        )
 
 # 6. Manuel Akışkan Termofiziksel Özellik Kontrolleri
 if (
@@ -2452,14 +2724,16 @@ if not hata_var:
         elif hot_data["is_coolprop"]:
             hot_fluid_obj = Fluid(name=hot_data["name"], is_coolprop=True, calc_temp_c=T_hot_in)
         else:
-            hot_fluid_obj = build_manual_fluid(hot_data, cp_hot, density_hot, mu_hot, k_hot)
+            hot_fluid_obj = build_manual_fluid(hot_data, cp_hot, density_hot, mu_hot, k_hot, calc_temp_c=T_hot_in)
 
         if cold_data.get("is_iapws"):
             cold_fluid_obj = Fluid(name=cold_data["name"], is_iapws=True, calc_temp_c=T_cold_in)
         elif cold_data["is_coolprop"]:
             cold_fluid_obj = fluid_at(cold_fluid_sel, cold_data, T_cold_in, T_cold_in, (), None, None)
         else:
-            cold_fluid_obj = build_manual_fluid(cold_data, cp_cold, density_cold, mu_cold, k_cold)
+            cold_fluid_obj = build_manual_fluid(
+                cold_data, cp_cold, density_cold, mu_cold, k_cold, calc_temp_c=T_cold_in
+            )
 
         # 1. Şimdi yoğunlukları bildiğimize göre debileri kg/s'e çevirelim
         rho_h = hot_fluid_obj.density
@@ -2490,19 +2764,27 @@ with c_act_info:
         st.caption("ℹ️ Girdilerinizi tamamladıktan sonra hesaplamayı başlatmak için 'HESAPLA' butonuna basın.")
 
 with c_act_btn:
-    run_calc = st.button("🚀 HESAPLA", use_container_width=True, type="primary", disabled=hata_var)
+    run_calc = st.button(_("🚀 HESAPLA"), use_container_width=True, type="primary", disabled=hata_var)
 
 if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY)):
     # --- Logging Setup for this Run ---
     log_stream = io.StringIO()
     handler = logging.StreamHandler(log_stream)
     handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", "%H:%M:%S"))
+    current_tid = threading.get_ident()
+
+    def _thread_filter(record: logging.LogRecord, _tid: int = current_tid) -> bool:
+        return record.thread == _tid
+
+    handler.addFilter(_thread_filter)
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.DEBUG)
     handler._streamlit_run_handler = True  # type: ignore[attr-defined]
     root_logger.addHandler(handler)
 
+    spinner_stack = contextlib.ExitStack()
+    spinner_stack.enter_context(st.spinner("Hesaplanıyor..."))
     try:
         root_logger.info("Hesaplama başlatıldı.")
         hx = FinTubeHeatExchanger(
@@ -2553,7 +2835,7 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
                             m_hot,
                             m_cold,
                             T_hot_in=T_hot_in,
-                            T_sat=T_hot_in if glide_c <= 0 else (T_hot_in - glide_c / 2.0),
+                            T_sat=T_hot_in,
                             T_cold_in=T_cold_in,
                             h_fg=h_fg,
                             T_subcool=t_subcool,
@@ -2601,8 +2883,7 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
                         current_data["cold_mix_data"],
                         current_data["cold_mix_basis"],
                     )
-                    _m_hot = to_kg_s(m_hot_raw, u_m_hot, _hf.density)
-                    _m_cold = to_kg_s(m_cold_raw, u_m_cold, _cf.density)
+                    # Mass flow rate is conserved from inlet density; do not recompute with midpoint density
                     _hx = FinTubeHeatExchanger(
                         _hf,
                         _cf,
@@ -2675,6 +2956,7 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
         report_context = {
             "methods": {
                 "Hesap amacı": calc_purpose,
+                "Eşanjör tipi": exch_type_label,
                 "Akış tipi": flow_type,
                 "Akış tipi internal": FLOW_MAP[flow_type],
                 "Ana çözücü": solver_method,
@@ -2693,8 +2975,8 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
                 "A": Area,
             },
             "fluids": {
-                "hot": fluid_report_data(hot_fluid_sel, hot_data, hot_fluid_obj),
-                "cold": fluid_report_data(cold_fluid_sel, cold_data, cold_fluid_obj),
+                "hot": fluid_report_data(hot_fluid_sel, hot_data, hx.hot_fluid),
+                "cold": fluid_report_data(cold_fluid_sel, cold_data, hx.cold_fluid),
             },
             "geometry": geom_dict,
             "geo_result": geo_res,
@@ -2727,22 +3009,30 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
             "Area": Area,
             "u_t_hot": u_t_hot,
             "u_t_cold": u_t_cold,
+            "input_hash": calc_input_fingerprint(current_data),
         }
         st.session_state.calc_cache = calc_cache
         st.session_state[orc_live_link.RECALC_KEY] = False
         if run_calc:  # yeni bir tasarım hesabı: hesaplanan eşanjörün UA değeri ve tasarım noktası bu hesaptan alınır
             orc_live_link.new_design(st.session_state, current_data, float(U_value * Area) / 1000.0)
     finally:
+        spinner_stack.close()
         root_logger.removeHandler(handler)
         handler.close()
 
     st.rerun()
 
 if "calc_cache" in st.session_state and not hata_var:
-    _render_calc_results(st.session_state.calc_cache, tab_results, tab_crosscheck, tab_log)
+    _render_calc_results(
+        st.session_state.calc_cache,
+        tab_results,
+        tab_crosscheck,
+        tab_log,
+        current_hash=calc_input_fingerprint(current_data),
+    )
 else:
     with tab_results:
-        st.markdown("### 📊 Hesaplama Çıktıları ve Özet")
+        st.markdown(f"### {_('📊 Hesaplama Çıktıları ve Özet')}")
         st.info(
             "ℹ️ Henüz hesaplama çalıştırılmadı. Girdilerinizi belirledikten sonra alt paneldeki **'🚀 HESAPLA'** "
             "butonuna basarak ısı yükü (Q), sıcaklık profili, U katsayısı ve 1D sayısal dilimli (finite-volume) dağılımı görüntüleyebilirsiniz."

@@ -88,6 +88,7 @@ from config import (
     SIEDER_TATE_ITERATIONS,
     SUPPORTED_FLOW_TYPES,
     TEMA_RHO_V2_LIMIT,
+    TEMA_RHO_V2_LIMIT_EROSIVE,
     TUBE_WALL_ROUGHNESS,
     USE_BELL_DELAWARE,
 )
@@ -143,13 +144,12 @@ def _properties_from_iapws(calc_temp_c: float, pressure: float) -> tuple[float, 
     mu = None
     k = None
     try:
-        from iapws import IAPWS97_Transport
-
-        transp = IAPWS97_Transport(T=T_K)
-        mu = transp.mu
-        k = transp.k
-    except (ImportError, Exception):
-        pass
+        transp = IAPWS97(T=T_K, P=P_MPa)
+        mu = getattr(transp, "mu", None)
+        k = getattr(transp, "k", None)
+    except Exception:
+        mu = None
+        k = None
     # Fallback: use CoolProp for transport properties if IAPWS transport unavailable
     if mu is None and COOLPROP_AVAILABLE:
         with contextlib.suppress(Exception):
@@ -182,8 +182,7 @@ def _fin_efficiency(
         r_o = D_o / 2.0
         # Schmidt: X_M kısa, X_L uzun kenar (β ≥ 1); şaşırtmalı dizilişte hücre altıgendir
         if staggered:
-            x_m, x_l = pitch / 2.0, np.hypot(pitch / 2.0, pitch_parallel) / 2.0
-            x_m, x_l = min(x_m, pitch_parallel), max(x_m, x_l)
+            x_m, x_l = sorted((pitch / 2.0, np.hypot(pitch / 2.0, pitch_parallel) / 2.0))
             coefficient, offset = 1.27, 0.3
         else:
             x_m, x_l = sorted((pitch / 2.0, pitch_parallel / 2.0))
@@ -236,9 +235,133 @@ def _bundle_diameter(D_shell: float) -> float:
 def _bell_crossflow_area(D_shell: float, D_o: float, pitch: float, baffle_spacing: float, layout: str = "30") -> float:
     """Gövde ekseninde en dar çapraz akış alanı S_m [m²] (Taborek)."""
     D_otl = _bundle_diameter(D_shell)
-    pitch_eff = pitch * {"45": 0.707, "60": 0.866}.get(str(layout), 1.0)
+    pitch_eff = pitch * {"45": 0.707, "60": 0.866}.get(str(layout).replace("°", "").strip(), 1.0)
     gap = D_shell - D_otl + max(0.0, D_otl - D_o) / pitch_eff * (pitch - D_o)
     return baffle_spacing * gap
+
+
+def _bell_ideal_nu(Re_cross: float, Pr: float, layout_angle: str = "30") -> float:
+    """Layout-aware ideal tube-bank Nusselt number with smooth Re=800..1200 transition."""
+    re = max(1.0, float(Re_cross))
+    pr_term = max(1e-6, float(Pr)) ** 0.36
+    is_inline = str(layout_angle).replace("°", "").strip() == "90"
+
+    def _low(r: float) -> float:
+        return (0.9 * (r**0.4) if r < 100.0 else 0.52 * (r**0.5)) * pr_term
+
+    def _high(r: float) -> float:
+        if r >= 200000.0:
+            return 0.021 * (r**0.84) * pr_term
+        # Zukauskas staggered (with (S_T/S_L)^0.2 ≈ 1.03 for 30° triangular) vs inline
+        if is_inline:
+            return 0.27 * (r**0.63) * pr_term
+        st_sl = {"30": 1.155, "60": 2.0, "45": 1.414}.get(str(layout_angle).replace("°", "").strip(), 1.155)
+        return 0.35 * (st_sl**0.2) * (r**0.60) * pr_term
+
+    if re <= 800.0:
+        return _low(re)
+    if re >= 1200.0:
+        return _high(re)
+    w = (re - 800.0) / 400.0
+    return (1.0 - w) * _low(re) + w * _high(re)
+
+
+def _bell_delaware_shell_dp(
+    m_out: float,
+    rho: float,
+    mu: float,
+    D_shell: float,
+    D_o: float,
+    pitch: float,
+    L: float,
+    baffle_spacing: float,
+    baffle_cut: float,
+    layout_angle: str,
+    j_factors: dict[str, float],
+    tube_count: int = 0,
+    shell_passes: int = 1,
+) -> float:
+    """Bell-Delaware shell-side pressure drop (crossflow + window + end zones, turbulent & laminar)."""
+    n_passes = max(1, int(shell_passes))
+    bc = max(0.05, min(0.45, float(baffle_cut)))
+    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout_angle) / n_passes
+    G_c = m_out / max(S_m, 1e-6)
+    Re_c = max(1.0, G_c * D_o / max(mu, 1e-12))
+    is_inline = str(layout_angle).replace("°", "").strip() == "90"
+    p_ratio = pitch / max(D_o, 1e-6)
+
+    def _f_turb(re: float) -> float:
+        if is_inline:
+            return (0.044 + 0.08 * p_ratio / max(0.1, (p_ratio - 1.0) ** (0.43 + 1.13 / p_ratio))) * (re**-0.15)
+        return (0.25 + 0.118 / max(0.1, (p_ratio - 1.0) ** 1.08)) * (re**-0.16)
+
+    f_lam = (35.0 if is_inline else 45.0) / Re_c
+    if Re_c < 100.0:
+        f_i = f_lam
+    elif Re_c > 300.0:
+        f_i = _f_turb(Re_c)
+    else:
+        w = (Re_c - 100.0) / 200.0
+        f_i = (1.0 - w) * f_lam + w * _f_turb(Re_c)
+    f_i = max(0.05, min(50.0, f_i))
+
+    row_pitch = pitch * {"30": 0.866, "45": 0.707, "60": 0.5}.get(str(layout_angle).replace("°", "").strip(), 1.0)
+    N_c = max(1, int(D_shell * (1.0 - 2.0 * bc) / max(row_pitch, 1e-6)))
+    N_cw = max(1, int(0.8 * D_shell * bc / max(row_pitch, 1e-6)))
+    N_b = max(1, int(L / max(baffle_spacing, 1e-6) - 1))
+
+    dp_bi = 2.0 * f_i * N_c * (G_c**2) / max(rho, 1e-6)
+    theta_ds = 2.0 * np.arccos(1.0 - 2.0 * bc)
+    S_wg = (D_shell**2 / 8.0) * (theta_ds - np.sin(theta_ds))
+    if tube_count > 0:
+        D_ctl = max(_bundle_diameter(D_shell) - D_o, 1e-6)
+        theta_ctl = 2.0 * np.arccos(min(1.0, D_shell / D_ctl * (1.0 - 2.0 * bc)))
+        F_w = (theta_ctl - np.sin(theta_ctl)) / (2.0 * np.pi)
+        S_wt = F_w * tube_count * (np.pi * D_o**2 / 4.0)
+    else:
+        F_w = 0.0
+        S_wt = 0.0
+    S_w = max(1e-6, (S_wg - S_wt) / n_passes)
+    G_w = m_out / np.sqrt(max(S_m * S_w, 1e-12))
+
+    dp_wi_turb = (2.0 + 0.6 * N_cw) * (G_w**2) / (2.0 * max(rho, 1e-6))
+    perim_w = (
+        np.pi * D_o * max(1, tube_count) * (F_w if tube_count > 0 else 0.0) + D_shell * theta_ds / 2.0
+    ) / n_passes
+    D_w = max(1e-3, 4.0 * S_w / max(1e-4, perim_w))
+    dp_wi_lam = 26.0 * mu * G_w / max(rho, 1e-6) * (
+        N_cw / max(pitch - D_o, 1e-4) + baffle_spacing / max(D_w**2, 1e-6)
+    ) + (G_w**2) / max(rho, 1e-6)
+    if Re_c < 100.0:
+        dp_wi = dp_wi_lam
+    elif Re_c > 300.0:
+        dp_wi = dp_wi_turb
+    else:
+        w = (Re_c - 100.0) / 200.0
+        dp_wi = (1.0 - w) * dp_wi_lam + w * dp_wi_turb
+
+    # Analytical Bell-Delaware hydraulic bypass & leakage factors (R_b, R_l)
+    F_bp = float(j_factors.get("F_bp", 0.0))
+    r_lm = float(j_factors.get("r_lm", 0.0))
+    r_s = float(j_factors.get("r_s", 0.0))
+    r_ss = float(j_factors.get("r_ss", 0.0))
+    if "F_bp" in j_factors:
+        c_bp = 3.7 if Re_c >= 100.0 else 4.5
+        R_b = (
+            max(0.2, min(1.0, float(np.exp(-c_bp * F_bp * (1.0 - (2.0 * r_ss) ** (1.0 / 3.0)))))) if r_ss < 0.5 else 1.0
+        )
+    else:
+        R_b = max(0.2, min(1.0, j_factors.get("J_b", 1.0) ** 1.5))
+    if "r_lm" in j_factors and r_lm > 0.0:
+        p_rl = -0.15 * (1.0 + r_s) + 0.8
+        R_l = max(0.2, min(1.0, float(np.exp(-1.33 * (1.0 + r_s) * (r_lm**p_rl)))))
+    elif "r_lm" in j_factors:
+        R_l = 1.0
+    else:
+        R_l = max(0.2, min(1.0, j_factors.get("J_l", 1.0)))
+
+    dp_single_pass = ((N_b - 1) * dp_bi * R_b + N_b * dp_wi) * R_l + 2.0 * dp_bi * (1.0 + N_cw / max(1, N_c)) * R_b
+    return float(n_passes * dp_single_pass)
 
 
 def _bell_delaware_shell_h(
@@ -274,7 +397,7 @@ def _bell_delaware_shell_h(
     J_s = float(ht.unequal_baffle_spacing_Bell(baffles=N_b, baffle_spacing=baffle_spacing))
 
     S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout)
-    row_pitch = pitch * {"30": 0.866, "45": 0.707, "60": 0.5}.get(str(layout), 1.0)
+    row_pitch = pitch * {"30": 0.866, "45": 0.707, "60": 0.5}.get(str(layout).replace("°", "").strip(), 1.0)
     N_c = max(1, int(D_shell * (1.0 - 2.0 * bc) / row_pitch))
     bypass = min(0.7, baffle_spacing * (D_shell - D_otl) / S_m)
     J_b = float(ht.bundle_bypassing_Bell(bypass_area_fraction=bypass, seal_strips=0, crossflow_rows=N_c))
@@ -289,8 +412,20 @@ def _bell_delaware_shell_h(
     if Re_shell < 100:
         J_r = float(ht.laminar_correction_Bell(Re=max(1.0, Re_shell), total_row_passes=N_c * (N_b + 1)))
 
+    r_lm = (S_sb + S_tb) / max(S_m, 1e-9)
+    r_s = S_sb / max(S_sb + S_tb, 1e-9)
     h_o = h_id * J_c * J_l * J_b * J_s * J_r
-    return float(h_o), {"J_c": J_c, "J_l": J_l, "J_b": J_b, "J_s": J_s, "J_r": J_r}
+    return float(h_o), {
+        "J_c": J_c,
+        "J_l": J_l,
+        "J_b": J_b,
+        "J_s": J_s,
+        "J_r": J_r,
+        "F_bp": bypass,
+        "r_lm": r_lm,
+        "r_s": r_s,
+        "r_ss": 0.0,
+    }
 
 
 class Fluid:
@@ -307,6 +442,7 @@ class Fluid:
         pressure: float = 101325,
         h_fg: float | None = None,
         single_phase: bool = True,
+        property_data: dict | None = None,
     ):
         self.name = name
         self.is_coolprop = is_coolprop
@@ -319,6 +455,7 @@ class Fluid:
         self.t_sat_at_p = None
         self.single_phase = single_phase
         self.h_fg = h_fg  # gizli (latent) ısı [J/kg] — iki-faz çözücü için
+        self._property_data = property_data
 
         if is_iapws:
             if calc_temp_c is None:
@@ -328,7 +465,13 @@ class Fluid:
             self.cp, self.density, self.mu, self.k_cond = _properties_from_iapws(calc_temp_c, pressure)
             self.property_source = "IAPWS-IF97"
             self.t_crit = 373.946
-            self.t_sat_at_p = IAPWS97(P=pressure / 1e6, x=0).T - 273.15 if IAPWS_AVAILABLE else None
+            if IAPWS_AVAILABLE and pressure < 22.064e6:
+                try:
+                    self.t_sat_at_p = IAPWS97(P=pressure / 1e6, x=0).T - 273.15
+                except Exception:
+                    self.t_sat_at_p = None
+            else:
+                self.t_sat_at_p = None
 
         elif is_coolprop:
             if calc_temp_c is None:
@@ -410,20 +553,33 @@ class Fluid:
         if andrade_a is not None and andrade_b is not None:
             t_k = max(1.0, T_c + 273.15)
             return float(np.exp(andrade_a + andrade_b / t_k))
+        if self._property_data is not None:
+            try:
+                from fluids_db import materialize_fluid_data
+
+                val = materialize_fluid_data(self._property_data, T_c).get("mu")
+                if val is not None and val > 0:
+                    return float(val)
+            except Exception:
+                pass
         try:
             if self.is_iapws and IAPWS_AVAILABLE:
-                from iapws import IAPWS97_Transport
-
-                return IAPWS97_Transport(T=T_c + 273.15).mu
-            if self.is_coolprop and COOLPROP_AVAILABLE:
+                mu_val = getattr(IAPWS97(T=T_c + 273.15, P=self.pressure / 1e6), "mu", None)
+                if mu_val is not None:
+                    return float(mu_val)
+                if COOLPROP_AVAILABLE:
+                    with contextlib.suppress(Exception):
+                        return float(CP.PropsSI("V", "T", T_c + 273.15, "P", self.pressure, "Water"))
+            p_fallback = max(101325.0, float(self.pressure or 101325.0))
+            cp_name = self.name if self.is_coolprop else (self._property_data or {}).get("coolprop_name")
+            if cp_name and COOLPROP_AVAILABLE:
                 T_K = T_c + 273.15
-                name = self.name
                 try:
-                    return CP.PropsSI("V", "T", T_K, "P", self.pressure, name)
+                    return CP.PropsSI("V", "T", T_K, "P", p_fallback, cp_name)
                 except Exception:
                     try:
-                        incomp_name = name if name.startswith("INCOMP::") else f"INCOMP::{name}"
-                        return CP.PropsSI("V", "T", T_K, "P", 101325.0, incomp_name)
+                        incomp_name = cp_name if cp_name.startswith("INCOMP::") else f"INCOMP::{cp_name}"
+                        return CP.PropsSI("V", "T", T_K, "P", p_fallback, incomp_name)
                     except Exception:
                         pass
         except Exception:
@@ -432,18 +588,28 @@ class Fluid:
 
     def cp_at(self, T_c: float) -> float:
         """Sıcaklık T_c [°C] için yerel özgül ısıyı (cp [J/kg.K]) döndürür."""
+        if self._property_data is not None:
+            try:
+                from fluids_db import materialize_fluid_data
+
+                val = materialize_fluid_data(self._property_data, T_c).get("cp")
+                if val is not None and val > 0:
+                    return float(val)
+            except Exception:
+                pass
         try:
             if self.is_iapws and IAPWS_AVAILABLE:
                 return float(IAPWS97(T=T_c + 273.15, P=self.pressure / 1e6).cp * 1e3)
-            if self.is_coolprop and COOLPROP_AVAILABLE:
+            p_fallback = max(101325.0, float(self.pressure or 101325.0))
+            cp_name = self.name if self.is_coolprop else (self._property_data or {}).get("coolprop_name")
+            if cp_name and COOLPROP_AVAILABLE:
                 T_K = T_c + 273.15
-                name = self.name
                 try:
-                    return float(CP.PropsSI("C", "T", T_K, "P", self.pressure, name))
+                    return float(CP.PropsSI("C", "T", T_K, "P", p_fallback, cp_name))
                 except Exception:
                     try:
-                        incomp_name = name if name.startswith("INCOMP::") else f"INCOMP::{name}"
-                        return float(CP.PropsSI("C", "T", T_K, "P", 101325.0, incomp_name))
+                        incomp_name = cp_name if cp_name.startswith("INCOMP::") else f"INCOMP::{cp_name}"
+                        return float(CP.PropsSI("C", "T", T_K, "P", p_fallback, incomp_name))
                     except Exception:
                         pass
         except Exception:
@@ -558,8 +724,8 @@ class FinTubeHeatExchanger:
         if E == "unity":
             return 1.0
         elif E == "bowman":
-            # Bowman F: N = seri gövde geçiş sayısı (shell passes in series). Tek boru geçişi saf counterflow => F=1.
-            if self.tube_passes <= 1:
+            # Bowman F: N = seri gövde geçiş sayısı. Gövde başına 1 boru geçişi (ör. 1-1 veya 2-2 F-shell) saf counterflow => F=1.
+            if self.tube_passes <= max(1, int(getattr(self, "shell_passes", 1))):
                 return 1.0
             return _bowman_lmtd_factor(
                 T_hot_in,
@@ -574,7 +740,7 @@ class FinTubeHeatExchanger:
                 strict=strict,
             )
         elif E == "crossflow":
-            return self._calc_crossflow_F(T_hot_in, T_cold_in, T_hot_out, T_cold_out, C_h, C_c, warnings)
+            return self._calc_crossflow_F(T_hot_in, T_cold_in, T_hot_out, T_cold_out, C_h, C_c, warnings, strict=strict)
         return 1.0
 
     def _calc_crossflow_F(
@@ -586,6 +752,7 @@ class FinTubeHeatExchanger:
         C_h: float,
         C_c: float,
         warnings: list[str] | None = None,
+        strict: bool = False,
     ) -> float:
         """Cross-flow F-factor derived from ε-NTU relationship: F = NTU_counter / NTU_actual.
 
@@ -604,14 +771,17 @@ class FinTubeHeatExchanger:
         if Cr < 1e-12:
             NTU_actual = -np.log(1.0 - epsilon)
         elif self.flow_type == "cross_unmixed":
+            if epsilon < 1e-5:
+                NTU_actual = epsilon / max(1e-12, 1.0 - 0.5 * (1.0 + Cr) * epsilon)
+            else:
 
-            def _f_eps(ntu):
-                return 1.0 - np.exp((1.0 / Cr) * (ntu**0.22) * (np.exp(-Cr * ntu**0.78) - 1.0)) - epsilon
+                def _f_eps(ntu):
+                    return 1.0 - np.exp((1.0 / Cr) * (ntu**0.22) * (np.exp(-Cr * ntu**0.78) - 1.0)) - epsilon
 
-            try:
-                NTU_actual = opt.brentq(_f_eps, 1e-6, 1e4)
-            except (ValueError, RuntimeError):
-                NTU_actual = -np.log(1.0 - epsilon) / Cr if Cr > 0 else -np.log(1.0 - epsilon)
+                try:
+                    NTU_actual = opt.brentq(_f_eps, 1e-12, 1e4)
+                except (ValueError, RuntimeError):
+                    NTU_actual = epsilon / max(1e-12, 1.0 - 0.5 * (1.0 + Cr) * epsilon)
         elif self.flow_type == "cross_mixed_unmixed":
             # Mixed olan akışkan boru dışı (cross/shell) akışkandır; boru içi unmixed'dir.
             hot_is_tube = getattr(self, "hot_is_tube", False)
@@ -629,14 +799,29 @@ class FinTubeHeatExchanger:
 
         NTU_counter = NTU_actual if Cr < 1e-12 else self._counterflow_ntu(epsilon, Cr)
 
+        if not _is_finite(NTU_actual):
+            if warnings is not None:
+                _append_unique(
+                    warnings,
+                    "Çapraz akış sıcaklık çakışması: ölçülen verim (ε) bu akış düzeninin asimptotik sınırını aşıyor.",
+                )
+            if strict:
+                raise TemperatureCrossError(
+                    "Çapraz akış sıcaklık çakışması: bu ısıl görev fiziksel olarak imkansızdır."
+                )
+            return 0.0
         F = NTU_counter / max(NTU_actual, 1e-12)
-        F = max(0.01, min(1.0, F))
+        F = max(0.0, min(1.0, F))
         if F < 0.5 and warnings is not None:
             _append_unique(warnings, f"Çapraz akış F-faktörü = {F:.3f} < 0.5 — geometri uygun değil.")
         return float(F)
 
     def _is_multipass_shell(self) -> bool:
-        return self.exchanger_type == "shell_and_tube" and self.flow_type == "counter" and self.tube_passes > 1
+        return (
+            self.exchanger_type == "shell_and_tube"
+            and self.flow_type == "counter"
+            and self.tube_passes > max(1, int(getattr(self, "shell_passes", 1)))
+        )
 
     def _multipass_effectiveness(self, NTU: float, Cr: float) -> float:
         """TEMA E gövde, N seri gövde / 2N boru geçişi için kesin ε-NTU bağıntısı (Kays & London)."""
@@ -681,7 +866,7 @@ class FinTubeHeatExchanger:
             (self.hot_fluid, T_hot_in, T_hot_out, "Sıcak akışkan"),
             (self.cold_fluid, T_cold_in, T_cold_out, "Soğuk akışkan"),
         ]:
-            if not fluid.is_coolprop:
+            if not (fluid.is_coolprop or fluid.is_iapws):
                 continue
             if fluid.t_crit is not None and fluid.t_crit > 0 and max(T_in, T_out or T_in) > fluid.t_crit:
                 phase_warnings.append(
@@ -772,15 +957,12 @@ class FinTubeHeatExchanger:
                 if self._is_multipass_shell():
                     ht_subtype, n_shell = "S&T", max(1, int(self.shell_passes))
                 epsilon = float(ht.hx.effectiveness_from_NTU(NTU=NTU, Cr=C_r, subtype=ht_subtype, n_shell_tube=n_shell))
-            except Exception:
-                if self.flow_type == "parallel":
-                    epsilon = (1.0 - np.exp(-min(NTU * (1.0 + C_r), 100.0))) / (1.0 + C_r)
-                elif self._is_multipass_shell():
-                    epsilon = self._multipass_effectiveness(NTU, C_r)
-                elif abs(C_r - 1.0) < 1e-5:
-                    epsilon = NTU / (1.0 + NTU)
-                else:
-                    epsilon = 1.0 - np.exp(-min(NTU, 100.0))
+            except Exception as exc:
+                fallback = self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in, source="custom")
+                fallback["Source"] = "ht-fallback-custom"
+                fallback["status"] = "fallback"
+                _append_warning(fallback, f"HT kütüphanesi hatası; kendi NTU bağıntımıza düşüldü: {exc}")
+                return fallback
         else:
             raise InvalidInputError(f"Desteklenmeyen NTU kaynağı: {source}")
 
@@ -896,22 +1078,65 @@ class FinTubeHeatExchanger:
                 return 1e4 + 1e3 * (abs(min_dt) ** 1.5)
 
             try:
-                LMTD = dt1 if abs(dt1 - dt2) < 1e-06 else (dt1 - dt2) / np.log(dt1 / dt2)
-            except ValueError:
+                if abs(dt1 - dt2) < 1e-06:
+                    LMTD = dt1
+                elif source == "ht" and HT_AVAILABLE:
+                    LMTD = float(
+                        ht.LMTD(
+                            Thi=T_hot_in,
+                            Tho=T_h_o,
+                            Tci=T_cold_in,
+                            Tco=T_c_o,
+                            counterflow=(self.flow_type != "parallel"),
+                        )
+                    )
+                else:
+                    LMTD = (dt1 - dt2) / np.log(dt1 / dt2)
+            except (ValueError, ZeroDivisionError):
                 return 1e6
 
-            F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_o, T_c_o, C_h, C_c)
+            if (
+                source == "ht"
+                and HT_AVAILABLE
+                and self._is_multipass_shell()
+                and abs(C_h - C_c) / max(C_h, C_c, 1e-12) > 1e-6
+            ):
+                try:
+                    F = float(
+                        ht.hx.F_LMTD_Fakheri(
+                            Thi=T_hot_in,
+                            Tho=T_h_o,
+                            Tci=T_cold_in,
+                            Tco=T_c_o,
+                            shells=max(1, int(self.shell_passes)),
+                        )
+                    )
+                    if not _is_finite(F) or F <= 0.0:
+                        return 1e6
+                    F = min(1.0, F)
+                except (ValueError, ZeroDivisionError):
+                    return 1e6
+            else:
+                F = self._calc_lmtd_F(T_hot_in, T_cold_in, T_h_o, T_c_o, C_h, C_c)
 
             Q_lmtd = self.U * self.A * LMTD * F
             return Q - Q_lmtd
 
         Q_max = min(C_h, C_c) * (T_hot_in - T_cold_in)
+        C_min = min(C_h, C_c)
+        C_max = max(C_h, C_c)
+        Cr_val = C_min / C_max if C_max > 0 else 0.0
+        eps_cap = 0.9999
+        if self.flow_type == "parallel":
+            eps_cap = min(eps_cap, (1.0 / (1.0 + Cr_val)) * 0.9999)
+        elif self._is_multipass_shell():
+            eps_cap = min(eps_cap, self._multipass_effectiveness(1e4, Cr_val) * 0.9999)
         warnings = []
         status = "ok"
         try:
-            q_top = Q_max * 0.9999
-            # Çok büyük U·A: kök ε > 0.9999 bölgesinde, üst sınır sonuçtur
-            q_found = q_top if lmtd_residual(q_top) < 0 else opt.brentq(lmtd_residual, min(1.0, q_top * 1e-6), q_top)
+            q_top = Q_max * eps_cap
+            # Çok büyük U·A: kök üst sınır bölgesinde, üst sınır sonuçtur
+            q_found = q_top if lmtd_residual(q_top) < 0 else opt.brentq(lmtd_residual, min(1.0, q_top * 1e-9), q_top)
         except ValueError as exc:
             q_found = 0.0
             status = "failed"
@@ -958,7 +1183,13 @@ class FinTubeHeatExchanger:
 
         Q_max = C_min * (T_hot_in - T_cold_in)
 
-        max_eps = C_min / (C_h + C_c) if self.flow_type == "parallel" else 0.999
+        Cr_val = C_min / C_max if C_max > 0 else 0.0
+        if self.flow_type == "parallel":
+            max_eps = C_min / (C_h + C_c)
+        elif self._is_multipass_shell():
+            max_eps = min(0.999, self._multipass_effectiveness(1e4, Cr_val))
+        else:
+            max_eps = 0.999
         warnings: list[str] = []
 
         def objective(eps):
@@ -1039,6 +1270,10 @@ class FinTubeHeatExchanger:
         h_fg = h_fg or self.hot_fluid.h_fg
         if h_fg is None or h_fg <= 0:
             raise InvalidInputError("Kondenser çözümü için gizli ısı (h_fg) gereklidir.")
+        m_hot = _require_positive("Sıcak akışkan debisi", m_hot)
+        m_cold = _require_positive("Soğuk akışkan debisi", m_cold)
+        if T_sat + glide / 2.0 <= T_cold_in:
+            raise InvalidInputError("Kondenser için doyma sıcaklığı soğuk giriş sıcaklığından büyük olmalıdır.")
         C_cold = _require_positive("Soğuk akışkan cp", self.cold_fluid.cp) * m_cold
         Q_max = m_hot * h_fg
         if glide > 0:
@@ -1047,11 +1282,15 @@ class FinTubeHeatExchanger:
             C_max = max(C_hot_eff, C_cold)
             Cr = C_min / C_max
             NTU = (self.U * self.A) / C_min
-            if Cr < 1.0:
+            if self.flow_type == "parallel":
+                epsilon = (1.0 - np.exp(-NTU * (1.0 + Cr))) / (1.0 + Cr)
+            elif abs(1.0 - Cr) > 1e-4:
                 epsilon = (1.0 - np.exp(-NTU * (1.0 - Cr))) / (1.0 - Cr * np.exp(-NTU * (1.0 - Cr)))
             else:
                 epsilon = NTU / (1.0 + NTU)
-            Q = min(epsilon * C_min * (T_sat + glide / 2.0 - T_cold_in), Q_max)
+            dt_drive = T_sat + glide / 2.0 - T_cold_in
+            Q = min(epsilon * C_min * dt_drive, Q_max)
+            epsilon = Q / (C_min * dt_drive) if (C_min * dt_drive) > 0 else 0.0
             T_cold_out = T_cold_in + Q / C_cold
             T_hot_in_actual = T_sat + glide / 2.0
             T_hot_out_actual = max(T_sat - glide / 2.0, T_sat + glide / 2.0 - Q / C_hot_eff)
@@ -1073,9 +1312,10 @@ class FinTubeHeatExchanger:
             }
 
         NTU = (self.U * self.A) / C_cold
+        dt_drive = T_sat - T_cold_in
         epsilon = 1.0 - np.exp(-NTU)
-        Q = epsilon * C_cold * (T_sat - T_cold_in)
-        Q = min(Q, Q_max)
+        Q = min(epsilon * C_cold * dt_drive, Q_max)
+        epsilon = Q / (C_cold * dt_drive) if (C_cold * dt_drive) > 0 else 0.0
         T_cold_out = T_cold_in + Q / C_cold
         return {
             "Method": "Kondenser (Cr=0)",
@@ -1090,7 +1330,7 @@ class FinTubeHeatExchanger:
             "C_r": 0.0,
             "Q_max [W]": Q_max,
             "status": "warning" if Q_max <= Q else "ok",
-            "warnings": (["Gizli ısı kapasitesi sınırına ulaşıldı; tam yoğuşma olmayabilir."] if Q_max <= Q else []),
+            "warnings": (["Gizli ısı kapasitesi karşılandı; tam yoğuşma gerçekleşti."] if Q_max <= Q else []),
         }
 
     def solve_multizone_condenser(
@@ -1102,25 +1342,68 @@ class FinTubeHeatExchanger:
         T_cold_in: float,
         h_fg: float | None = None,
         T_subcool: float | None = None,
+        U_desup: float | None = None,
+        U_cond: float | None = None,
+        U_sub: float | None = None,
+        cp_vap: float | None = None,
+        cp_liq: float | None = None,
     ) -> dict:
         """3 Bölgeli (kızgınlık alma + yoğuşma + aşırı soğutma) kondenser çözücüsü."""
         h_fg = h_fg or self.hot_fluid.h_fg
         if h_fg is None or h_fg <= 0:
             raise InvalidInputError("Kondenser için h_fg gereklidir.")
-        cp_hot = _require_positive("Sıcak akışkan cp", self.hot_fluid.cp)
+
+        def _zone_cp(fluid: Fluid, T_avg_c: float, phase: str) -> float:
+            """Evaluate vapor/liquid cp at P_sat(T_sat) for pure CoolProp/IAPWS fluids."""
+            if COOLPROP_AVAILABLE and (fluid.is_coolprop or fluid.is_iapws) and "::" not in fluid.name:
+                name = "Water" if fluid.is_iapws else fluid.name
+                try:
+                    p_sat = float(CP.PropsSI("P", "T", T_sat + 273.15, "Q", 0, name))
+                    if phase == "vap":
+                        if T_avg_c <= T_sat + 0.5:
+                            return float(CP.PropsSI("C", "T", T_sat + 273.15, "Q", 1, name))
+                        return float(CP.PropsSI("C", "T", T_avg_c + 273.15, "P", p_sat, name))
+                    if T_avg_c >= T_sat - 0.5:
+                        return float(CP.PropsSI("C", "T", T_sat + 273.15, "Q", 0, name))
+                    return float(CP.PropsSI("C", "T", T_avg_c + 273.15, "P", p_sat, name))
+                except Exception:
+                    pass
+            return fluid.cp_at(T_avg_c)
+
+        T_sub_target = T_subcool if T_subcool is not None else T_sat
+        cp_v = float(cp_vap) if cp_vap and cp_vap > 0 else _zone_cp(self.hot_fluid, (T_hot_in + T_sat) / 2.0, "vap")
+        cp_l = float(cp_liq) if cp_liq and cp_liq > 0 else _zone_cp(self.hot_fluid, (T_sat + T_sub_target) / 2.0, "liq")
+        cp_hot = _require_positive("Sıcak akışkan cp", cp_v)
+        cp_liq_eff = _require_positive("Sıcak sıvı cp", cp_l)
         cp_cold = _require_positive("Soğuk akışkan cp", self.cold_fluid.cp)
         m_hot = _require_positive("Sıcak akışkan debisi", m_hot)
         m_cold = _require_positive("Soğuk akışkan debisi", m_cold)
         C_c = m_cold * cp_cold
+        u_cond = float(U_cond) if U_cond and U_cond > 0 else self.U
+        warnings = ["3-bölge (kızgınlık alma + yoğuşma + aşırı soğutma) ayrık çözüldü."]
+        estimated_zones = []
+        if U_desup and U_desup > 0:
+            u_desup = float(U_desup)
+        else:
+            desup_ratio = 0.25 if u_cond > 600.0 else 0.50
+            u_desup = desup_ratio * u_cond
+            estimated_zones.append(f"U_desup={u_desup:.0f} ({desup_ratio:.0%}·U_cond)")
+        if U_sub and U_sub > 0:
+            u_sub = float(U_sub)
+        else:
+            sub_ratio = 0.60 if u_cond > 600.0 else 0.80
+            u_sub = sub_ratio * u_cond
+            estimated_zones.append(f"U_sub={u_sub:.0f} ({sub_ratio:.0%}·U_cond)")
+        if estimated_zones:
+            warnings.append(
+                f"Bölgesel U girilmediği için tahmini katsayı kullanıldı: {', '.join(estimated_zones)} W/m²K."
+            )
 
         Q_desup = max(0.0, m_hot * cp_hot * (T_hot_in - T_sat)) if T_hot_in > T_sat else 0.0
         Q_cond = max(0.0, m_hot * h_fg)
-        T_sub_target = T_subcool if T_subcool is not None else T_sat
-        Q_sub = max(0.0, m_hot * cp_hot * (T_sat - T_sub_target)) if T_sub_target < T_sat else 0.0
+        Q_sub = max(0.0, m_hot * cp_liq_eff * (T_sat - T_sub_target)) if T_sub_target < T_sat else 0.0
 
         Q_total_demand = Q_desup + Q_cond + Q_sub
-
-        warnings = ["3-bölge (kızgınlık alma + yoğuşma + aşırı soğutma) ayrık çözüldü."]
         if T_sat <= T_cold_in:
             warnings.append("Termodinamik sınır: T_sat <= T_cold_in olduğundan yoğuşma gerçekleşemez.")
             return {
@@ -1145,10 +1428,10 @@ class FinTubeHeatExchanger:
             t_cold = T_cold_in + q_total / C_c
             q_left = q_total
             t_hot = max(T_hot_in, T_sat)
-            for q_zone, t_hot_end in (
-                (Q_desup, T_sat),
-                (Q_cond, T_sat),
-                (Q_sub, min(T_sub_target, T_sat)),
+            for q_zone, t_hot_end, u_zone in (
+                (Q_desup, T_sat, u_desup),
+                (Q_cond, T_sat, u_cond),
+                (Q_sub, min(T_sub_target, T_sat), u_sub),
             ):
                 q = min(q_left, q_zone)
                 if q <= 0:
@@ -1159,7 +1442,7 @@ class FinTubeHeatExchanger:
                 if min(dt_1, dt_2) <= 1e-9:
                     return float("inf")
                 lmtd = dt_1 if abs(dt_1 - dt_2) < 1e-9 else (dt_1 - dt_2) / np.log(dt_1 / dt_2)
-                area += q / (self.U * lmtd)
+                area += q / (u_zone * lmtd)
                 t_hot, t_cold, q_left = t_hot_next, t_cold_next, q_left - q
             return area
 
@@ -1194,7 +1477,7 @@ class FinTubeHeatExchanger:
             q_desup_act = Q_desup
             q_cond_act = Q_cond
             q_sub_act = min(Q_sub, Q_actual - Q_desup - Q_cond)
-            T_hot_out = T_sat - (q_sub_act / max(1e-6, m_hot * cp_hot))
+            T_hot_out = T_sat - (q_sub_act / max(1e-6, m_hot * cp_liq_eff))
 
         return {
             "Method": "Çok Bölgeli Kondenser (3-Zone)",
@@ -1225,6 +1508,10 @@ class FinTubeHeatExchanger:
         h_fg = h_fg or self.cold_fluid.h_fg
         if h_fg is None or h_fg <= 0:
             raise InvalidInputError("Evaporatör çözümü için gizli ısı (h_fg) gereklidir.")
+        m_hot = _require_positive("Sıcak akışkan debisi", m_hot)
+        m_cold = _require_positive("Soğuk akışkan debisi", m_cold)
+        if T_hot_in <= T_sat - glide / 2.0:
+            raise InvalidInputError("Evaporatör için sıcak giriş sıcaklığı doyma sıcaklığından büyük olmalıdır.")
         C_hot = _require_positive("Sıcak akışkan cp", self.hot_fluid.cp) * m_hot
         Q_max = m_cold * h_fg
         if glide > 0:
@@ -1233,11 +1520,15 @@ class FinTubeHeatExchanger:
             C_max = max(C_cold_eff, C_hot)
             Cr = C_min / C_max
             NTU = (self.U * self.A) / C_min
-            if Cr < 1.0:
+            if self.flow_type == "parallel":
+                epsilon = (1.0 - np.exp(-NTU * (1.0 + Cr))) / (1.0 + Cr)
+            elif abs(1.0 - Cr) > 1e-4:
                 epsilon = (1.0 - np.exp(-NTU * (1.0 - Cr))) / (1.0 - Cr * np.exp(-NTU * (1.0 - Cr)))
             else:
                 epsilon = NTU / (1.0 + NTU)
-            Q = min(epsilon * C_min * (T_hot_in - (T_sat - glide / 2.0)), Q_max)
+            dt_drive = T_hot_in - (T_sat - glide / 2.0)
+            Q = min(epsilon * C_min * dt_drive, Q_max)
+            epsilon = Q / (C_min * dt_drive) if (C_min * dt_drive) > 0 else 0.0
             T_hot_out = T_hot_in - Q / C_hot
             T_cold_in_actual = T_sat - glide / 2.0
             T_cold_out_actual = min(T_sat + glide / 2.0, T_sat - glide / 2.0 + Q / C_cold_eff)
@@ -1255,13 +1546,14 @@ class FinTubeHeatExchanger:
                 "Q_max [W]": Q_max,
                 "status": "warning" if Q_max <= Q else "ok",
                 "warnings": [f"Zeotropik sıcaklık kayması (glide={glide:.1f}°C) dikkate alındı."]
-                + (["Gizli ısı kapasitesi sınırına ulaşıldı; tam buharlaşma olmayabilir."] if Q_max <= Q else []),
+                + (["Gizli ısı kapasitesi karşılandı; tam buharlaşma gerçekleşti."] if Q_max <= Q else []),
             }
 
         NTU = (self.U * self.A) / C_hot
+        dt_drive = T_hot_in - T_sat
         epsilon = 1.0 - np.exp(-NTU)
-        Q = epsilon * C_hot * (T_hot_in - T_sat)
-        Q = min(Q, Q_max)
+        Q = min(epsilon * C_hot * dt_drive, Q_max)
+        epsilon = Q / (C_hot * dt_drive) if (C_hot * dt_drive) > 0 else 0.0
         T_hot_out = T_hot_in - Q / C_hot
         return {
             "Method": "Evaporatör (Cr=0)",
@@ -1276,7 +1568,7 @@ class FinTubeHeatExchanger:
             "C_r": 0.0,
             "Q_max [W]": Q_max,
             "status": "warning" if Q_max <= Q else "ok",
-            "warnings": (["Gizli ısı kapasitesi sınırına ulaşıldı; tam buharlaşma olmayabilir."] if Q_max <= Q else []),
+            "warnings": (["Gizli ısı kapasitesi karşılandı; tam buharlaşma gerçekleşti."] if Q_max <= Q else []),
         }
 
     def solve_segmented(self, m_hot: float, m_cold: float, T_hot_in: float, T_cold_in: float, n_segments: int = 10):
@@ -1297,11 +1589,18 @@ class FinTubeHeatExchanger:
 
         n_segments = max(2, int(n_segments))
         dA = self.A / n_segments
+        res_ref = self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in, source="custom")
         if self.flow_type != "parallel" and (self.flow_type != "counter" or self._is_multipass_shell()):
             # Segmentler ters akış olarak yürür; çok geçiş ve çapraz akış F = NTU_ters / NTU ile alana yansıtılır
-            ntu_total = self.U * self.A / C_min
-            eps_total = min(self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in)["epsilon"], 0.9999)
-            dA *= min(1.0, self._counterflow_ntu(eps_total, Cr) / ntu_total)
+            ntu_total = (self.U * self.A) / C_min if C_min > 0 else 0.0
+            eps_total = res_ref["epsilon"]
+            if ntu_total > 0 and eps_total < 0.995:
+                f_scale = min(1.0, self._counterflow_ntu(eps_total, Cr) / ntu_total)
+            else:
+                f_scale = self._calc_lmtd_F(
+                    T_hot_in, T_cold_in, res_ref["T_hot_out [C]"], res_ref["T_cold_out [C]"], C_h, C_c
+                )
+            dA *= max(0.1, min(1.0, f_scale))
 
         warnings: list[str] = []
         phase_warns = self._check_phase_change(T_hot_in, T_cold_in)
@@ -1311,11 +1610,19 @@ class FinTubeHeatExchanger:
         def _local_u(th: float, tc: float) -> float:
             factor_h = 1.0
             factor_c = 1.0
-            if hasattr(self.hot_fluid, "viscosity_at") and self.hot_fluid.mu:
+            if (
+                (self.hot_fluid.density or 0.0) >= 100.0
+                and hasattr(self.hot_fluid, "viscosity_at")
+                and self.hot_fluid.mu
+            ):
                 mu_local_h = self.hot_fluid.viscosity_at(th)
                 if mu_local_h and mu_local_h > 0:
                     factor_h = (self.hot_fluid.mu / mu_local_h) ** 0.14
-            if hasattr(self.cold_fluid, "viscosity_at") and self.cold_fluid.mu:
+            if (
+                (self.cold_fluid.density or 0.0) >= 100.0
+                and hasattr(self.cold_fluid, "viscosity_at")
+                and self.cold_fluid.mu
+            ):
                 mu_local_c = self.cold_fluid.viscosity_at(tc)
                 if mu_local_c and mu_local_c > 0:
                     factor_c = (self.cold_fluid.mu / mu_local_c) ** 0.14
@@ -1349,80 +1656,65 @@ class FinTubeHeatExchanger:
             t_ho = T_h
             t_co = T_c
         else:
-            # Ters akış veya çapraz akış (shortcut: 1D sequential marching for 2D crossflow; upgrade to 2D cell-matrix solver if crossflow spatial temperature distribution accuracy is required):
-            # Soğuk çıkış sıcaklığını tahmin eden kök bulucu
-            def residual(t_cold_out_guess):
-                T_h = T_hot_in
-                T_c = t_cold_out_guess
-                for _ in range(n_segments):
-                    cp_h_local = self.hot_fluid.cp_at(T_h) if hasattr(self.hot_fluid, "cp_at") else self.hot_fluid.cp
-                    cp_c_local = self.cold_fluid.cp_at(T_c) if hasattr(self.cold_fluid, "cp_at") else self.cold_fluid.cp
-                    c_h_i = m_hot * cp_h_local
-                    c_c_i = m_cold * cp_c_local
-                    c_min_i = min(c_h_i, c_c_i)
-                    c_max_i = max(c_h_i, c_c_i)
-                    cr_i = c_min_i / c_max_i if c_max_i > 0 else 1.0
-                    u_local = _local_u(T_h, T_c)
-                    dntu_i = (u_local * dA) / c_min_i if c_min_i > 0 else 0.0
-                    eps_i = self._segment_effectiveness(dntu_i, cr_i)
-                    # T_c segmentin soğuk ÇIKIŞI; giriş T_c - dQ/C_c olduğundan kapalı formda çözülür
-                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c) / max(1e-9, 1.0 - eps_i * c_min_i / c_c_i)
-                    T_h -= dQ / c_h_i
-                    T_c -= dQ / c_c_i
-                return T_c - T_cold_in
-
-            t_co_found = None
+            # Ters akış / F-ölçekli çapraz akış: yüksek NTU'da üstel ıraksamayı önleyen sönümlü eşzamanlı iterasyon
+            t_ho_init = res_ref["T_hot_out [C]"]
+            t_co_init = res_ref["T_cold_out [C]"]
+            T_h_arr = [T_hot_in + (t_ho_init - T_hot_in) * (i / n_segments) for i in range(n_segments + 1)]
+            T_c_arr = [t_co_init + (T_cold_in - t_co_init) * (i / n_segments) for i in range(n_segments + 1)]
+            t_lo_b = T_cold_in - 1e-6
+            t_hi_b = T_hot_in + 1e-6
+            q_seg = [0.0] * n_segments
             try:
-                f_a = residual(T_cold_in + 1e-4)
-                f_b = residual(T_hot_in - 1e-4)
-                if f_a * f_b <= 0:
-                    t_co_found = opt.brentq(residual, T_cold_in + 1e-4, T_hot_in - 1e-4)
+                for _ in range(120):
+                    T_h_new = [T_hot_in] * (n_segments + 1)
+                    T_c_new = [T_cold_in] * (n_segments + 1)
+                    for i in range(n_segments):
+                        th_m = min(t_hi_b, max(t_lo_b, 0.5 * (T_h_arr[i] + T_h_arr[i + 1])))
+                        tc_m = min(t_hi_b, max(t_lo_b, 0.5 * (T_c_arr[i] + T_c_arr[i + 1])))
+                        cp_h_i = self.hot_fluid.cp_at(th_m) if hasattr(self.hot_fluid, "cp_at") else self.hot_fluid.cp
+                        cp_c_i = (
+                            self.cold_fluid.cp_at(tc_m) if hasattr(self.cold_fluid, "cp_at") else self.cold_fluid.cp
+                        )
+                        c_h_i = max(1e-12, m_hot * cp_h_i)
+                        c_c_i = max(1e-12, m_cold * cp_c_i)
+                        c_min_i = min(c_h_i, c_c_i)
+                        c_max_i = max(c_h_i, c_c_i)
+                        cr_i = c_min_i / c_max_i if c_max_i > 0 else 1.0
+                        u_local = _local_u(th_m, tc_m)
+                        dntu_i = (u_local * dA) / c_min_i
+                        eps_i = self._segment_effectiveness(dntu_i, cr_i)
+                        # Bilinen sınır girişleri: sıcak T_h_new[i], soğuk T_c_arr[i+1]
+                        dQ_i = eps_i * c_min_i * max(0.0, T_h_new[i] - T_c_arr[i + 1])
+                        q_seg[i] = dQ_i
+                        T_h_new[i + 1] = min(t_hi_b, max(t_lo_b, T_h_new[i] - dQ_i / c_h_i))
+                    for i in range(n_segments - 1, -1, -1):
+                        tc_m = min(t_hi_b, max(t_lo_b, 0.5 * (T_c_arr[i] + T_c_arr[i + 1])))
+                        cp_c_i = (
+                            self.cold_fluid.cp_at(tc_m) if hasattr(self.cold_fluid, "cp_at") else self.cold_fluid.cp
+                        )
+                        c_c_i = max(1e-12, m_cold * cp_c_i)
+                        T_c_new[i] = min(t_hi_b, max(t_lo_b, T_c_new[i + 1] + q_seg[i] / c_c_i))
+                    max_diff = max(
+                        max(abs(a - b) for a, b in zip(T_h_new, T_h_arr, strict=True)),
+                        max(abs(a - b) for a, b in zip(T_c_new, T_c_arr, strict=True)),
+                    )
+                    T_h_arr = [0.5 * old + 0.5 * new for old, new in zip(T_h_arr, T_h_new, strict=True)]
+                    T_c_arr = [0.5 * old + 0.5 * new for old, new in zip(T_c_arr, T_c_new, strict=True)]
+                    if max_diff < 1e-3:
+                        break
                 else:
-                    grid = np.linspace(T_cold_in + 1e-4, T_hot_in - 1e-4, 12)
-                    f_grid = [residual(g) for g in grid]
-                    for idx in range(len(grid) - 1):
-                        if f_grid[idx] * f_grid[idx + 1] <= 0:
-                            t_co_found = opt.brentq(residual, grid[idx], grid[idx + 1])
-                            break
+                    warnings.append("Segmentli sayısal çözücü 120 iterasyonda tam yakınsamadı.")
+                T_h_list = T_h_arr
+                T_c_list = T_c_arr
+                Q_total = float(sum(q_seg))
+                t_ho = T_h_list[-1]
+                t_co = T_c_list[0]
             except Exception:
-                t_co_found = None
-
-            if t_co_found is not None:
-                T_h = T_hot_in
-                T_c = t_co_found
-                T_h_list = [T_h]
-                T_c_list = [T_c]
-                Q_total = 0.0
-                for _ in range(n_segments):
-                    cp_h_local = self.hot_fluid.cp_at(T_h) if hasattr(self.hot_fluid, "cp_at") else self.hot_fluid.cp
-                    cp_c_local = self.cold_fluid.cp_at(T_c) if hasattr(self.cold_fluid, "cp_at") else self.cold_fluid.cp
-                    c_h_i = m_hot * cp_h_local
-                    c_c_i = m_cold * cp_c_local
-                    c_min_i = min(c_h_i, c_c_i)
-                    c_max_i = max(c_h_i, c_c_i)
-                    cr_i = c_min_i / c_max_i if c_max_i > 0 else 1.0
-                    u_local = _local_u(T_h, T_c)
-                    dntu_i = (u_local * dA) / c_min_i if c_min_i > 0 else 0.0
-                    eps_i = self._segment_effectiveness(dntu_i, cr_i)
-                    # T_c segmentin soğuk ÇIKIŞI; giriş T_c - dQ/C_c olduğundan kapalı formda çözülür
-                    dQ = eps_i * c_min_i * max(0.0, T_h - T_c) / max(1e-9, 1.0 - eps_i * c_min_i / c_c_i)
-                    Q_total += dQ
-                    T_h -= dQ / c_h_i
-                    T_c -= dQ / c_c_i
-                    T_h_list.append(T_h)
-                    T_c_list.append(T_c)
-                t_ho = T_h
-                t_co = t_co_found
-            else:
-                res = self.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in, source="custom")
-                t_ho = res["T_hot_out [C]"]
-                t_co = res["T_cold_out [C]"]
-                Q_total = res["Q [W]"]
+                t_ho = t_ho_init
+                t_co = t_co_init
+                Q_total = res_ref["Q [W]"]
                 T_h_list = [T_hot_in + (t_ho - T_hot_in) * (i / n_segments) for i in range(n_segments + 1)]
-                if self.flow_type == "parallel":
-                    T_c_list = [T_cold_in + (t_co - T_cold_in) * (i / n_segments) for i in range(n_segments + 1)]
-                else:
-                    T_c_list = [t_co + (T_cold_in - t_co) * (i / n_segments) for i in range(n_segments + 1)]
+                T_c_list = [t_co + (T_cold_in - t_co) * (i / n_segments) for i in range(n_segments + 1)]
                 warnings.append("Segmentli sayısal çözücü kök bulamadı; standart NTU profiline düşüldü.")
 
         dT_local_profile = [round(th - tc, 2) for th, tc in zip(T_h_list, T_c_list, strict=True)]
@@ -1775,6 +2067,18 @@ class FinTubeHeatExchanger:
                     raise InvalidGeometryError(
                         "Kanatçık aralığı pozitif olmalıdır; fin_density ve fin_thickness değerlerini kontrol edin."
                     )
+                fin_clearance = pitch - (D_o + 2.0 * h_b)
+                if fin_clearance <= 0:
+                    _append_unique(
+                        warnings,
+                        f"Geometri uyarısı: Kanat uçları çakışıyor (Do + 2·h_f = {(D_o + 2.0 * h_b) * 1000:.1f} mm "
+                        f">= hatve {pitch * 1000:.1f} mm).",
+                    )
+                elif fin_clearance < 0.0032:
+                    _append_unique(
+                        warnings,
+                        f"API 661 kanat ucu boşluğu uyarısı: {fin_clearance * 1000:.1f} mm < 3.2 mm minimum.",
+                    )
                 if not (BRIGGS_YOUNG_RE_RANGE[0] <= Re_o <= BRIGGS_YOUNG_RE_RANGE[1]):
                     warnings.append(
                         f"Kanatçık dış taşınım: Briggs-Young korelasyonu Re = {Re_o:.0f} için geçerlilik aralığı dışında (1100 ≤ Re ≤ 18000)."
@@ -1837,11 +2141,7 @@ class FinTubeHeatExchanger:
                     row_corr = ht.conv_tube_bank.Zukauskas_tube_row_correction(
                         tube_rows=tube_rows, staggered=(arrangement == "staggered"), Re=Re_o
                     )
-                    if Re_o < 1000:
-                        C, m = (0.52, 0.5) if arrangement == "staggered" else (0.27, 0.63)
-                    else:
-                        C, m = (0.35, 0.6) if arrangement == "staggered" else (0.021, 0.84)
-                    Nu_o = C * (Re_o**m) * (Pr_o**0.36) * row_corr
+                    Nu_o = _bell_ideal_nu(Re_o, Pr_o, "30" if arrangement == "staggered" else "90") * row_corr
                 h_o = (Nu_o * fluid_out.k_cond) / D_o
         elif self.exchanger_type == EXCHANGER_TYPE_SHELL:
             # Gövde-Boru TEMA — annulus yaklaşımı (P5'te Kern metodu ile değiştirilecek)
@@ -1853,11 +2153,36 @@ class FinTubeHeatExchanger:
             pitch = geom.get("pitch", D_o * 1.25)
             if pitch <= D_o:
                 pitch = D_o * 1.25
+            elif pitch < 1.25 * D_o:
+                _append_unique(
+                    warnings,
+                    f"TEMA RCB-2.4: Hatve oranı P/Do={pitch / D_o:.2f} < 1.25 önerilen minimum değerin altında.",
+                )
             baffle_spacing = geom.get("baffle_spacing", L * 0.2)
             baffle_spacing = _require_positive("Deflektör aralığı", baffle_spacing)
             layout_angle = geom.get("tube_layout_angle", "30")
+            try:
+                from tubesheet_component import tube_layout
+
+                cap = tube_layout(
+                    D_shell * 1000.0,
+                    D_o * 1000.0,
+                    pitch * 1000.0,
+                    str(layout_angle),
+                    int(N),
+                    int(geom.get("tube_passes", self.tube_passes) or 1),
+                )["capacity"]
+                if cap < N:
+                    _append_unique(
+                        warnings,
+                        f"Geometri uyarısı: {int(N)} boru Ø{D_shell * 1000:.0f} mm gövdeye sığmıyor "
+                        f"(kapasite: {cap} boru).",
+                    )
+            except Exception:
+                pass
+            n_sp = max(1, int(self.shell_passes))
             C_prime = pitch - D_o  # clearance
-            A_shell = D_shell * baffle_spacing * C_prime / pitch
+            A_shell = (D_shell * baffle_spacing * C_prime / pitch) / n_sp
             A_shell = max(A_shell, 1e-6)
             G_s = m_out / A_shell  # shell-side mass velocity
             if layout_angle in ("30", "60"):
@@ -1877,17 +2202,10 @@ class FinTubeHeatExchanger:
             bd_j_factors = None
             if USE_BELL_DELAWARE and geom.get("h_o_method", "bell_delaware") != "kern":
                 try:
-                    # Ideal tube-bank crossflow Nusselt correlation based on tube OD (Zukauskas)
-                    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout_angle)
+                    # Layout-aware ideal tube-bank crossflow Nusselt number with smooth Re=800..1200 transition
+                    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout_angle) / n_sp
                     Re_cross = (m_out / S_m) * D_o / fluid_out.mu
-                    if Re_cross < 100:
-                        Nu_id = 0.9 * (Re_cross**0.4) * (Pr_o**0.36)
-                    elif Re_cross < 1000:
-                        Nu_id = 0.52 * (Re_cross**0.5) * (Pr_o**0.36)
-                    elif Re_cross < 200000:
-                        Nu_id = 0.27 * (Re_cross**0.63) * (Pr_o**0.36)
-                    else:
-                        Nu_id = 0.021 * (Re_cross**0.84) * (Pr_o**0.36)
+                    Nu_id = _bell_ideal_nu(Re_cross, Pr_o, layout_angle)
 
                     h_o_bd, j_factors = _bell_delaware_shell_h(
                         Nu_id,
@@ -1916,7 +2234,11 @@ class FinTubeHeatExchanger:
             else:
                 h_o = (Nu_o * fluid_out.k_cond) / D_e
             eta_fin = 1.0
-            warnings.append(f"Gövde-boru Kern metodu: Re_s={Re_o:.0f}, Nu_s={Nu_o:.2f}, D_e={D_e:.4f}m")
+            warnings.append(
+                f"Gövde-boru Kern referans: Re_s={Re_o:.0f}, Nu_s={Nu_o:.2f}, D_e={D_e:.4f}m"
+                if bd_j_factors is not None
+                else f"Gövde-boru Kern metodu: Re_s={Re_o:.0f}, Nu_s={Nu_o:.2f}, D_e={D_e:.4f}m"
+            )
             if self.baffle_cut < 0.15 or self.baffle_cut > 0.45:
                 _append_unique(
                     warnings,
@@ -1943,29 +2265,15 @@ class FinTubeHeatExchanger:
             n_factor_out = 0.4 if hot_is_tube else 0.3
             r_star = D_o / D_shell
 
-            if Re_o <= 2300:
-                if r_star <= 0 or r_star >= 1:
-                    Nu_o = 4.86
-                    warnings.append(f"Dış taraf annulus laminer: r*={r_star:.3f} sınır dışı, Nu=4.86 alındı.")
-                else:
-                    Nu_o = 3.66 + 1.2 * (r_star**-0.8)
-                warnings.append(f"Dış taraf annulus laminer: Nu_i={Nu_o:.2f} (r*={r_star:.3f}, iç çeper ısıtmalı)")
-            elif Re_o < 10000:
-                warnings.append(f"Dış taraf annulus: Re={Re_o:.0f} geçiş bölgesinde; Gnielinski yaklaşık kullanıldı.")
-                try:
-                    fd = (0.79 * np.log(Re_o) - 1.64) ** -2
-                    Nu_o = ht.conv_internal.turbulent_Gnielinski(Re=Re_o, Pr=Pr_o, fd=fd)
-                except Exception:
-                    Nu_o = 0.023 * (Re_o**0.8) * (Pr_o**n_factor_out)
-            else:
-                if Pr_o < 0.7 or Pr_o > 160:
-                    warnings.append(f"Dış taraf annulus: Pr={Pr_o:.3g} Gnielinski tipik aralık dışında.")
-                try:
-                    fd = (0.79 * np.log(Re_o) - 1.64) ** -2
-                    Nu_o = ht.conv_internal.turbulent_Gnielinski(Re=Re_o, Pr=Pr_o, fd=fd)
-                except Exception as exc:
-                    warnings.append(f"Dış taraf annulus: Gnielinski uygulanamadı; Dittus-Boelter yedeği: {exc}")
-                    Nu_o = 0.023 * (Re_o**0.8) * (Pr_o**n_factor_out)
+            nu_lam_ann = 4.86 if (r_star <= 0 or r_star >= 1) else (3.66 + 1.2 * (r_star**-0.8))
+            Nu_o = self._nusselt_internal(
+                Re_o,
+                Pr_o,
+                n_factor_out,
+                nu_lam_ann,
+                "Dış taraf annulus",
+                warnings,
+            )
             h_o = (Nu_o * fluid_out.k_cond) / D_h_annulus
             eta_fin = 1.0
 
@@ -2022,37 +2330,6 @@ class FinTubeHeatExchanger:
                     warnings.append(
                         f"Dış taraf iki-fazlı mod: h_o = {h_o:.0f} W/m²K temsili değeri uygulandı "
                         "(akışkanın sıvı faz özellikleri bilinmiyor)."
-                    )
-
-        # --- Sieder-Tate çeper viskozite düzeltmesi (Faz B1) ---
-        # h *= (mu_b / mu_w)^0.14. Çeper sıcaklığı, film dirençlerine göre ağırlıklı
-        # ortalama sıcaklıkla sabit nokta iterasyonuyla tahmin edilir.
-        # Sadece mu(T) bağımlı akışkanlarda (CoolProp / IAPWS) uygulanır.
-        if SIEDER_TATE_CORRECTION:
-            T_in_ref = fluid_in.calc_temp_c
-            T_out_ref = fluid_out.calc_temp_c
-            if T_in_ref is not None and T_out_ref is not None:
-                corr_in = 1.0
-                corr_out = 1.0
-                T_w = (T_in_ref + T_out_ref) / 2.0
-                h_i_base = h_i
-                h_o_base = h_o
-                for _ in range(max(1, int(SIEDER_TATE_ITERATIONS))):
-                    T_w = (h_i * T_in_ref + h_o * T_out_ref) / max(h_i + h_o, 1e-12)
-                    mu_w_in = fluid_in.viscosity_at(T_w)
-                    mu_w_out = fluid_out.viscosity_at(T_w)
-                    # Tek fazlı akış düzeltmesidir: faz değişimi ve elle girilen film katsayısı olduğu gibi kalır
-                    corr_in = (fluid_in.mu / mu_w_in) ** 0.14 if (mu_w_in and not is_two_phase_in) else 1.0
-                    corr_out = (fluid_out.mu / mu_w_out) ** 0.14 if (mu_w_out and not is_two_phase_out) else 1.0
-                    corr_in = min(2.0, max(0.5, corr_in))
-                    corr_out = min(2.0, max(0.5, corr_out))
-                    h_i = h_i_base * corr_in
-                    h_o = h_o_base * corr_out
-                if abs(corr_in - 1.0) > 0.01 or abs(corr_out - 1.0) > 0.01:
-                    _append_unique(
-                        warnings,
-                        f"Sieder-Tate çeper viskozite düzeltmesi uygulandı: "
-                        f"h_i ×{corr_in:.3f}, h_o ×{corr_out:.3f} (T_w={T_w:.1f} °C).",
                     )
 
         A_i = np.pi * D_i * L * N
@@ -2112,6 +2389,9 @@ class FinTubeHeatExchanger:
                 R_contact_total = r_c / max(A_o, 1e-12)  # temas, kanat yüzeyinde değil boru dış yüzeyindedir
 
                 T_eval = fluid_in.calc_temp_c if hot_is_tube else fluid_out.calc_temp_c
+                t_hot_in_geom = geom.get("T_hot_in")
+                if t_hot_in_geom is not None:
+                    T_eval = max(T_eval, float(t_hot_in_geom)) if T_eval is not None else float(t_hot_in_geom)
                 if T_eval is not None and T_eval > limit_t:
                     _append_unique(
                         warnings,
@@ -2143,28 +2423,86 @@ class FinTubeHeatExchanger:
             r_out = (1.0 / h_out + max(0.0, R_f_o)) / (A_total_out * eta) + R_contact_total
             return 1.0 / (1.0 / (h_in * A_i) + max(0.0, R_f_i) / A_i + R_wall + r_out)
 
-        # Kaynama katsayısı ısı akısına, akı da U'ya bağlıdır: birlikte çözülür
-        dt_boiling = (self.hot_fluid.calc_temp_c or 0.0) - (self.cold_fluid.calc_temp_c or 0.0)
+        # 1) Kaynama katsayısı ısı akısına, akı da U'ya bağlıdır: Sieder-Tate'ten ÖNCE yakınsatılır
+        dt_boiling = (geom.get("T_hot_in") or self.hot_fluid.calc_temp_c or 0.0) - (self.cold_fluid.calc_temp_c or 0.0)
         h_fg_cold = self.cold_fluid.h_fg
-        if boiling_sat and h_fg_cold and dt_boiling > 0:
+        boiling_ctx: tuple[dict[str, float], float] | None = (
+            (boiling_sat, h_fg_cold)
+            if (boiling_sat is not None and h_fg_cold is not None and h_fg_cold > 0 and dt_boiling > 0 and HT_AVAILABLE)
+            else None
+        )
+
+        def _converge_boiling(
+            h_in_cur: float, h_out_cur: float, sat: dict[str, float], h_fg_val: float
+        ) -> tuple[float, float, float]:
             inside = not hot_is_tube
             C_hot = m_hot * self.hot_fluid.cp
-            flux = 0.0
+            flux_local = 0.0
             for _ in range(100):
-                ua = overall_ua(h_i, h_o)
-                duty = min(C_hot * (1.0 - np.exp(-ua / C_hot)) * dt_boiling, m_cold * h_fg_cold)
-                flux = duty / (A_i if inside else A_total_out)
+                ua = overall_ua(h_in_cur, h_out_cur)
+                duty = min(C_hot * (1.0 - np.exp(-ua / C_hot)) * dt_boiling, m_cold * h_fg_val)
+                flux_local = duty / (A_i if inside else A_total_out)
                 if inside:
-                    h_new = _flow_boiling_h(flux, m_in / n_tubes_per_pass, D_i, boiling_sat)
+                    h_new = _flow_boiling_h(flux_local, m_in / n_tubes_per_pass, D_i, sat)
                 else:
-                    h_new = ht.boiling_nucleic.Cooper(
-                        P=boiling_sat["p_sat"], Pc=boiling_sat["p_crit"], MW=boiling_sat["mw"], q=flux
-                    )
-                h_old = h_i if inside else h_o
+                    h_new = ht.boiling_nucleic.Cooper(P=sat["p_sat"], Pc=sat["p_crit"], MW=sat["mw"], q=flux_local)
+                h_old = h_in_cur if inside else h_out_cur
                 h_mix = 0.5 * (h_old + h_new)
-                h_i, h_o = (h_mix, h_o) if inside else (h_i, h_mix)
+                h_in_cur, h_out_cur = (h_mix, h_out_cur) if inside else (h_in_cur, h_mix)
                 if abs(h_new - h_old) < 1e-4 * h_old:
                     break
+            return h_in_cur, h_out_cur, flux_local
+
+        flux = 0.0
+        if boiling_ctx is not None:
+            b_sat, b_hfg = boiling_ctx
+            h_i, h_o, flux = _converge_boiling(h_i, h_o, b_sat, b_hfg)
+
+        # 2) Sieder-Tate çeper viskozite düzeltmesi (tüm dirençler dahil ayrı T_w_in / T_w_out)
+        if SIEDER_TATE_CORRECTION:
+            T_in_ref = fluid_in.calc_temp_c
+            T_out_ref = fluid_out.calc_temp_c
+            if T_in_ref is not None and T_out_ref is not None:
+                corr_in = 1.0
+                corr_out = 1.0
+                T_w_in = (T_in_ref + T_out_ref) / 2.0
+                T_w_out = T_w_in
+                h_i_base = h_i
+                h_o_base = h_o
+                in_is_liquid = (fluid_in.density or 0.0) >= 100.0
+                out_is_liquid = (fluid_out.density or 0.0) >= 100.0
+                for _ in range(max(1, int(SIEDER_TATE_ITERATIONS))):
+                    _, eta_o_est = outer_efficiency(h_o)
+                    r_conv_in = 1.0 / max(h_i * A_i, 1e-12)
+                    r_f_in_t = max(0.0, R_f_i) / max(A_i, 1e-12)
+                    r_f_out_t = max(0.0, R_f_o) / max(A_total_out * eta_o_est, 1e-12)
+                    r_conv_out = 1.0 / max(h_o * eta_o_est * A_total_out, 1e-12)
+                    r_tot = r_conv_in + r_f_in_t + R_wall + R_contact_total + r_f_out_t + r_conv_out
+                    q_est = (T_in_ref - T_out_ref) / max(r_tot, 1e-12)
+                    T_w_in = T_in_ref - q_est * (r_conv_in + r_f_in_t)
+                    T_w_out = T_out_ref + q_est * (r_conv_out + r_f_out_t)
+                    mu_w_in = fluid_in.viscosity_at(T_w_in) if (in_is_liquid and not is_two_phase_in) else None
+                    mu_w_out = fluid_out.viscosity_at(T_w_out) if (out_is_liquid and not is_two_phase_out) else None
+                    corr_in_new = min(2.0, max(0.5, (fluid_in.mu / mu_w_in) ** 0.14)) if mu_w_in else 1.0
+                    corr_out_new = min(2.0, max(0.5, (fluid_out.mu / mu_w_out) ** 0.14)) if mu_w_out else 1.0
+                    corr_in = 0.5 * corr_in + 0.5 * corr_in_new
+                    corr_out = 0.5 * corr_out + 0.5 * corr_out_new
+                    h_i = h_i_base * corr_in
+                    h_o = h_o_base * corr_out
+                if abs(corr_in - 1.0) > 0.01 or abs(corr_out - 1.0) > 0.01:
+                    _append_unique(
+                        warnings,
+                        f"Sieder-Tate çeper viskozite düzeltmesi uygulandı: "
+                        f"h_i ×{corr_in:.3f}, h_o ×{corr_out:.3f} (T_w={0.5 * (T_w_in + T_w_out):.1f} °C).",
+                    )
+            # Tek fazlı taraf güncellendiyse kaynama akısını bir dış geçişle yeniden yakınsat
+            if boiling_ctx is not None:
+                b_sat, b_hfg = boiling_ctx
+                h_i, h_o, flux = _converge_boiling(h_i, h_o, b_sat, b_hfg)
+
+        if boiling_ctx is not None:
+            b_sat, b_hfg = boiling_ctx
+            inside = not hot_is_tube
             if inside:
                 warnings.append(
                     f"Boru içi kaynama: Liu-Winterton ile h_i = {h_i:.0f} W/m²K (akı {flux / 1000:.1f} kW/m²)."
@@ -2174,10 +2512,10 @@ class FinTubeHeatExchanger:
                     f"Gövde tarafı havuz kaynaması: Cooper ile h_o = {h_o:.0f} W/m²K (akı {flux / 1000:.1f} kW/m²)."
                 )
                 critical = ht.boiling_nucleic.Zuber(
-                    sigma=boiling_sat["sigma"],
-                    Hvap=h_fg_cold,
-                    rhol=boiling_sat["rho_l"],
-                    rhog=boiling_sat["rho_v"],
+                    sigma=b_sat["sigma"],
+                    Hvap=b_hfg,
+                    rhol=b_sat["rho_l"],
+                    rhog=b_sat["rho_v"],
                 )
                 if flux > critical:
                     warnings.append(
@@ -2213,12 +2551,10 @@ class FinTubeHeatExchanger:
             delta_p_tube = f_i * (L_flow_tube / D_i) * (fluid_in.density * v_in**2 / 2.0)
             if Re_i < 2300:
                 delta_p_tube *= 1.1  # approximate laminar correction for developing flow
-            # Çok geçişli dönüş kafaları + nozul lokal kayıpları (Faz 2.2)
-            if self.tube_passes > 1:
-                delta_p_local = (
-                    LOCAL_LOSS_VELOCITY_HEADS_PER_PASS * self.tube_passes * (fluid_in.density * v_in**2 / 2.0)
-                )
-                delta_p_tube += delta_p_local
+            # Giriş/çıkış/nozul lokal kayıpları (tek geçişte K=1.5, çok geçişte dönüş kafaları dahil)
+            k_heads = LOCAL_LOSS_VELOCITY_HEADS_PER_PASS * self.tube_passes if self.tube_passes > 1 else 1.5
+            delta_p_local = k_heads * (fluid_in.density * v_in**2 / 2.0)
+            delta_p_tube += delta_p_local
         except Exception as exc:
             warnings.append(f"Boru içi basınç düşüşü hesaplanamadı: {exc}")
 
@@ -2242,45 +2578,85 @@ class FinTubeHeatExchanger:
                     f_jakob *= max(Re_o, 1000.0) ** (-0.15 if geom.get("tube_arrangement") == "inline" else -0.16)
                     delta_p_shell = 4.0 * f_jakob * N_tube_rows * fluid_out.density * v_max**2 / 2.0
             elif self.exchanger_type == EXCHANGER_TYPE_SHELL:
-                N_b = max(1, int(L / baffle_spacing - 1))
-                f_kern = np.exp(0.576 - 0.19 * np.log(max(Re_o, 1.0)))
-                delta_p_shell = f_kern * G_s**2 * D_shell * (N_b + 1) / (2.0 * fluid_out.density * max(D_e, 1e-6))
                 if bd_j_factors is not None:
-                    # Bell-Delaware leakage (R_l ~ J_l) and bypass (R_b ~ J_b^2) hydraulic pressure drop reduction
-                    r_l = bd_j_factors.get("J_l", 1.0)
-                    r_b = bd_j_factors.get("J_b", 1.0) ** 2
-                    delta_p_shell *= max(0.2, r_l * r_b)
+                    delta_p_shell = _bell_delaware_shell_dp(
+                        m_out=m_out,
+                        rho=fluid_out.density,
+                        mu=fluid_out.mu,
+                        D_shell=D_shell,
+                        D_o=D_o,
+                        pitch=pitch,
+                        L=L,
+                        baffle_spacing=baffle_spacing,
+                        baffle_cut=float(geom.get("baffle_cut", 0.25) or 0.25),
+                        layout_angle=str(layout_angle),
+                        j_factors=bd_j_factors,
+                        tube_count=int(N),
+                        shell_passes=int(self.shell_passes),
+                    )
+                else:
+                    N_b = max(1, int(L / baffle_spacing - 1))
+                    f_kern = np.exp(0.576 - 0.19 * np.log(max(Re_o, 1.0)))
+                    delta_p_shell = (
+                        max(1, int(self.shell_passes))
+                        * f_kern
+                        * G_s**2
+                        * D_shell
+                        * (N_b + 1)
+                        / (2.0 * fluid_out.density * max(D_e, 1e-6))
+                    )
                 # Faz B2: gövde giriş/çıkış nozul basınç düşüşü
                 # ΔP_nozzle = N_noz · K · ρ·v_noz²/2 (K = SHELL_NOZZLE_VELOCITY_HEADS)
                 D_noz = float(geom.get("nozzle_diameter", 0.0) or 0.0)
                 if D_noz <= 0:
-                    D_noz = 0.4 * D_shell  # nozul çapı girilmediyse tahmini
+                    D_noz = 0.25 * D_shell  # nozul çapı girilmediyse TEMA tahmini
+                    _append_unique(
+                        warnings, f"Gövde nozul çapı girilmedi; D_noz = {D_noz * 1000:.0f} mm (0.25·D_s) varsayıldı."
+                    )
                 A_noz = np.pi * D_noz**2 / 4.0
                 A_noz = max(A_noz, 1e-6)
                 v_noz = m_out / (fluid_out.density * A_noz)
                 delta_p_nozzle = SHELL_NOZZLE_COUNT * SHELL_NOZZLE_VELOCITY_HEADS * (fluid_out.density * v_noz**2 / 2.0)
                 delta_p_shell += delta_p_nozzle
                 warnings.append(f"Gövde nozul ΔP: v_noz={v_noz:.2f} m/s, ΔP_nozzle={delta_p_nozzle:.0f} Pa eklendi.")
-                # Faz 2.3: TEMA RCB-4.62 Giriş nozulu momentum akısı (ρv²) ve çarpma plakası kontrolü
+                # Faz 2.3: TEMA RCB-4.61/4.62 Giriş nozulu momentum akısı (ρv²) ve çarpma plakası kontrolü
                 rho_v2_noz = fluid_out.density * v_noz**2
-                is_two_phase_out = getattr(fluid_out, "is_two_phase", False) or (
-                    fluid_out.density < 200.0 and fluid_out.density > 2.0
-                )
-                rho_v2_limit = 740.0 if is_two_phase_out else TEMA_RHO_V2_LIMIT
-                if rho_v2_noz > rho_v2_limit or is_two_phase_out:
+                is_two_phase_imp = bool(is_two_phase_out) or not getattr(fluid_out, "single_phase", True)
+                if is_two_phase_imp:
                     _append_unique(
                         warnings,
-                        f"TEMA RCB-4.62: Giriş nozulu ρv² = {rho_v2_noz:.0f} kg/(m·s²) > {rho_v2_limit:.0f} limiti "
-                        f"({'iki-fazlı/aşındırıcı' if is_two_phase_out else 'standart'}). "
+                        f"TEMA RCB-4.61: İki-fazlı/aşındırıcı servis (ρv² = {rho_v2_noz:.0f} kg/(m·s²), limit {TEMA_RHO_V2_LIMIT_EROSIVE:.0f}). "
                         "Giriş nozuluna impingement plate (çarptırma plakası) zorunludur.",
                     )
-                if baffle_spacing < 0.2 * D_shell or baffle_spacing > 1.0 * D_shell:
+                elif fluid_out.density < 100.0:
                     _append_unique(
                         warnings,
-                        f"TEMA RCB-4.3 şaşırtma aralığı uyarısı: B={baffle_spacing * 1000:.0f} mm "
-                        f"({0.2 * D_shell * 1000:.0f} - {1.0 * D_shell * 1000:.0f} mm [0.2-1.0 D_shell] aralığında olmalıdır).",
+                        f"TEMA RCB-4.61: Gaz/buhar akışında çarpma plakası (impingement plate) önerilir (ρv² = {rho_v2_noz:.0f} kg/(m·s²)).",
                     )
-                max_span = MAX_UNSUPPORTED_SPAN_FACTOR * D_o
+                elif rho_v2_noz > TEMA_RHO_V2_LIMIT:
+                    _append_unique(
+                        warnings,
+                        f"TEMA RCB-4.61: Giriş nozulu ρv² = {rho_v2_noz:.0f} kg/(m·s²) > {TEMA_RHO_V2_LIMIT:.0f} limiti. "
+                        "Giriş nozuluna impingement plate (çarptırma plakası) zorunludur.",
+                    )
+                if rho_v2_noz > 5953.0:
+                    _append_unique(
+                        warnings,
+                        f"TEMA RCB-4.62: Giriş nozulu ρv² = {rho_v2_noz:.0f} kg/(m·s²) > 5953 mutlak üst sınırı aşıldı.",
+                    )
+                min_baffle = max(0.2 * D_shell, 0.0508)
+                if baffle_spacing < min_baffle or baffle_spacing > 1.0 * D_shell:
+                    _append_unique(
+                        warnings,
+                        f"TEMA RCB-4.51 şaşırtma aralığı uyarısı: B={baffle_spacing * 1000:.0f} mm "
+                        f"({min_baffle * 1000:.0f} - {1.0 * D_shell * 1000:.0f} mm aralığında olmalıdır).",
+                    )
+                tube_mat_str = str(geom.get("tube_material", "") or "").lower()
+                is_nonferrous = any(
+                    k in tube_mat_str
+                    for k in ("alüminyum", "aluminyum", "bakır", "bakir", "titanyum", "pirinç", "pirinc")
+                )
+                max_span = (52.0 if is_nonferrous else MAX_UNSUPPORTED_SPAN_FACTOR) * D_o
                 span = 2.0 * baffle_spacing  # pencere borularında mesnetsiz açıklık
                 if span > max_span:
                     _append_unique(
@@ -2292,10 +2668,26 @@ class FinTubeHeatExchanger:
                 D_h_ann = geom.get("D_shell", D_o * 1.5) - D_o
                 D_h_ann = max(D_h_ann, 1e-6)
                 v_out = (m_out / fluid_out.density) / (np.pi * (D_shell**2 - D_o**2) / 4.0)
-                if FLUIDS_AVAILABLE:
-                    f_ann = fluids.friction_factor(Re=max(Re_o, 1), eD=TUBE_WALL_ROUGHNESS / D_h_ann)
+                r_s = D_o / max(D_shell, 1e-9)
+                if 0.01 < r_s < 0.99:
+                    f_re_lam = 64.0 / (((1.0 + r_s**2) / (1.0 - r_s) ** 2) + (1.0 + r_s) / ((1.0 - r_s) * np.log(r_s)))
                 else:
-                    f_ann = (0.79 * np.log(max(Re_o, 2300)) - 1.64) ** -2 if Re_o >= 2300 else 64.0 / max(Re_o, 1)
+                    f_re_lam = 96.0 if r_s >= 0.99 else 64.0
+                re_safe = max(Re_o, 1.0)
+                f_lam = f_re_lam / re_safe
+                if re_safe <= 2300.0:
+                    f_ann = f_lam
+                else:
+                    f_turb = (
+                        fluids.friction_factor(Re=max(re_safe, 4000.0), eD=TUBE_WALL_ROUGHNESS / D_h_ann)
+                        if FLUIDS_AVAILABLE
+                        else (0.79 * np.log(max(re_safe, 4000.0)) - 1.64) ** -2
+                    )
+                    if re_safe >= 4000.0:
+                        f_ann = f_turb
+                    else:
+                        w = (re_safe - 2300.0) / 1700.0
+                        f_ann = (1.0 - w) * f_lam + w * f_turb
                 delta_p_shell = f_ann * (L / D_h_ann) * (fluid_out.density * v_out**2 / 2.0)
         except Exception as exc:
             warnings.append(f"Dış taraf basınç düşüşü hesaplanamadı: {exc}")
@@ -2316,6 +2708,9 @@ class FinTubeHeatExchanger:
         except Exception as exc:
             warnings.append(f"Gövde/kanat tarafı fan gücü hesaplanamadı: {exc}")
 
+        pump_power_tube_el = pump_power_tube / ((0.95 * 0.92) if fluid_in.density < 100.0 else 0.92)
+        pump_power_shell_el = pump_power_shell / ((0.95 * 0.92) if fluid_out.density < 100.0 else 0.92)
+
         v_cross_flow = (
             (G_s / fluid_out.density)
             if (self.exchanger_type == EXCHANGER_TYPE_SHELL and "G_s" in locals() and fluid_out.density > 0)
@@ -2334,12 +2729,12 @@ class FinTubeHeatExchanger:
             else float(geom.get("bundle_width", 0.0) or 0.0)
         )
         bundle_length = float(L)
-        geom.setdefault("api_face_velocity", v_face)
-        geom.setdefault("bundle_width", bundle_width)
-        geom.setdefault("bundle_length", bundle_length)
+        geom["api_face_velocity"] = v_face
+        geom["bundle_width"] = bundle_width
+        geom["bundle_length"] = bundle_length
         if self.exchanger_type == EXCHANGER_TYPE_FINNED:
-            geom.setdefault("v_air_m3_s", vol_flow_shell)
-            geom.setdefault("dp_static_pa", delta_p_shell)
+            geom["v_air_m3_s"] = vol_flow_shell
+            geom["dp_static_pa"] = delta_p_shell
 
         provenance = {
             "standards": [
@@ -2383,6 +2778,8 @@ class FinTubeHeatExchanger:
             "delta_p_shell": delta_p_shell,
             "pump_power_tube": pump_power_tube,
             "pump_power_shell": pump_power_shell,
+            "pump_power_tube_el": pump_power_tube_el,
+            "pump_power_shell_el": pump_power_shell_el,
             "v_cross": v_cross_flow,
             "v_tube": v_in,
             "rho_shell": fluid_out.density,
@@ -2428,23 +2825,25 @@ class FinTubeHeatExchanger:
         T_hot_in: float,
         T_cold_in: float,
         rebuild,
-        max_iterations: int = 2,
-        tol: float = 1.0,
+        max_iterations: int = 8,
+        tol: float = 0.25,
     ):
         """Dört çözücüyü koşturup ortalama (midpoint) sıcaklıkta özellik iyileştirmesi yapar (Faz E1).
 
         *rebuild(T_hot_mid, T_cold_mid, m_hot, m_cold)*, belirtilen ortalama
         sıcaklıklarda eşanjörü ve U/A'yı yeniden kuran bir geri çağrı olmalı ve
         (m_hot, m_cold, hx) üçlüsünü döndürmelidir. Bu, masaüstü ve web
-        arayüzlerindeki tekrarlanan 2-geçişli ortalama sıcaklık döngüsünü
-        ortadan kaldırır.
+        arayüzlerindeki tekrarlanan ortalama sıcaklık döngüsünü ortadan kaldırır.
 
         Döndürür: (m_hot, m_cold, self, crosscheck_results)
         """
         results = list(self.run_solvers(m_hot, m_cold, T_hot_in, T_cold_in))
         t_h_mid_prev = (T_hot_in + results[0]["T_hot_out [C]"]) / 2.0
         t_c_mid_prev = (T_cold_in + results[0]["T_cold_out [C]"]) / 2.0
-        for _ in range(max_iterations):
+        converged = False
+        dh_err = 0.0
+        dc_err = 0.0
+        for it in range(max_iterations):
             m_hot, m_cold, hx = rebuild(t_h_mid_prev, t_c_mid_prev, m_hot, m_cold)
             self.hot_fluid = hx.hot_fluid
             self.cold_fluid = hx.cold_fluid
@@ -2461,10 +2860,24 @@ class FinTubeHeatExchanger:
             t_co = results[0]["T_cold_out [C]"]
             t_h_mid = (T_hot_in + t_ho) / 2.0
             t_c_mid = (T_cold_in + t_co) / 2.0
-            if abs(t_h_mid - t_h_mid_prev) < tol and abs(t_c_mid - t_c_mid_prev) < tol:
+            dh_err = abs(t_h_mid - t_h_mid_prev)
+            dc_err = abs(t_c_mid - t_c_mid_prev)
+            if dh_err < tol and dc_err < tol:
+                converged = True
                 break
-            t_h_mid_prev = t_h_mid
-            t_c_mid_prev = t_c_mid
+            if it == 0:
+                t_h_mid_prev = t_h_mid
+                t_c_mid_prev = t_c_mid
+            else:
+                t_h_mid_prev = 0.5 * t_h_mid_prev + 0.5 * t_h_mid
+                t_c_mid_prev = 0.5 * t_c_mid_prev + 0.5 * t_c_mid
+        if not converged:
+            results[0].setdefault("warnings", [])
+            _append_unique(
+                results[0]["warnings"],
+                f"Ortalama sıcaklık iyileştirme döngüsü {max_iterations} iterasyonda tam yakınsamadı "
+                f"(son ΔT_mid: sıcak {dh_err:.2f} °C, soğuk {dc_err:.2f} °C).",
+            )
         return m_hot, m_cold, self, results
 
     def cross_check(self, m_hot: float, m_cold: float, T_hot_in: float, T_cold_in: float):

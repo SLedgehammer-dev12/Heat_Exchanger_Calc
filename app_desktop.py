@@ -190,6 +190,7 @@ def build_fluid_from_selection(selection, fluid_data, mixture_data, mixture_basi
     resolved_k = (
         fluid_data["k_cond"] if fluid_data.get("k_cond") is not None and fluid_data.get("k_cond") > 0 else k_cond
     )
+    has_dynamic = bool(fluid_data.get("property_table") or fluid_data.get("is_correlation"))
     fluid = Fluid(
         name=fluid_data["name"],
         cp=fluid_data.get("cp", 1000.0),
@@ -197,6 +198,8 @@ def build_fluid_from_selection(selection, fluid_data, mixture_data, mixture_basi
         mu=resolved_mu,
         k_cond=resolved_k,
         is_coolprop=False,
+        calc_temp_c=temp_c,
+        property_data=fluid_data if has_dynamic else None,
     )
     if fluid_data.get("property_source"):
         fluid.property_source = fluid_data.get("property_source")
@@ -308,8 +311,7 @@ def compute_desktop_calculation(snapshot):
                 snapshot["mu_cold"],
                 snapshot["k_cold"],
             )
-            _m_hot = to_kg_s(snapshot["m_hot_raw"], snapshot["m_hot_unit"], hot_fluid.density)
-            _m_cold = to_kg_s(snapshot["m_cold_raw"], snapshot["m_cold_unit"], cold_fluid.density)
+            # Mass flow rate is conserved from inlet density; do not recompute with midpoint density
             _hx = FinTubeHeatExchanger(
                 hot_fluid,
                 cold_fluid,
@@ -389,7 +391,7 @@ def compute_desktop_calculation(snapshot):
             "hot": fluid_report_data(snapshot["hot_selection"], hot_data, hx.hot_fluid),
             "cold": fluid_report_data(snapshot["cold_selection"], cold_data, hx.cold_fluid),
         },
-        "geometry": geom,
+        "geometry": {**geom, "hot_is_tube": bool(snapshot["hot_is_tube"])},
         "geo_result": geo_res,
         "results": {"main": res_main},
         "actual_result": res_act,
@@ -534,7 +536,9 @@ def normalize_loaded_data(data):
     flow_value = normalized.get("flow_type")
     if flow_value in FLOW_LABEL_TO_INTERNAL:
         normalized["flow_type"] = FLOW_LABEL_TO_INTERNAL[flow_value]
-    if normalized.get("u_mode") == "Geometrik Mod (Malzeme ve Çap ile Hesapla)":
+    if normalized.get("u_mode") in ("Basit Mod", None):
+        normalized["u_mode"] = "Basit Mod (Manuel U Değeri)"
+    elif normalized.get("u_mode") == "Geometrik Mod (Malzeme ve Çap ile Hesapla)":
         normalized["u_mode"] = "Geometrik Mod (Malzeme ile Hesapla)"
     exch_value = normalized.get("exchanger_type")
     if exch_value in EXCHANGER_LABEL_TO_INTERNAL:
@@ -1032,7 +1036,7 @@ class HeatExchangerDesktopApp(QMainWindow):
 
         for lbl in [self.lbl_res_q, self.lbl_res_th, self.lbl_res_tc, self.lbl_res_eff, self.lbl_res_act]:
             lbl.setFont(QFont("Arial", 12, QFont.Bold))
-            lbl.setStyleSheet("color: #2c3e50; padding: 5px;")
+            lbl.setStyleSheet("padding: 5px;")
             res_layout.addWidget(lbl)
 
         self.btn_export_report = QPushButton("📄 Sonuç Raporu (PDF / TXT)")
@@ -1163,10 +1167,34 @@ class HeatExchangerDesktopApp(QMainWindow):
             from orc_schematic_component import get_orc_schematic_html
 
             snapshot = self.create_calculation_snapshot()
-            m_hot_val = to_kg_s(snapshot.get("m_hot_raw", 32.0), snapshot.get("m_hot_unit", "kg/s"))
-            m_cold_val = to_kg_s(snapshot.get("m_cold_raw", 11.5), snapshot.get("m_cold_unit", "kg/s"))
             t_hot_val = to_celsius(snapshot.get("T_hot_raw", 295.0), snapshot.get("T_hot_unit", "degC"))
             t_cold_val = to_celsius(snapshot.get("T_cold_raw", 45.0), snapshot.get("T_cold_unit", "degC"))
+            hot_data = materialize_fluid_data(get_fluid_data(snapshot.get("hot_selection", "")), t_hot_val)
+            cold_data = materialize_fluid_data(get_fluid_data(snapshot.get("cold_selection", "")), t_cold_val)
+            hot_fluid_obj = build_fluid_from_selection(
+                snapshot.get("hot_selection", ""),
+                hot_data,
+                snapshot.get("hot_mixture_data"),
+                snapshot.get("hot_mixture_basis", "mole"),
+                t_hot_val,
+                snapshot.get("mu_hot", 2e-5),
+                snapshot.get("k_hot", 0.03),
+            )
+            cold_fluid_obj = build_fluid_from_selection(
+                snapshot.get("cold_selection", ""),
+                cold_data,
+                snapshot.get("cold_mixture_data"),
+                snapshot.get("cold_mixture_basis", "mole"),
+                t_cold_val,
+                snapshot.get("mu_cold", 1e-3),
+                snapshot.get("k_cold", 0.12),
+            )
+            m_hot_val = to_kg_s(
+                snapshot.get("m_hot_raw", 32.0), snapshot.get("m_hot_unit", "kg/s"), hot_fluid_obj.density
+            )
+            m_cold_val = to_kg_s(
+                snapshot.get("m_cold_raw", 11.5), snapshot.get("m_cold_unit", "kg/s"), cold_fluid_obj.density
+            )
             p_pump = snapshot.get("pump_efficiency", 0.70)
             if p_pump > 1.0:
                 p_pump /= 100.0
@@ -1188,9 +1216,11 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "Area": snapshot.get("A", 50.0),
             }
             html_content = get_orc_schematic_html(orc_data)
-            temp_path = os.path.join(tempfile.gettempdir(), "orc_schematic_live.html")
-            with open(temp_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="hx_orc_", suffix=".html", delete=False
+            ) as f:
                 f.write(html_content)
+                temp_path = f.name
             webbrowser.open(f"file://{temp_path}")
         except Exception as exc:
             self.show_error("Hata", f"ORC şeması açılamadı: {exc}", exc)
@@ -1222,9 +1252,11 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "exchanger_type": EXCHANGER_LABEL_TO_INTERNAL.get(self.combo_exchanger.currentText(), "finned_tube"),
             }
             html_content = get_exchanger_3d_html(geom)
-            temp_path = os.path.join(tempfile.gettempdir(), "exchanger_3d_teardown.html")
-            with open(temp_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="hx_3d_", suffix=".html", delete=False
+            ) as f:
                 f.write(html_content)
+                temp_path = f.name
             webbrowser.open(f"file://{temp_path}")
         except Exception as exc:
             self.show_error("Hata", f"3D modeli açılamadı: {exc}", exc)
@@ -1368,7 +1400,7 @@ class HeatExchangerDesktopApp(QMainWindow):
     def check_for_updates(self, show_no_update=False):
         if getattr(self, "update_check_thread", None) is not None:
             return
-        self.append_log("G?ncelleme kontrol? ba?lat?ld?...", logging.INFO)
+        self.append_log("Güncelleme kontrolü başlatıldı...", logging.INFO)
         self.update_check_thread = QThread(self)
         self.update_check_worker = UpdateCheckWorker(show_no_update)
         self.update_check_worker.moveToThread(self.update_check_thread)
@@ -1390,14 +1422,14 @@ class HeatExchangerDesktopApp(QMainWindow):
         if result.get("update_available"):
             reply = QMessageBox.information(
                 self,
-                "G?ncelleme Bulundu",
-                f"{result['message']}\nMevcut s?r?m: v{VERSION}\nG?ncelleme paketi indirilsin mi?",
+                "Güncelleme Bulundu",
+                f"{result['message']}\nMevcut sürüm: v{VERSION}\nGüncelleme paketi indirilsin mi?",
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply == QMessageBox.Yes:
                 self.download_update(result)
         elif show_no_update:
-            QMessageBox.information(self, "G?ncelleme Kontrol?", result.get("message", "G?ncelleme bulunamad?."))
+            QMessageBox.information(self, "Güncelleme Kontrolü", result.get("message", "Güncelleme bulunamadı."))
 
     def download_update(self, update_info=None):
         update_info = update_info or self.latest_update_info
@@ -1443,11 +1475,12 @@ class HeatExchangerDesktopApp(QMainWindow):
 
     def on_update_download_finished(self, result):
         logger.info("Update downloaded: %s (%s bytes)", result["path"], result["size"])
-        QMessageBox.information(
-            self,
-            "Güncelleme İndirildi",
-            f"Güncelleme paketi indirildi:\n{result['path']}\n\nProgramı kapatıp zip içindeki yeni sürümü kullanabilirsiniz.",
-        )
+        msg = f"Güncelleme paketi indirildi:\n{result['path']}\n\nProgramı kapatıp yeni sürümü kullanabilirsiniz."
+        if not result.get("sha256_verified"):
+            msg += "\n\nUyarı: Yayın SHA256 doğrulama özeti içermiyordu; çalıştırmadan önce kaynağını doğrulayın."
+            QMessageBox.warning(self, "Güncelleme İndirildi (SHA256 Yok)", msg)
+        else:
+            QMessageBox.information(self, "Güncelleme İndirildi", msg)
 
     def toggle_hot_fluid(self, text):
         is_mixture = self.is_exhaust_mixture(text)
@@ -1670,7 +1703,7 @@ class HeatExchangerDesktopApp(QMainWindow):
                     EXCHANGER_INTERNAL_TO_LABEL.get(exch_value, "Kanatçıklı Boru (Finned Tube)")
                 )
                 self.combo_method.setCurrentText(data.get("solver_method", "Kendi Algoritmamız (Epsilon-NTU)"))
-                self.combo_u_mode.setCurrentText(data.get("u_mode", "Basit Mod"))
+                self.combo_u_mode.setCurrentText(data.get("u_mode", "Basit Mod (Manuel U Değeri)"))
                 self.combo_hot.setCurrentText(data.get("hot_fluid", "Therminol 66"))
                 self.hot_mixture_data = data.get("hot_mixture_data", self.hot_mixture_data)
                 self.hot_mixture_basis = data.get("hot_mixture_basis", self.hot_mixture_basis)
@@ -1801,6 +1834,7 @@ class HeatExchangerDesktopApp(QMainWindow):
                 "L": self.spin_l.value(),
                 "N_tubes": self.spin_nt.value(),
                 "k_wall": self.tube_mats[self.combo_tube_mat.currentText()],
+                "tube_material": self.combo_tube_mat.currentText(),
                 "is_finned": self.chk_finned.isChecked(),
                 "fin_height": self.spin_fin_h.value() / 1000.0,
                 "fin_thickness": self.spin_fin_t.value() / 1000.0,
@@ -1910,7 +1944,6 @@ class HeatExchangerDesktopApp(QMainWindow):
 
         if pychemengg_warning:
             self.append_log(pychemengg_warning, logging.INFO)
-            self.filter_and_display_last_log(pychemengg_warning, logging.INFO)
         self.table_cc.setRowCount(len(crosscheck_results))
         for row, result in enumerate(crosscheck_results):
             q_diff = ""
