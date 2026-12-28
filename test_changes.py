@@ -55,7 +55,7 @@ class TestP0_BowmanR1Limit(unittest.TestCase):
     def test_no_nan_at_temperature_cross(self):
         f = _bowman_lmtd_factor(100.0, 20.0, 99.999, 99.998, C_h=100.0, C_c=100.0)
         self.assertFalse(np.isnan(f))
-        self.assertGreaterEqual(f, 0.01)
+        self.assertGreaterEqual(f, 0.0)
 
     def test_no_nan_at_r_0_phase_change(self):
         f = _bowman_lmtd_factor(200.0, 50.0, 100.0, 60.0, C_h=1e6, C_c=100.0)
@@ -192,7 +192,7 @@ class TestP3P4_ExchangerTypeArchitecture(unittest.TestCase):
         )
         f = hx._calc_lmtd_F(100.0, 20.0, 60.0, 60.0, 100.0, 100.0)
         self.assertFalse(np.isnan(f))
-        self.assertGreaterEqual(f, 0.01)
+        self.assertGreaterEqual(f, 0.0)
 
     def test_finned_crossflow_f_reasonable(self):
         hx = FinTubeHeatExchanger(

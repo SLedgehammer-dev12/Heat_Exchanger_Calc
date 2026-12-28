@@ -309,6 +309,61 @@ def build_calculation_report(context):
     return "\n".join(lines) + "\n"
 
 
+def _pdf_escape(text) -> str:
+    return (
+        str(text if text is not None else "-")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("  ", "&nbsp;&nbsp;")
+    )
+
+
+_PDF_FONTS_CACHE: tuple[str, str] | None = None
+
+
+def _register_pdf_fonts() -> tuple[str, str]:
+    """Register a Unicode TTF family (Turkish + Greek/math symbols) for ReportLab PDFs."""
+    global _PDF_FONTS_CACHE
+    if _PDF_FONTS_CACHE is not None:
+        return _PDF_FONTS_CACHE
+    try:
+        from pathlib import Path
+
+        import matplotlib
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+
+        ttf_dir = Path(matplotlib.__file__).parent / "mpl-data" / "fonts" / "ttf"
+        regular_ttf = ttf_dir / "DejaVuSans.ttf"
+        bold_ttf = ttf_dir / "DejaVuSans-Bold.ttf"
+        if regular_ttf.is_file() and bold_ttf.is_file():
+            if "DejaVuSans" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("DejaVuSans", str(regular_ttf)))
+            if "DejaVuSans-Bold" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("DejaVuSans-Bold", str(bold_ttf)))
+            pdfmetrics.registerFontFamily(
+                "DejaVuSans",
+                normal="DejaVuSans",
+                bold="DejaVuSans-Bold",
+                italic="DejaVuSans",
+                boldItalic="DejaVuSans-Bold",
+            )
+            _PDF_FONTS_CACHE = ("DejaVuSans", "DejaVuSans-Bold")
+            return _PDF_FONTS_CACHE
+    except Exception:
+        pass
+    _PDF_FONTS_CACHE = ("Helvetica", "Helvetica-Bold")
+    return _PDF_FONTS_CACHE
+
+
+def _excel_safe_value(value):
+    """Neutralize spreadsheet formula injection in user-supplied string values."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def build_calculation_report_pdf(context):
     from io import BytesIO
 
@@ -335,30 +390,30 @@ def build_calculation_report_pdf(context):
         topMargin=18 * mm,
         bottomMargin=18 * mm,
     )
+    font_reg, font_bold = _register_pdf_fonts()
     styles = getSampleStyleSheet()
-    title_style = ParagraphStyle("CustomTitle", parent=styles["Title"], fontSize=16, spaceAfter=4 * mm)
+    title_style = ParagraphStyle(
+        "CustomTitle", parent=styles["Title"], fontName=font_bold, fontSize=16, spaceAfter=4 * mm
+    )
     h2 = ParagraphStyle(
         "H2",
         parent=styles["Heading2"],
+        fontName=font_bold,
         fontSize=11,
         spaceBefore=6 * mm,
         spaceAfter=3 * mm,
         textColor=colors.HexColor("#1a5276"),
     )
-    body = ParagraphStyle("Body", parent=styles["BodyText"], fontSize=8.5, leading=11)
-    cell = ParagraphStyle("Cell", parent=body, fontSize=8, leading=10)
-    cell_bold = ParagraphStyle("CellBold", parent=cell, fontWeight="bold")
-    note = ParagraphStyle("Note", parent=body, fontSize=7.5, leading=10, textColor=colors.HexColor("#666666"))
+    body = ParagraphStyle("Body", parent=styles["BodyText"], fontName=font_reg, fontSize=8.5, leading=11)
+    cell = ParagraphStyle("Cell", parent=body, fontName=font_reg, fontSize=8, leading=10)
+    cell_bold = ParagraphStyle("CellBold", parent=cell, fontName=font_bold)
+    note = ParagraphStyle(
+        "Note", parent=body, fontName=font_reg, fontSize=7.5, leading=10, textColor=colors.HexColor("#666666")
+    )
+    sub_h = ParagraphStyle("SubH", parent=body, fontName=font_bold, fontSize=9)
 
     def p(text, style=cell):
-        safe = (
-            str(text if text is not None else "-")
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("  ", "&nbsp;&nbsp;")
-        )
-        return Paragraph(safe, style)
+        return Paragraph(_pdf_escape(text), style)
 
     def hr():
         return HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#cccccc"))
@@ -479,7 +534,7 @@ def build_calculation_report_pdf(context):
             lbl = GEOMETRY_LABELS.get(k, k)
             geo_items.append([p(lbl, cell_bold), p(str(v))])
         if geo_items:
-            story.append(Paragraph("Geometri", ParagraphStyle("SubH", parent=body, fontWeight="bold", fontSize=9)))
+            story.append(Paragraph("Geometri", sub_h))
             t = Table(geo_items, colWidths=[55 * mm, 105 * mm])
             t.setStyle(
                 TableStyle(
@@ -501,9 +556,7 @@ def build_calculation_report_pdf(context):
                 ("Fan/Pompa gücü (W)", geo_result.get("pump_power_shell", 0)),
             ]
             data_s = [[p(k, cell_bold), p(f"{_fmt(v, 4)}")] for k, v in shell_items]
-            story.append(
-                Paragraph("Gövde/Kanat Tarafı", ParagraphStyle("SubH", parent=body, fontWeight="bold", fontSize=9))
-            )
+            story.append(Paragraph("Gövde/Kanat Tarafı", sub_h))
             t = Table(data_s, colWidths=[55 * mm, 105 * mm])
             t.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.3, colors.HexColor("#eeeeee"))]))
             story.append(t)
@@ -516,7 +569,7 @@ def build_calculation_report_pdf(context):
                 ("Pompa gücü (W)", geo_result.get("pump_power_tube", 0)),
             ]
             data_t = [[p(k, cell_bold), p(f"{_fmt(v, 4)}")] for k, v in tube_items]
-            story.append(Paragraph("Boru Tarafı", ParagraphStyle("SubH", parent=body, fontWeight="bold", fontSize=9)))
+            story.append(Paragraph("Boru Tarafı", sub_h))
             t = Table(data_t, colWidths=[55 * mm, 105 * mm])
             t.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.3, colors.HexColor("#eeeeee"))]))
             story.append(t)
@@ -529,7 +582,7 @@ def build_calculation_report_pdf(context):
                 ["Kanatçık verimi", f"{_fmt(geo_result.get('eta_fin'), 4)}"],
             ]
             data_o = [[p(k, cell_bold), p(v)] for k, v in overall]
-            story.append(Paragraph("Toplam", ParagraphStyle("SubH", parent=body, fontWeight="bold", fontSize=9)))
+            story.append(Paragraph("Toplam", sub_h))
             t = Table(data_o, colWidths=[55 * mm, 105 * mm])
             t.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.3, colors.HexColor("#eeeeee"))]))
             story.append(t)
@@ -691,7 +744,13 @@ def build_calculation_report_pdf(context):
     if mech_rows:
         story.append(Paragraph("10b. Mekanik Tasarım (ASME / API 661)", h2))
         for row in mech_rows:
-            story.append(p(f"• <font color='#888888'>{row['label']}:</font> <b>{row['value']}</b> [{row['status']}]"))
+            story.append(
+                Paragraph(
+                    f"• <font color='#888888'>{_pdf_escape(row['label'])}:</font> "
+                    f"<b>{_pdf_escape(row['value'])}</b> [{_pdf_escape(row['status'])}]",
+                    cell,
+                )
+            )
         story.append(Spacer(1, 3 * mm))
 
     # --- 11. Akış Şeması ve Sıcaklık Profili (Faz 3.1) ---
@@ -743,10 +802,12 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
         bottomMargin=10 * mm,
     )
 
+    font_reg, font_bold = _register_pdf_fonts()
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "SheetTitle",
         parent=styles["Title"],
+        fontName=font_bold,
         fontSize=12,
         leading=14,
         textColor=colors.HexColor("#0f3a5d"),
@@ -755,6 +816,7 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     subtitle_style = ParagraphStyle(
         "SheetSubtitle",
         parent=styles["Normal"],
+        fontName=font_reg,
         fontSize=7.5,
         leading=9.5,
         textColor=colors.HexColor("#555555"),
@@ -763,17 +825,16 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     section_hdr = ParagraphStyle(
         "SectionHdr",
         parent=styles["Normal"],
+        fontName=font_bold,
         fontSize=7.5,
         leading=9.5,
         textColor=colors.white,
-        fontWeight="bold",
     )
-    cell = ParagraphStyle("CellText", parent=styles["Normal"], fontSize=6.8, leading=8.2)
-    cell_bold = ParagraphStyle("CellBold", parent=cell, fontWeight="bold")
+    cell = ParagraphStyle("CellText", parent=styles["Normal"], fontName=font_reg, fontSize=6.8, leading=8.2)
+    cell_bold = ParagraphStyle("CellBold", parent=cell, fontName=font_bold)
 
     def p(text, style=cell):
-        safe = str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        return Paragraph(safe, style)
+        return Paragraph(_pdf_escape(text), style)
 
     story = []
 
@@ -799,15 +860,15 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     # 2. PROJE & GENEL TANIM TABLOSU
     info_data = [
         [
-            p("<b>Hizmet / Servis:</b>", cell_bold),
+            p("Hizmet / Servis:", cell_bold),
             p(methods.get("Hesap amacı", "Genel Eşanjör")),
-            p("<b>Eşanjör Tipi:</b>", cell_bold),
+            p("Eşanjör Tipi:", cell_bold),
             p(methods.get("Eşanjör tipi", "Gövde-Boru / Kanatlı")),
         ],
         [
-            p("<b>Akış Tipi:</b>", cell_bold),
+            p("Akış Tipi:", cell_bold),
             p(methods.get("Akış tipi", "-")),
-            p("<b>TEMA Kodu / Standart:</b>", cell_bold),
+            p("TEMA Kodu / Standart:", cell_bold),
             p(geometry.get("tema_designation", "API 661 / TEMA")),
         ],
     ]
@@ -836,7 +897,17 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
         ]
     ]
 
-    hot_is_tube = geometry.get("hot_is_tube", True)
+    raw_hit = geometry.get("hot_is_tube")
+    if raw_hit is None:
+        raw_hit = inputs.get("hot_is_tube")
+    if isinstance(raw_hit, bool):
+        hot_is_tube = raw_hit
+    elif isinstance(raw_hit, str):
+        hot_is_tube = raw_hit.strip().lower() in ("true", "1", "yes", "sıcak akışkan", "hot")
+    elif raw_hit is None:
+        hot_is_tube = True
+    else:
+        hot_is_tube = bool(raw_hit)
     tube_fluid = fluids.get("hot" if hot_is_tube else "cold") or {}
     shell_fluid = fluids.get("cold" if hot_is_tube else "hot") or {}
 
@@ -911,8 +982,8 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
         [
             p("Toplam Isı Yükü (Q)"),
             p("kW"),
-            p(f"<b>{_fmt(q_kw, 2)} kW</b>", cell_bold),
-            p(f"Etkinlik (ε): <b>{_fmt(selected.get('epsilon'), 3)}</b>"),
+            p(f"{_fmt(q_kw, 2)} kW", cell_bold),
+            Paragraph(f"Etkinlik (ε): <b>{_pdf_escape(_fmt(selected.get('epsilon'), 3))}</b>", cell),
         ],
         [
             p("LMTD / Düzeltilmiş MTD"),
@@ -923,14 +994,14 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
         [
             p("Toplam Isı Transfer Katsayısı (U)"),
             p("W/m²·K"),
-            p(f"<b>{_fmt(actual_result.get('U') or selected.get('U') or geo_result.get('U'), 1)}</b>"),
+            p(f"{_fmt(actual_result.get('U') or selected.get('U') or geo_result.get('U'), 1)}", cell_bold),
             p(f"Gerekli U: {_fmt(actual_result.get('U_required') or selected.get('U_required'), 1)}"),
         ],
         [
             p("Efektif Isı Transfer Alanı (A)"),
             p("m²"),
             p(
-                f"<b>{_fmt(actual_result.get('A_total') or selected.get('A') or geo_result.get('A_total'), 2)} m²</b>",
+                f"{_fmt(actual_result.get('A_total') or selected.get('A') or geo_result.get('A_total'), 2)} m²",
                 cell_bold,
             ),
             p(f"Yüzey Verimi (η_o): {_fmt((actual_result.get('eta_o') or geo_result.get('eta_o') or 1.0) * 100, 1)}%"),
@@ -1083,7 +1154,7 @@ def generate_tema_datasheet_pdf(context: dict) -> bytes:
     else:
         notes.append(f"DİKKAT: Boru et kalınlığı YETERSİZ — gereken {tube_wall['value']}.")
 
-    notes_p = [p(f"<b>Not {i + 1}:</b> {n}") for i, n in enumerate(notes)]
+    notes_p = [Paragraph(f"<b>Not {i + 1}:</b> {_pdf_escape(n)}", cell) for i, n in enumerate(notes)]
     t_notes = Table([[item] for item in notes_p], colWidths=[190 * mm])
     t_notes.setStyle(
         TableStyle(
@@ -1119,7 +1190,7 @@ def export_calculation_csv(context: dict) -> str:
     writer.writerow(["Parameter", "Value"])
     methods = context.get("methods") or {}
     for k, v in methods.items():
-        writer.writerow([k, v])
+        writer.writerow([_excel_safe_value(k), _excel_safe_value(v)])
     writer.writerow([])
 
     # 2. Akışkan ve İşletme Koşulları
@@ -1133,7 +1204,7 @@ def export_calculation_csv(context: dict) -> str:
     writer.writerow(
         [
             "Hot Side",
-            (fluids.get("hot") or {}).get("label", "-"),
+            _excel_safe_value((fluids.get("hot") or {}).get("label", "-")),
             inputs.get("m_hot_kg_s", "-"),
             inputs.get("T_hot_in_C", "-"),
             selected.get("T_hot_out [C]", "-"),
@@ -1142,7 +1213,7 @@ def export_calculation_csv(context: dict) -> str:
     writer.writerow(
         [
             "Cold Side",
-            (fluids.get("cold") or {}).get("label", "-"),
+            _excel_safe_value((fluids.get("cold") or {}).get("label", "-")),
             inputs.get("m_cold_kg_s", "-"),
             inputs.get("T_cold_in_C", "-"),
             selected.get("T_cold_out [C]", "-"),
@@ -1190,14 +1261,20 @@ def export_calculation_csv(context: dict) -> str:
     writer.writerow(["Parameter", "Value"])
     geometry = context.get("geometry") or {}
     for k, v in geometry.items():
-        writer.writerow([GEOMETRY_LABELS.get(k, k), v])
+        writer.writerow([_excel_safe_value(GEOMETRY_LABELS.get(k, k)), _excel_safe_value(v)])
     writer.writerow([])
 
     # 5. Mekanik Tasarım Kontrolleri
     writer.writerow(["[5. MECHANICAL DESIGN (ASME / API 661)]"])
     writer.writerow(["Check Label", "Value", "Status"])
     for row in mechanical_design_report(geometry):
-        writer.writerow([row.get("label"), row.get("value"), row.get("status")])
+        writer.writerow(
+            [
+                _excel_safe_value(row.get("label")),
+                _excel_safe_value(row.get("value")),
+                _excel_safe_value(row.get("status")),
+            ]
+        )
     writer.writerow([])
 
     return output.getvalue()
@@ -1288,7 +1365,7 @@ def export_calculation_excel(context: dict) -> bytes:
     row += 1
     hot_row = row
     ws.cell(row=row, column=1, value="Sıcak Taraf").font = bold_font
-    ws.cell(row=row, column=2, value=(fluids.get("hot") or {}).get("label", "-")).font = regular_font
+    ws.cell(row=row, column=2, value=_excel_safe_value((fluids.get("hot") or {}).get("label", "-"))).font = regular_font
     ws.cell(row=row, column=3, value=float(inputs.get("m_hot_kg_s", 0.0) or 0.0)).font = regular_font
     ws.cell(row=row, column=4, value=float(inputs.get("T_hot_in_C", 0.0) or 0.0)).font = regular_font
     ws.cell(row=row, column=5, value=float(selected.get("T_hot_out [C]", 0.0) or 0.0)).font = regular_font
@@ -1297,7 +1374,9 @@ def export_calculation_excel(context: dict) -> bytes:
     row += 1
     cold_row = row
     ws.cell(row=row, column=1, value="Soğuk Taraf").font = bold_font
-    ws.cell(row=row, column=2, value=(fluids.get("cold") or {}).get("label", "-")).font = regular_font
+    ws.cell(
+        row=row, column=2, value=_excel_safe_value((fluids.get("cold") or {}).get("label", "-"))
+    ).font = regular_font
     ws.cell(row=row, column=3, value=float(inputs.get("m_cold_kg_s", 0.0) or 0.0)).font = regular_font
     ws.cell(row=row, column=4, value=float(inputs.get("T_cold_in_C", 0.0) or 0.0)).font = regular_font
     ws.cell(row=row, column=5, value=float(selected.get("T_cold_out [C]", 0.0) or 0.0)).font = regular_font
@@ -1318,10 +1397,11 @@ def export_calculation_excel(context: dict) -> bytes:
     actual = context.get("actual_result") or {}
     geo = context.get("geo_result") or {}
 
+    methods = context.get("methods") or {}
     flow_type_str = str(
-        context.get("methods", {}).get("Akış tipi internal")
-        or context.get("methods", {}).get("Akış tipi")
-        or context.get("inputs", {}).get("flow_type")
+        methods.get("Akış tipi internal")
+        or methods.get("Akış tipi")
+        or (context.get("inputs") or {}).get("flow_type")
         or ""
     ).lower()
     if "parallel" in flow_type_str or "paralel" in flow_type_str:
@@ -1330,6 +1410,19 @@ def export_calculation_excel(context: dict) -> bytes:
         lmtd_formula = f"=IFERROR(((D{hot_row}-E{cold_row})-(E{hot_row}-D{cold_row}))/LN(MAX(0.001,(D{hot_row}-E{cold_row}))/MAX(0.001,(E{hot_row}-D{cold_row}))), D{hot_row}-E{cold_row})"
     else:
         lmtd_formula = "Sayısal / Çapraz Akış LMTD"
+
+    q_row = row + 1
+    lmtd_row = row + 3
+    f_row = row + 4
+    u_row = row + 5
+    a_req_row = row + 6
+    a_act_row = row + 7
+    a_req_explicit = actual.get("A_required") or selected.get("A_required")
+    a_req_val = (
+        float(a_req_explicit)
+        if a_req_explicit and float(a_req_explicit) > 0
+        else f"=IFERROR(B{q_row}/(B{u_row}*B{f_row}*B{lmtd_row}),0)"
+    )
 
     thermal_rows = [
         ("Isı Yükü (Q)", selected.get("Q [W]", 0.0), "W", "Q = m * Cp * ΔT"),
@@ -1344,9 +1437,9 @@ def export_calculation_excel(context: dict) -> bytes:
         ),
         (
             "Gerekli Isı Transfer Alanı (A_req)",
-            actual.get("A_required") or selected.get("A_required", 0.0),
+            None if isinstance(a_req_val, str) else a_req_val,
             "m²",
-            "Q / (U * F * LMTD)",
+            a_req_val if isinstance(a_req_val, str) else "Q / (U * F * LMTD)",
         ),
         (
             "Mevcut Isı Transfer Alanı (A_actual)",
@@ -1354,7 +1447,12 @@ def export_calculation_excel(context: dict) -> bytes:
             "m²",
             "N * π * Do * L",
         ),
-        ("Termal Aşım Oranı (Margin)", None, "%", f"=(B{row + 7}-B{row + 6})/MAX(0.001,B{row + 6})*100"),
+        (
+            "Termal Aşım Oranı (Margin)",
+            None,
+            "%",
+            f"=IF(B{a_req_row}>0,(B{a_act_row}-B{a_req_row})/B{a_req_row}*100,0)",
+        ),
         (
             "İç Taşınım Katsayısı (h_i)",
             actual.get("h_i") or geo.get("h_i", 0.0),
@@ -1425,7 +1523,7 @@ def export_calculation_excel(context: dict) -> bytes:
             c_cell.fill = header_fill
             c_cell.alignment = Alignment(horizontal="center")
 
-        n_b = int(orc_data.get("n_boilers", 1) or 1)
+        n_b = max(1, min(5, int(orc_data.get("n_boilers", 1) or 1)))
         tot_m_oil = float(orc_data.get("m_oil", 32.0) or 32.0)
         for idx in range(1, max(2, n_b + 1)):
             r += 1
@@ -1459,7 +1557,7 @@ def export_calculation_excel(context: dict) -> bytes:
         pipe_di = float(orc_data.get("pipe_di_mm", 154.0) or 154.0)
         pipe_l = float(orc_data.get("pipe_length_m", 80.0) or 80.0)
         p_rows = [
-            ("Nominal Boru Çapı (DN)", pipe_dn, "-", "Kullanıcı / Standart Seçim"),
+            ("Nominal Boru Çapı (DN)", _excel_safe_value(pipe_dn), "-", "Kullanıcı / Standart Seçim"),
             ("Boru İç Çapı (Di)", pipe_di, "mm", "Standart Çelik Boru Tablosu"),
             ("Toplam Eşdeğer Boru Uzunluğu (L)", pipe_l, "m", "Kazan - Eşanjör Arası Hat"),
             ("Sirkülasyon Yağ Debisi (m_oil)", tot_m_oil, "kg/s", "Kızgın Yağ Sirkülasyonu"),
@@ -1485,7 +1583,7 @@ def export_calculation_excel(context: dict) -> bytes:
         orc_rows = [
             (
                 "ORC Çevrim Akışkanı",
-                str(orc_data.get("orc_fluid_sel", "Cyclopentane")),
+                _excel_safe_value(str(orc_data.get("orc_fluid_sel", "Cyclopentane"))),
                 "-",
                 "Organik Çalışma Akışkanı",
             ),
@@ -1505,7 +1603,7 @@ def export_calculation_excel(context: dict) -> bytes:
             ),
             (
                 "Termal Yağ Akışkanı",
-                str(orc_data.get("oil_fluid_sel", "Therminol 66")),
+                _excel_safe_value(str(orc_data.get("oil_fluid_sel", "Therminol 66"))),
                 "-",
                 "Isı Taşıyıcı Kapalı Devre Yağı",
             ),

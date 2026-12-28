@@ -31,7 +31,7 @@ def _bowman_lmtd_factor(
 
     F = 0.75 is recommended by TEMA; F < 0.5 raises a strong warning.
 
-    A temperature cross returns the 0.01 floor (needed as a penalty inside root-finders);
+    A temperature cross returns 0.0 (needed as a penalty inside root-finders);
     with strict=True it raises TemperatureCrossError instead.
     """
 
@@ -40,7 +40,7 @@ def _bowman_lmtd_factor(
             raise TemperatureCrossError(
                 "Sıcaklık çakışması (Temperature cross): bu ısıl görev fiziksel olarak imkansızdır."
             )
-        return 0.01
+        return 0.0
 
     delta_T_max = T_hot_in - T_cold_in
     if delta_T_max <= 0 or C_h <= 0 or C_c <= 0:
@@ -53,11 +53,11 @@ def _bowman_lmtd_factor(
         P = (T_cold_out - T_cold_in) / delta_T_max
         R = C_c / C_h
 
-    if P >= 1.0:
+    if P >= 1.0 or R * P >= 1.0:
         if warnings is not None:
             _append_unique(
                 warnings,
-                f"Sıcaklık çakışması (Temperature cross): Isıl etkinlik P = {P:.3f} >= 1.0 "
+                f"Sıcaklık çakışması (Temperature cross): P = {P:.3f}, R·P = {R * P:.3f} >= 1.0 "
                 "olup termodinamik açıdan imkansızdır. Mevcut debi ve sıcaklıklarla bu transfer gerçekleştirilemez.",
             )
         return _cross()
@@ -112,13 +112,20 @@ def _bowman_lmtd_factor(
                     "ile bu ısıl görev fiziksel olarak imkansızdır (S >= S_max). Seri gövde sayısını artırın.",
                 )
             return _cross()
-        numerator = sqrt_R2p1 * np.log(max(1e-12, (1.0 - S) / (1.0 - R * S)))
+        if 1.0 - R * S <= 0 or 1.0 - S <= 0:
+            if warnings is not None:
+                _append_unique(
+                    warnings,
+                    "Sıcaklık çakışması (Temperature cross): Gövde tarafında fiziksel olarak imkansız sıcaklık profili.",
+                )
+            return _cross()
+        numerator = sqrt_R2p1 * np.log((1.0 - S) / (1.0 - R * S))
         denominator = (R - 1.0) * np.log(max(1e-12, num_val / denom_val))
         if denominator == 0:
             return 1.0
         F = numerator / denominator
 
-    F = max(0.01, min(1.0, F))
+    F = max(0.0, min(1.0, F))
 
     if F < 0.5 and warnings is not None:
         _append_unique(

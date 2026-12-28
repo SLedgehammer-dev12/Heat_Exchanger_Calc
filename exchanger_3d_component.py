@@ -221,7 +221,7 @@ _TEMPLATE = """<!DOCTYPE html>
 
       const css = c => '#' + c.toString(16).padStart(6, '0');
       const items = [[css(tubeColor), `Boru içi: ${G.hot_is_tube ? 'sıcak' : 'soğuk'} akışkan`], [css(shellColor), `${isBank ? 'Boru dışı' : 'Gövde tarafı'}: ${G.hot_is_tube ? 'soğuk' : 'sıcak'} akışkan`]];
-      if (G.passes > 1) for (let p = 1; p <= Math.min(G.passes, 8); p++) items.push([G.passColors[p - 1], `${p}. geçiş boruları`]);
+      if (G.passes > 1) for (let p = 1; p <= G.passes; p++) items.push([G.passColors[(p - 1) % G.passColors.length], `${p}. geçiş boruları`]);
       items.forEach(([c, t]) => { const row = document.createElement('div'), dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = c; row.append(dot, t); $('legend').append(row); });
     }
 
@@ -243,10 +243,10 @@ _TEMPLATE = """<!DOCTYPE html>
       s.holes.push(new THREE.Path().absarc(0, 0, rIn, 0, Math.PI * 2, true));
       add(key, new THREE.ExtrudeGeometry(s, { depth: t, bevelEnabled: false, curveSegments: 40 }).rotateY(Math.PI / 2), mat, x - t / 2);
     }
-    function nozzle(key, mat, x, dir, base) {
+    function nozzle(key, mat, x, dir, base, z = 0) {
       const r = Math.min(0.17, LEN * 0.05);
-      add(key, new THREE.CylinderGeometry(r, r, 0.3, 28, 1, true), mat, x, dir * (base + 0.12));
-      add(key, new THREE.CylinderGeometry(r * 1.5, r * 1.5, 0.05, 28), mat, x, dir * (base + 0.28));
+      add(key, new THREE.CylinderGeometry(r, r, 0.3, 28, 1, true), mat, x, dir * (base + 0.12), z);
+      add(key, new THREE.CylinderGeometry(r * 1.5, r * 1.5, 0.05, 28), mat, x, dir * (base + 0.28), z);
     }
     function instanced(key, geo, mat, items, place) {
       const im = new THREE.InstancedMesh(geo, mat, items.length), m = new THREE.Matrix4();
@@ -314,10 +314,14 @@ _TEMPLATE = """<!DOCTYPE html>
       if (G.lanes.horizontal) add('front', new THREE.BoxGeometry(headL, 0.03, 2 * R), partMat, xc);
       G.lanes.vertical.forEach(c => add('front', new THREE.BoxGeometry(headL, 2 * Math.sqrt(R * R - (c * S) ** 2), 0.03), partMat, xc, 0, -c * S));
       add('rear', xCyl(R + wall, rearL, 72, true), headMat, xR + tsT + rearL / 2);
+      if (G.passes >= 4) {
+        add('rear', new THREE.BoxGeometry(rearL, 0.03, 2 * R), partMat, xR + tsT + rearL / 2);
+      }
       add('rear', new THREE.SphereGeometry(R + wall, 56, 24, 0, Math.PI).rotateY(Math.PI / 2).scale(0.5, 1, 1), headMat, xR + tsT + rearL);
       ring('rear', headMat, xR + tsT + 0.025, R, R + 0.12, 0.05);
-      nozzle('front', headMat, xc, -1, R + wall);
-      if (even) nozzle('front', headMat, xc, 1, R + wall); else nozzle('rear', headMat, xR + tsT + rearL / 2, 1, R + wall);
+      const nzOff = (G.lanes.vertical && G.lanes.vertical.length) ? 0.35 * R : 0;
+      nozzle('front', headMat, xc, -1, R + wall, -nzOff);
+      if (even) nozzle('front', headMat, xc, 1, R + wall, nzOff); else nozzle('rear', headMat, xR + tsT + rearL / 2, 1, R + wall);
 
       const pick = Math.ceil(G.tubes.length / 36);
       G.tubes.filter((_, i) => i % pick === 0).forEach(t => { const d = t[2] % 2 ? 1 : -1, e = LEN / 2 + 0.25; addFlow([V(-d * e, t[1] * S, -t[0] * S), V(d * e, t[1] * S, -t[0] * S)], 8, tubeColor, 0.035, true); });
@@ -357,12 +361,14 @@ _TEMPLATE = """<!DOCTYPE html>
       sp.scale.set(1.28 * k, 0.24 * k, 1); sp.renderOrder = 10; sp.position.copy(p).lerp(q, 0.5); dimGroup.add(sp);
     }
 
+    let rafId = null;
     // ---- Controls
     function setCutawayMode(next) {
       mode = next;
       document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
       const plane = new THREE.Plane(V(0, 0, -1), 0), xray = mode === 'xray';
       cutMats.forEach(m => { m.clippingPlanes = mode === 'cutaway' ? [plane] : []; m.transparent = xray; m.opacity = xray ? 0.2 : 1; m.depthWrite = !xray; m.needsUpdate = true; });
+      requestRender();
     }
     function setView(view) {
       const front = view === 'front', d = { iso: V(-0.55, 0.42, 1), side: V(0, 0.02, 1), front: V(-1, 0.02, 0.02) }[view].normalize();
@@ -380,6 +386,7 @@ _TEMPLATE = """<!DOCTYPE html>
       move('shell', 0, 2.1 * e); move('frame', 0, 2.1 * e);
       flows.forEach(f => { f.obj.visible = flowOn && !v && !endView; });
       dimGroup.visible = $('btn_dims').getAttribute('aria-pressed') === 'true' && !v && !endView;
+      requestRender();
     }
 
     function toggleFlow() { flowOn = !flowOn; $('btn_flow').setAttribute('aria-pressed', flowOn); onExplodeChange(); }
@@ -401,7 +408,7 @@ _TEMPLATE = """<!DOCTYPE html>
       dimGroup = new THREE.Group(); scene.add(dimGroup);
       if (isBank) buildBank(); else buildShell();
 
-      const resize = () => { const w = $('view').clientWidth, h = $('view').clientHeight; if (!w || !h) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); };
+      const resize = () => { const w = $('view').clientWidth, h = $('view').clientHeight; if (!w || !h) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); requestRender(); };
       resize(); setView('iso'); setCutawayMode('cutaway');
       new ResizeObserver(resize).observe($('view'));
 
@@ -424,18 +431,36 @@ _TEMPLATE = """<!DOCTYPE html>
         const hit = ray.intersectObjects(Object.values(groups).filter(g => g.visible), true).find(h => !(mode === 'cutaway' && cutMats.includes(h.object.material) && h.point.z > 0));
         if (hit) showPart(hit.object.parent.userData.part);
       });
-      requestAnimationFrame(animate);
+      controls.addEventListener('change', requestRender);
+      canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); stopLoop(); }, false);
+      canvas.addEventListener('webglcontextrestored', () => requestRender(), false);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) stopLoop(); else requestRender(); });
+      window.addEventListener('pagehide', () => { stopLoop(); if (renderer) { renderer.dispose(); renderer = null; } });
+      requestRender();
+    }
+
+    function stopLoop() {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    }
+    function requestRender() {
+      if (document.hidden || !renderer) return;
+      if (!rafId) rafId = requestAnimationFrame(animate);
     }
 
     function animate(t) {
-      requestAnimationFrame(animate);
+      rafId = null;
+      if (document.hidden || !renderer) return;
+      let hasFlow = false;
       flows.forEach(f => {
         if (!f.obj.visible) return;
+        hasFlow = true;
         const pos = f.obj.geometry.attributes.position;
         for (let i = 0; i < f.count; i++) { const p = f.pts[Math.floor(((t * 0.00005 + f.phase + i / f.count) % 1) * (f.pts.length - 1))]; pos.setXYZ(i, p.x, p.y, p.z); }
         pos.needsUpdate = true;
       });
-      controls.update(); renderer.render(scene, camera);
+      const moved = controls.update();
+      renderer.render(scene, camera);
+      if (hasFlow || moved) rafId = requestAnimationFrame(animate);
     }
     window.onload = init;
   </script>

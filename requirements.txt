@@ -13,3 +13,4 @@ streamlit==1.56.0
 thermo==0.6.0
 pyinstaller>=6.12.0
 reportlab
+iapws>=1.5

@@ -93,25 +93,20 @@ def run_scenario_matrix():
     for n_b in [1, 2, 3, 4, 5]:
         for flue_t in [420.0, 460.0, 500.0, 540.0]:
             scenario_id += 1
-            boilers_cfg = []
-            for i in range(n_b):
-                boilers_cfg.append(
-                    {
-                        "m_flue": 16.0 + i * 2.0,
-                        "T_flue_in": flue_t,
-                        "UA": 32.0,
-                        "split": 1.0 / n_b,
-                    }
-                )
+            params: dict = {
+                "n_boilers": n_b,
+                "condenser_type": "water" if n_b % 2 == 0 else "air",
+            }
+            for i in range(1, n_b + 1):
+                params[f"m_flue_{i}"] = 16.0 + (i - 1) * 2.0
+                params[f"T_flue_in_{i}"] = flue_t
+                params[f"UA_boiler_{i}_kW_K"] = 32.0
+                params[f"split_oil_{i}"] = 1.0 / n_b
             scenarios.append(
                 {
                     "id": scenario_id,
                     "category": f"{n_b}-Boiler Train",
-                    "params": {
-                        "n_boilers": n_b,
-                        "boilers": boilers_cfg,
-                        "condenser_type": "water" if n_b % 2 == 0 else "air",
-                    },
+                    "params": params,
                 }
             )
 
@@ -138,6 +133,7 @@ def run_scenario_matrix():
 
     results = []
     first_law_violations = 0
+    second_law_violations = 0
     m_flue_sensitivity_failures = 0
     hydraulic_failures = 0
 
@@ -164,6 +160,16 @@ def run_scenario_matrix():
             first_law_violations += 1
             print(
                 f"❌ FIRST LAW VIOLATION in #{s_id}: Q_boiler={q_boiler:.2f} kW, Q_ORC={q_orc:.2f} kW, Bypass={bypass:.2f}"
+            )
+
+        # 1b. Second Law & Full-Bypass Guard
+        eta_carnot_pct = float(res["orc"]["eta_carnot"]) * 100.0
+        cycle_eff_pct = float(res["orc"].get("cycle_eff_pct", 0.0))
+        full_bypass_bad = bypass >= 0.999 and q_orc > 1e-3
+        if cycle_eff_pct > eta_carnot_pct + 0.1 or full_bypass_bad:
+            second_law_violations += 1
+            print(
+                f"❌ SECOND LAW / BYPASS VIOLATION in #{s_id}: eff={cycle_eff_pct:.2f}% > carnot={eta_carnot_pct:.2f}%, Q_ORC={q_orc:.3f}"
             )
 
         # 2. Check m_flue monotonic increase
@@ -218,7 +224,10 @@ def run_scenario_matrix():
     print("=" * 80)
     print(f"Total Scenarios Evaluated       : {len(results)}")
     print(
-        f"First Law Violations (Q_b < Q_orc): {first_law_violations} (0 REQUIRED -> {'✅ PASS' if first_law_violations == 0 else '❌ FAIL'})"
+        f"First Law Violations (Q_orc != Q_b): {first_law_violations} (0 REQUIRED -> {'✅ PASS' if first_law_violations == 0 else '❌ FAIL'})"
+    )
+    print(
+        f"Second Law / Bypass Violations   : {second_law_violations} (0 REQUIRED -> {'✅ PASS' if second_law_violations == 0 else '❌ FAIL'})"
     )
     print(
         f"Flue Gas Sensitivity Anomalies   : {m_flue_sensitivity_failures} (0 REQUIRED -> {'✅ PASS' if m_flue_sensitivity_failures == 0 else '❌ FAIL'})"
@@ -249,7 +258,12 @@ def run_scenario_matrix():
             f"Case {w_s['id']} vs {a_s['id']:<18} | {w_s['cond_w_parasitic_kW']:<18.2f} | {a_s['cond_w_parasitic_kW']:<18.2f} | {ratio:<20.2f}x"
         )
 
-    all_passed = first_law_violations == 0 and m_flue_sensitivity_failures == 0 and hydraulic_failures == 0
+    all_passed = (
+        first_law_violations == 0
+        and second_law_violations == 0
+        and m_flue_sensitivity_failures == 0
+        and hydraulic_failures == 0
+    )
     return all_passed
 
 

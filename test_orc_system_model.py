@@ -140,8 +140,8 @@ class TestOrcSystemModel(unittest.TestCase):
         self.assertGreater(cond["subcooling_K"], 5.0)
         self.assertGreater(cond["m_cw_kg_s"], 10.0)
 
-        # First Law Thermal Balance on Cycle Fluid: Q_orc + W_pump_fluid == Q_cond + W_turb_mech
-        w_pump_fluid_kw = res["orc"]["W_feed_pump_kW"] * 0.70
+        # First Law Thermal Balance on Cycle Fluid: Q_orc + W_pump_shaft == Q_cond + W_turb_mech
+        w_pump_fluid_kw = res["feed_pump"]["W_shaft_kW"]
         self.assertAlmostEqual(
             res["orc"]["Q_total_kW"] + w_pump_fluid_kw - res["orc"]["W_turb_mech_kW"], cond["Q_kW"], delta=0.5
         )

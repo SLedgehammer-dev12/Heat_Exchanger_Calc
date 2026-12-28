@@ -52,17 +52,29 @@ class TestHypothesisNTUSolver(unittest.TestCase):
                 self.assertFalse(np.isinf(v), f"{k} is Inf")
 
     @given(
-        T_hot_in=st.floats(min_value=30.0, max_value=500.0, allow_nan=False, allow_infinity=False),
-        T_cold_in=st.floats(min_value=0.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+        T_hot_in=st.floats(min_value=80.0, max_value=500.0, allow_nan=False, allow_infinity=False),
+        T_cold_in=st.floats(min_value=0.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+        C_h=st.floats(min_value=200.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
+        C_c=st.floats(min_value=200.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
+        p_frac=st.floats(min_value=0.05, max_value=0.85, allow_nan=False, allow_infinity=False),
+        n_shells=st.integers(min_value=1, max_value=4),
+        hot_is_tube=st.booleans(),
     )
-    def test_f_factor_bounds(self, T_hot_in, T_cold_in):
-        assume(T_hot_in > T_cold_in)
+    def test_f_factor_bounds(self, T_hot_in, T_cold_in, C_h, C_c, p_frac, n_shells, hot_is_tube):
+        assume(T_hot_in > T_cold_in + 1.0)
         from correlations import _bowman_lmtd_factor
 
-        T_hot_out = T_cold_in + (T_hot_in - T_cold_in) * 0.5
-        T_cold_out = T_hot_in - (T_hot_in - T_cold_in) * 0.5
-        F = _bowman_lmtd_factor(T_hot_in, T_cold_in, T_hot_out, T_cold_out, 1000, 1000)
-        self.assertGreaterEqual(F, 0.01)
+        dT = T_hot_in - T_cold_in
+        if hot_is_tube:
+            T_hot_out = T_hot_in - p_frac * dT
+            T_cold_out = T_cold_in + (C_h * (T_hot_in - T_hot_out)) / C_c
+        else:
+            T_cold_out = T_cold_in + p_frac * dT
+            T_hot_out = T_hot_in - (C_c * (T_cold_out - T_cold_in)) / C_h
+        F = _bowman_lmtd_factor(
+            T_hot_in, T_cold_in, T_hot_out, T_cold_out, C_h, C_c, N_shell_passes=n_shells, hot_is_tube=hot_is_tube
+        )
+        self.assertGreaterEqual(F, 0.0)
         self.assertLessEqual(F, 1.0)
 
     @given(
@@ -76,14 +88,15 @@ class TestHypothesisNTUSolver(unittest.TestCase):
         hot = Fluid("hot", cp=1000, density=1, mu=1e-5, k_cond=0.03)
         cold = Fluid("cold", cp=1000, density=1, mu=1e-5, k_cond=0.03)
         hx = FinTubeHeatExchanger(hot, cold, U=500, A=10, flow_type="counter", exchanger_type=HX_DOUBLE)
-        try:
-            ntu = hx.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in)
-            lmtd = hx.solve_lmtd(m_hot, m_cold, T_hot_in, T_cold_in, source="ht")
-        except (ValueError, ZeroDivisionError):
-            return
+        ntu = hx.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in)
+        lmtd = hx.solve_lmtd(m_hot, m_cold, T_hot_in, T_cold_in, source="ht")
         if ntu.get("status") == "ok" and lmtd.get("status") == "ok":
             diff_ratio = abs(ntu["Q [W]"] - lmtd["Q [W]"]) / max(1.0, ntu["Q [W]"])
-            self.assertLess(diff_ratio, 0.15)
+            self.assertLess(diff_ratio, 0.01)
+            # Monotonicity: larger area never reduces heat duty
+            hx_big = FinTubeHeatExchanger(hot, cold, U=500, A=20, flow_type="counter", exchanger_type=HX_DOUBLE)
+            ntu_big = hx_big.solve_ntu(m_hot, m_cold, T_hot_in, T_cold_in)
+            self.assertGreaterEqual(ntu_big["Q [W]"] + 1e-6, ntu["Q [W]"])
 
 
 class TestHypothesisFluid(unittest.TestCase):
@@ -118,18 +131,13 @@ class TestHypothesisFluid(unittest.TestCase):
         self.assertGreater(f.density, 0)
 
     @given(
-        name=st.text(min_size=1, max_size=10),
-        cp=POSITIVE,
-        density=POSITIVE,
-        mu=st.floats(min_value=0, max_value=1, allow_nan=False, allow_infinity=False),
-        k_cond=st.floats(min_value=0, max_value=1, allow_nan=False, allow_infinity=False),
+        bad_val=st.floats(min_value=-1.0, max_value=0.0, allow_nan=False, allow_infinity=False),
     )
-    def test_fluid_allows_zero_mu_k(self, name, cp, density, mu, k_cond):
-        try:
-            f = Fluid(name, cp=cp, density=density, mu=mu, k_cond=k_cond, is_coolprop=False)
-            self.assertIsNotNone(f)
-        except (ValueError, ZeroDivisionError):
-            pass
+    def test_fluid_rejects_non_positive_mu_k(self, bad_val):
+        with self.assertRaises(ValueError):
+            Fluid("bad_mu", cp=1000.0, density=1.0, mu=bad_val, k_cond=0.03, is_coolprop=False)
+        with self.assertRaises(ValueError):
+            Fluid("bad_k", cp=1000.0, density=1.0, mu=1e-5, k_cond=bad_val, is_coolprop=False)
 
 
 if __name__ == "__main__":

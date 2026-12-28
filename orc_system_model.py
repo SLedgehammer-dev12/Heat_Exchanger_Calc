@@ -15,29 +15,36 @@ import math
 from typing import Any
 
 from exceptions import InvalidInputError
+from fluids_db import get_fluid_data, materialize_fluid_data
 
 CONDENSER_MIN_APPROACH_K = 3.0
 THERMINOL66_MAX_BULK_C = 345.0  # Eastman üst sınırı, yığın sıcaklığı
+_T66_DATA = get_fluid_data("Therminol 66")
 
 
 def therminol66_cp(temp_c: float) -> float:
-    """Specific heat of Therminol 66 [J/kg.K] as function of T [°C]."""
-    # Valid from 0 °C to 350 °C
+    """Specific heat of Therminol 66 [J/kg.K] as function of T [°C] (Eastman table)."""
     t = max(0.0, min(360.0, temp_c))
-    return 1450.0 + 3.12 * t
+    return float(materialize_fluid_data(_T66_DATA, t)["cp"])
 
 
 def therminol66_density(temp_c: float) -> float:
-    """Density of Therminol 66 [kg/m³] as function of T [°C]."""
+    """Density of Therminol 66 [kg/m³] as function of T [°C] (Eastman table)."""
     t = max(0.0, min(360.0, temp_c))
-    return max(750.0, 1025.0 - 0.72 * t)
+    return float(materialize_fluid_data(_T66_DATA, t)["density"])
+
+
+def therminol66_viscosity(temp_c: float) -> float:
+    """Dynamic viscosity of Therminol 66 [Pa·s] as function of T [°C] (Eastman table)."""
+    t = max(0.0, min(360.0, temp_c))
+    return float(materialize_fluid_data(_T66_DATA, t)["mu"])
 
 
 def therminol66_vapor_pressure(temp_c: float) -> float:
-    """Vapor pressure of Therminol 66 [Pa] as function of T [°C] (Eastman correlation)."""
-    t_k = max(273.15, temp_c + 273.15)
-    # log10(P_bar) = 4.258 - 2630.0 / T_K
-    log10_p_bar = 4.258 - (2630.0 / t_k)
+    """Vapor pressure of Therminol 66 [Pa] as function of T [°C] (Eastman-fitted Antoine)."""
+    t = max(0.0, min(360.0, temp_c))
+    # Eastman datasheet fit: ~0.017 bar @ 200 °C, ~0.305 bar @ 300 °C, ~1.01 bar @ 359 °C
+    log10_p_bar = 4.190 - (2235.0 / (t + 175.0))
     p_bar = 10.0 ** max(-6.0, min(1.0, log10_p_bar))
     return max(10.0, p_bar * 1e5)
 
@@ -152,7 +159,7 @@ def cyclopentane_properties(
         # Isentropic turbine expansion to condenser pressure (Cyclopentane is a dry fluid,
         # expanding into superheated vapor region without droplets)
         h_turb_is = float(CP.PropsSI("H", "P", p_cond_pa, "S", s_sup, "Cyclopentane"))
-        dh_is = max(10000.0, h_sup - h_turb_is)
+        dh_is = max(0.0, h_sup - h_turb_is)
         cp_v = (
             max(1400.0, (h_sup - h_v) / (t_sup - t_sat))
             if t_sup > t_sat + 0.5
@@ -184,7 +191,7 @@ def cyclopentane_properties(
         h_sup = h_v + cp_v * max(0.0, t_sup - t_sat)
         pr = max(1.1, p_evap / p_cond)
         gamma = 1.08
-        dh_is = max(10000.0, cp_v * (t_sup + 273.15) * (1.0 - (1.0 / pr) ** ((gamma - 1.0) / gamma)))
+        dh_is = max(0.0, cp_v * (t_sup + 273.15) * (1.0 - (1.0 / pr) ** ((gamma - 1.0) / gamma)))
         return {
             "T_sat_C": t_sat,
             "h_l": h_l,
@@ -334,7 +341,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     q_pipe_loss = 0.0
 
     def _calc_hx(c_hot: float, c_cold: float, ua: float, t_h_in: float, t_c_in: float) -> tuple[float, float, float]:
-        if c_hot <= 1e-4 or c_cold <= 1e-4 or ua <= 1e-4 or t_h_in <= t_c_in:
+        if c_hot <= 1e-4 or c_cold <= 1e-4 or ua <= 1e-4 or abs(t_h_in - t_c_in) < 1e-9:
             return 0.0, t_h_in, t_c_in
         c_min = min(c_hot, c_cold)
         c_max = max(c_hot, c_cold)
@@ -413,8 +420,14 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "delta_t_pinch": delta_t_pinch,
         }
 
-    for _ in range(200):
-        cp_oil_avg = therminol66_cp((t_oil_supply + t_oil_ret_mixed) / 2.0)
+    def _oil_cp_mean(t1: float, t2: float) -> float:
+        tm = 0.5 * (t1 + t2)
+        return (therminol66_cp(t1) + 4.0 * therminol66_cp(tm) + therminol66_cp(t2)) / 6.0
+
+    relax = 0.5
+    last_drift = 0.0
+    for _ in range(400):
+        cp_oil_avg = _oil_cp_mean(t_oil_supply, t_oil_ret_mixed)
 
         # 1. Multi-WHRU Boiler Train (1 to 5 units in parallel)
         q_boiler = 0.0
@@ -458,7 +471,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
 
             # Calculate actual Superheater oil inlet temperature (accounting for pipe distance heat loss or manual override)
             if t_oil_sh_in_manual is not None:
-                t_oil_sh_in = float(t_oil_sh_in_manual)
+                t_oil_sh_in = min(new_t_oil_supply, float(t_oil_sh_in_manual))
                 delta_t_loss = max(0.0, new_t_oil_supply - t_oil_sh_in)
             else:
                 delta_t_loss = max(0.0, delta_t_pipe_loss_param)
@@ -488,8 +501,13 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             delta_t_pinch = orc_hx["delta_t_pinch"]
             q_orc_total = q_sh + q_evap + q_pre
 
-            # 7. Mixer: Combine bypass oil (at T_oil_supply) with active return oil (at T_oil_ph_out)
+            # 7. Mixer: enthalpy-consistent combination of bypass oil (T_oil_supply) and active return oil (T_oil_ph_out)
+            h_mix = bypass * (new_t_oil_supply - t_oil_ph_out) * _oil_cp_mean(new_t_oil_supply, t_oil_ph_out)
             new_t_oil_ret_mixed = (1.0 - bypass) * t_oil_ph_out + bypass * new_t_oil_supply
+            for _mix in range(4):
+                cp_m = _oil_cp_mean(new_t_oil_ret_mixed, t_oil_ph_out)
+                if cp_m > 0:
+                    new_t_oil_ret_mixed = t_oil_ph_out + h_mix / cp_m
 
         diff = max(abs(new_t_oil_supply - t_oil_supply), abs(new_t_oil_ret_mixed - t_oil_ret_mixed))
         if diff < 0.005:
@@ -497,8 +515,11 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             t_oil_ret_mixed = new_t_oil_ret_mixed
             converged = True
             break
-        t_oil_supply = 0.5 * t_oil_supply + 0.5 * new_t_oil_supply
-        t_oil_ret_mixed = 0.5 * t_oil_ret_mixed + 0.5 * new_t_oil_ret_mixed
+        drift = new_t_oil_ret_mixed - t_oil_ret_mixed
+        relax = max(0.05, relax * 0.5) if drift * last_drift < 0 else min(0.85, relax * 1.1)
+        last_drift = drift
+        t_oil_supply += relax * (new_t_oil_supply - t_oil_supply)
+        t_oil_ret_mixed += relax * (new_t_oil_ret_mixed - t_oil_ret_mixed)
     else:
         converged = False
 
@@ -511,6 +532,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         q_sh *= scale_orc
         q_evap *= scale_orc
         q_pre *= scale_orc
+        m_vap *= scale_orc
         q_orc_total = q_sh + q_evap + q_pre
         # Recompute oil stream temperatures consistent with scaled heat duties (Energy Conservation)
         if m_oil_active > 0:
@@ -519,9 +541,14 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             t_oil_evap_out = t_oil_sh_out - (q_evap / max(1e-4, c_oil_act))
             t_oil_ph_out = t_oil_evap_out - (q_pre / max(1e-4, c_oil_act))
             t_oil_ret_mixed = (1.0 - bypass) * t_oil_ph_out + bypass * t_oil_supply
+            delta_t_pinch = t_oil_evap_out - t_sat
+        t_cp_sup = t_sat + (q_sh / max(1e-4, m_vap * cp_cp_vap)) if (m_vap > 1e-6 and cp_cp_vap > 0) else t_sat
 
-    # Hydraulic and Electrical Calculations
+    # Hydraulic and Electrical Calculations (suction density for pump volumetric flow)
     rho_oil = therminol66_density((t_oil_supply + t_oil_ret_mixed) / 2.0)
+    rho_oil_cold = therminol66_density(t_oil_ret_mixed)
+    mu_oil_cold = therminol66_viscosity(t_oil_ret_mixed)
+    eta_motor = max(0.5, min(1.0, float(p.get("eta_motor", 0.92))))
 
     # Parallel Boiler Branch Hydraulic Friction & Balancing
     dp_branches = []
@@ -532,21 +559,30 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     dp_parallel = max(dp_branches) if dp_branches else 0.0
     dp_balance_diff = (max(dp_branches) - min(dp_branches)) if len(dp_branches) > 1 else 0.0
 
-    # Pipe friction using Darcy-Weisbach if pipe parameters provided
+    # Pipe friction using Darcy-Weisbach: common lines (55%) + parallel active/bypass branch (45%)
     pipe_di_mm = float(p.get("pipe_di_mm", 154.0))
     pipe_length_m = float(p.get("pipe_length_m", 80.0))
-    t_ret_c = max(50.0, min(350.0, t_oil_ret_mixed))
-    mu_oil = 0.002 * ((200.0 / (t_ret_c + 10.0)) ** 1.5)
-    m_oil_loop = m_oil * (1.0 - 0.3 * bypass)
-    pipe_res = calc_pipe_darcy(pipe_di_mm, pipe_length_m, m_oil_loop, rho_oil, mu_oil)
-    dp_pipe_bar = pipe_res["dp_bar"]
-
-    # Total oil loop pressure drop (piping Darcy loss, parallel boiler branches and heat exchangers base loss)
-    dp_oil_bar = 0.45 + dp_pipe_bar + dp_parallel
+    mu_oil = therminol66_viscosity((t_oil_supply + t_oil_ret_mixed) / 2.0)
+    common_len = 0.55 * pipe_length_m
+    branch_len = 0.45 * pipe_length_m
+    pipe_common = calc_pipe_darcy(pipe_di_mm, common_len, m_oil, rho_oil_cold, mu_oil_cold)
+    pipe_active = calc_pipe_darcy(pipe_di_mm, branch_len, m_oil_active, rho_oil, mu_oil)
+    pipe_bypass = (
+        calc_pipe_darcy(102.3, max(10.0, 0.33 * branch_len), m_oil_bypass, rho_oil, mu_oil)
+        if bypass > 0.01
+        else {"dp_bar": 0.0}
+    )
+    dp_hx_bar = 0.45 * ((m_oil_active / 32.0) ** 1.85) if m_oil_active > 0 else 0.0
+    dp_branch_bar = max(
+        pipe_active["dp_bar"] + dp_hx_bar,
+        pipe_bypass["dp_bar"] if bypass > 0.01 else 0.0,
+    )
+    dp_pipe_bar = pipe_common["dp_bar"] + max(pipe_active["dp_bar"], pipe_bypass["dp_bar"] if bypass > 0.01 else 0.0)
+    dp_oil_bar = pipe_common["dp_bar"] + dp_branch_bar + dp_parallel
     dp_oil_pa = dp_oil_bar * 1e5
-    vol_flow_m3_s = m_oil / rho_oil
-    w_pump_w = (vol_flow_m3_s * dp_oil_pa) / eta_pump
-    w_pump_kw = w_pump_w / 1000.0
+    vol_flow_m3_s = m_oil / rho_oil_cold
+    w_pump_shaft_kw = (vol_flow_m3_s * dp_oil_pa) / eta_pump / 1000.0
+    w_pump_kw = w_pump_shaft_kw / eta_motor
 
     # ORC Real Helmholtz Turbine Expansion & Power
     raw_p_cond = float(p.get("P_cond_bar", 1.5))
@@ -575,22 +611,26 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     t_c_sat_k = cyclopentane_tsat(p_cond_bar) + 273.15
     t_h_sup_k = t_cp_sup + 273.15
     eta_carnot = max(0.0, 1.0 - (t_c_sat_k / t_h_sup_k)) if t_h_sup_k > 0 else 0.0
-    w_turb_carnot_max = (q_orc_total / 1000.0) * min(0.28, eta_carnot * 0.85)
+    w_turb_carnot_max = (q_orc_total / 1000.0) * (eta_carnot * 0.85)
     w_turb_kw = min(w_turb_kw, w_turb_carnot_max)
     # Keep the shaft work consistent with the (possibly Carnot-capped) electrical output for the 1st-law balance.
     if turb_eta_gen > 0:
         w_turb_mech_kw = min(w_turb_mech_kw, w_turb_kw / turb_eta_gen)
 
-    # Cyclopentane liquid feed pump consumption
-    dp_cp_pa = max(0.0, (p_evap - p_cond_bar) * 1e5)
-    w_cp_pump_kw = ((m_cp_actual * dp_cp_pa) / (rho_l_cond * 0.70) / 1000.0) if q_orc_total > 10.0 else 0.0
+    # Cyclopentane liquid feed pump consumption (includes ORC HX/piping ΔP allowance and motor efficiency)
+    dp_orc_hx_bar = max(0.0, float(p.get("dp_orc_hx_bar", 0.5))) if q_orc_total > 10.0 else 0.0
+    dp_cp_bar = max(0.0, (p_evap - p_cond_bar) + dp_orc_hx_bar) if q_orc_total > 10.0 else 0.0
+    dp_cp_pa = dp_cp_bar * 1e5
+    eta_fp = max(0.2, min(0.95, float(p.get("eta_feed_pump", 0.70))))
+    w_cp_pump_shaft_kw = ((m_cp_actual * dp_cp_pa) / (rho_l_cond * eta_fp) / 1000.0) if q_orc_total > 10.0 else 0.0
+    w_cp_pump_kw = w_cp_pump_shaft_kw / eta_motor
 
     # Condenser Selection: Air-Cooled Condenser (ACC) vs Water-Cooled Condenser
     condenser_type = str(p.get("condenser_type", "water")).lower().strip()
     is_acc = condenser_type in ("air", "acc", "air_cooled", "hava", "hava_sogutmali")
 
-    # 1st law on the cycle fluid: Q_in + W_pump(fluid) = Q_cond + W_turbine(shaft); pump fluid work = electrical * eta(0.70).
-    q_cond_kw = max(0.0, (q_orc_total / 1000.0) + w_cp_pump_kw * 0.70 - w_turb_mech_kw)
+    # 1st law on the cycle fluid: Q_in + W_pump(shaft) = Q_cond + W_turbine(shaft); motor loss goes to ambient air.
+    q_cond_kw = max(0.0, (q_orc_total / 1000.0) + w_cp_pump_shaft_kw - w_turb_mech_kw)
     t_cond_sat_c = cyclopentane_tsat(p_cond_bar)
     subcooling_k = max(0.0, t_cond_sat_c - t_cp_in)
 
@@ -607,16 +647,19 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     if is_acc:
         condenser_type = "air"
         t_air_in = t_coolant_in
-        dt_air = max(1.0, min(dt_coolant_max, max(6.0, min(22.0, (t_cond_sat_c - t_air_in) * 0.60))))
+        dt_air = max(1.0, min(dt_coolant_max, max(8.0, min(18.0, (t_cond_sat_c - t_air_in) * 0.50))))
         t_air_out = t_air_in + dt_air
         cp_air = 1006.0
         rho_air = 1.15
         m_air_kg_s = (q_cond_kw * 1000.0) / (cp_air * dt_air) if q_cond_kw > 0 else 0.0
         v_air_m3_s = m_air_kg_s / rho_air
-        dp_fan_pa = float(p.get("dp_acc_fan_pa", 125.0))
-        eta_fan = float(p.get("eta_acc_fan", 0.65))
-        w_fan_kw = (v_air_m3_s * dp_fan_pa / eta_fan) / 1000.0 if q_cond_kw > 0 else 0.0
+        dp_fan_pa = float(p.get("dp_acc_fan_pa", 160.0))
+        eta_fan = max(0.1, min(1.0, float(p.get("eta_acc_fan", 0.65))))
+        eta_drive = max(0.5, min(1.0, float(p.get("eta_acc_drive", 0.95))))
+        w_fan_shaft_kw = (v_air_m3_s * dp_fan_pa / (eta_fan * eta_drive)) / 1000.0 if q_cond_kw > 0 else 0.0
+        w_fan_kw = w_fan_shaft_kw / eta_motor if q_cond_kw > 0 else 0.0
         w_cond_parasitic_kw = w_fan_kw
+        w_cond_shaft_kw = w_fan_shaft_kw
         fan_count = max(2, int(math.ceil(q_cond_kw / 550.0))) if q_cond_kw > 0 else 2
         m_cw_kg_s = 0.0
         w_cw_pump_kw = 0.0
@@ -628,8 +671,10 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         dt_cw = max(1.0, min(dt_coolant_max, float(p.get("dT_cw", 8.0))))
         t_cw_out = t_cw_in + dt_cw
         m_cw_kg_s = (q_cond_kw * 1000.0) / (4184.0 * dt_cw) if q_cond_kw > 0 else 0.0
-        w_cw_pump_kw = ((m_cw_kg_s / 1000.0) * 1.8e5 / 0.75) / 1000.0 if q_cond_kw > 0 else 0.0
+        w_cw_shaft_kw = ((m_cw_kg_s / 1000.0) * 1.8e5 / 0.75) / 1000.0 if q_cond_kw > 0 else 0.0
+        w_cw_pump_kw = w_cw_shaft_kw / eta_motor if q_cond_kw > 0 else 0.0
         w_cond_parasitic_kw = w_cw_pump_kw
+        w_cond_shaft_kw = w_cw_shaft_kw
         w_fan_kw = 0.0
         fan_count = 0
         t_air_in = 30.0
@@ -637,29 +682,37 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         m_air_kg_s = 0.0
         v_air_m3_s = 0.0
 
-    # Thermal Oil Circulation Pump NPSH
+    # Thermal Oil Circulation Pump NPSH (Darcy suction-line friction head)
     p_tank_bar = float(p.get("P_oil_tank_bar", 2.0))
     p_sat_oil_pa = therminol66_vapor_pressure(t_oil_ret_mixed)
-    npsh_a_oil = max(0.0, ((p_tank_bar * 1e5 - p_sat_oil_pa) / (rho_oil * 9.81)) + 1.5 - 0.35)
+    dp_suction_oil_pa = calc_pipe_darcy(pipe_di_mm, 15.0, m_oil, rho_oil_cold, mu_oil_cold)["dp_bar"] * 1e5
+    h_f_oil_m = dp_suction_oil_pa / max(1.0, rho_oil_cold * 9.81)
+    npsh_a_oil = max(0.0, ((p_tank_bar * 1e5 - p_sat_oil_pa) / (rho_oil_cold * 9.81)) + 1.5 - h_f_oil_m)
     npsh_r_oil = 1.8 + 1.2 * ((m_oil / 32.0) ** 2)
     npsh_margin_oil = npsh_a_oil - npsh_r_oil
     oil_cavitation_warning = bool(npsh_margin_oil < 0.5)
 
-    # Cyclopentane Feed Pump NPSH (Condenser hotwell elevation 1.5 m)
+    # Cyclopentane Feed Pump NPSH (Condenser hotwell elevation + Darcy suction friction)
+    z_hw_m = float(p.get("z_hw", 1.5))
+    dp_suction_cp_pa = calc_pipe_darcy(102.3, 5.0, m_cp_actual, rho_l_cond, 0.00035)["dp_bar"] * 1e5
+    h_f_cp_m = dp_suction_cp_pa / max(1.0, rho_l_cond * 9.81)
     p_sat_cp_bar = max(0.2, min(5.0, 10 ** (6.88676 - 1121.1 / (t_cp_in + 230.56)) / 750.06168))
     p_suction_cp_pa = p_cond_bar * 1e5
     p_sat_cp_pa = p_sat_cp_bar * 1e5
-    npsh_a_cp = max(0.0, ((p_suction_cp_pa - p_sat_cp_pa) / (rho_l_cond * 9.81)) + 1.5 - 0.2)
-    npsh_r_cp = 1.6 + 1.0 * ((m_cp / 11.5) ** 2)
+    npsh_a_cp = max(0.0, ((p_suction_cp_pa - p_sat_cp_pa) / (rho_l_cond * 9.81)) + z_hw_m - h_f_cp_m)
+    npsh_a_cp_sat = max(0.0, z_hw_m - h_f_cp_m)
+    npsh_r_cp = 1.6 + 1.0 * ((m_cp_actual / 11.5) ** 2)
     npsh_margin_cp = npsh_a_cp - npsh_r_cp
     cp_cavitation_warning = bool(npsh_margin_cp < 0.5)
+    subcooling_npsh_dependent = bool(npsh_a_cp_sat < npsh_r_cp)
 
     # Net power may be negative: report it (and block) instead of hiding a parasitic-dominated plant at 0 kW.
     w_net_kw = w_turb_kw - w_pump_kw - w_cp_pump_kw - w_cond_parasitic_kw
     net_power_blocked = bool(w_net_kw <= 0.0 or condenser_infeasible)
     thermo_fallback = props_exp["engine"] != "CoolProp Helmholtz EOS"
-    eta_orc_thermal = (w_turb_kw / (q_orc_total / 1000.0)) if q_orc_total > 10.0 else 0.0
-    overall_eff_pct = (w_net_kw / (q_boiler / 1000.0) * 100.0) if q_boiler > 0 else 0.0
+    eta_orc_gross = (w_turb_kw / (q_orc_total / 1000.0)) if q_orc_total > 10_000.0 else 0.0
+    eta_orc_thermal = ((w_turb_kw - w_cp_pump_kw) / (q_orc_total / 1000.0)) if q_orc_total > 10_000.0 else 0.0
+    overall_eff_pct = (w_net_kw / (q_boiler / 1000.0) * 100.0) if q_boiler > 10_000.0 else 0.0
     pinch_warning = bool(delta_t_pinch < 5.0)
 
     boilers_res: list[dict[str, Any]] = []
@@ -792,6 +845,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "V_air_m3_s": round(v_air_m3_s, 1) if condenser_type == "air" else 0.0,
             "fan_count": fan_count,
             "W_parasitic_kW": round(w_cond_parasitic_kw, 2),
+            "W_shaft_kW": round(w_cond_shaft_kw, 2),
             "W_fan_kW": round(w_fan_kw, 2),
             "W_cw_pump_kW": round(w_cw_pump_kw, 2),
             "phase": "Yoğuşma (Kanatçıklı Boru ACC)"
@@ -800,6 +854,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         },
         "pump": {
             "W_el_kW": round(w_pump_kw, 2),
+            "W_shaft_kW": round(w_pump_shaft_kw, 2),
             "dp_bar": round(dp_oil_bar, 2),
             "dp_pipe_bar": round(dp_pipe_bar, 3),
             "m_oil_kg_s": round(m_oil, 2),
@@ -811,13 +866,16 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         },
         "feed_pump": {
             "W_el_kW": round(w_cp_pump_kw, 2),
-            "dp_bar": round(p_evap - p_cond_bar, 2),
-            "m_cp_kg_s": round(m_cp, 2),
+            "W_shaft_kW": round(w_cp_pump_shaft_kw, 2),
+            "dp_bar": round(dp_cp_bar, 2),
+            "m_cp_kg_s": round(m_cp_actual, 2),
             "T_fluid_C": round(t_cp_in, 1),
             "NPSH_a_m": round(npsh_a_cp, 2),
+            "NPSH_a_sat_m": round(npsh_a_cp_sat, 2),
             "NPSH_r_m": round(npsh_r_cp, 2),
             "NPSH_margin_m": round(npsh_margin_cp, 2),
             "cavitation_warning": cp_cavitation_warning,
+            "subcooling_npsh_dependent": subcooling_npsh_dependent,
         },
         "orc": {
             "P_evap_bar": round(p_evap, 1),
@@ -836,6 +894,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "W_feed_pump_kW": round(w_cp_pump_kw, 2),
             "W_net_kW": round(w_net_kw, 2),
             "cycle_eff_pct": round(eta_orc_thermal * 100.0, 2),
+            "cycle_eff_gross_pct": round(eta_orc_gross * 100.0, 2),
             "plant_eff_pct": round(overall_eff_pct, 2),
             "delta_T_pinch_C": round(delta_t_pinch, 1),
             "pinch_warning": pinch_warning,
@@ -846,6 +905,6 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "convergence_diff": round(diff, 4),
             "convergence_warning": None
             if converged
-            else f"Termal yağ kapalı döngü çözücüsü 30 iterasyonda tam yakınsamadı (kalan fark = {diff:.3f} K).",
+            else f"Termal yağ kapalı döngü çözücüsü 400 iterasyonda tam yakınsamadı (kalan fark = {diff:.3f} K).",
         },
     }

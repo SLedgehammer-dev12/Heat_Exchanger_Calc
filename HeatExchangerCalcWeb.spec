@@ -21,6 +21,7 @@ datas += collect_data_files('thermo')
 datas += collect_data_files('fluids')
 datas += collect_data_files('ht')
 datas += collect_data_files('iapws')
+datas += collect_data_files('matplotlib', includes=['mpl-data/fonts/ttf/DejaVuSans*.ttf'])
 datas += copy_metadata('streamlit')
 for pkg in ['reportlab', 'numpy', 'scipy', 'certifi', 'streamlit']:
     tmp_ret = collect_all(pkg)

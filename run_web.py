@@ -55,8 +55,6 @@ def main():
         "--server.headless=true",
         "--server.address=localhost",
         f"--server.port={port}",
-        "--server.enableCORS=false",
-        "--server.enableXsrfProtection=false",
         "--browser.gatherUsageStats=false",
     ]
     sys.exit(stcli.main())

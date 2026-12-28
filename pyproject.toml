@@ -101,12 +101,33 @@ python_files = ["test_*.py"]
 python_classes = ["*Tests"]
 python_functions = ["test_*"]
 addopts = ["-v", "--tb=short", "--strict-markers", "--cov", "--cov-report=term-missing", "--cov-report=html"]
+norecursedirs = [".git", ".hypothesis", ".pytest_cache", "__pycache__", "skills", ".agents", ".opencode", "hooks", "htmlcov", "build", "dist"]
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]
 
 [tool.coverage.run]
-source = ["heat_exchanger", "fluids_db", "reporting", "config", "exceptions", "units", "model_types", "plot_theme", "correlations", "helpers"]
+source = [
+    "heat_exchanger",
+    "fluids_db",
+    "reporting",
+    "config",
+    "exceptions",
+    "units",
+    "model_types",
+    "plot_theme",
+    "correlations",
+    "helpers",
+    "mechanical",
+    "orc_system_model",
+    "standards",
+    "engineering_utils",
+    "app_shared",
+    "tubesheet_component",
+    "updater",
+    "i18n",
+    "orc_live_link",
+]
 branch = true
 relative_files = true
 omit = ["test_*"]

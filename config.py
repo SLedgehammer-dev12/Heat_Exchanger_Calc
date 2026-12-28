@@ -107,6 +107,21 @@ TUBE_MATERIALS = {
     "Inconel 625": 9.8,
 }
 
+# (Young's modulus [Pa], density [kg/m³]) for TEMA FIV vibration checks
+TUBE_MATERIAL_MECHANICAL: dict[str, tuple[float, float]] = {
+    "Karbon Çelik": (200e9, 7850.0),
+    "Paslanmaz Çelik 316": (193e9, 8000.0),
+    "Paslanmaz Çelik 304": (193e9, 8000.0),
+    "Duplex Paslanmaz 2205": (200e9, 7805.0),
+    "Titanyum Gr. 2": (105e9, 4510.0),
+    "Bakır": (117e9, 8960.0),
+    "Alüminyum": (69e9, 2700.0),
+    "Admirallik Pirinci (C44300)": (110e9, 8530.0),
+    "Bakır-Nikel 90/10 (C70600)": (124e9, 8940.0),
+    "Bakır-Nikel 70/30 (C71500)": (152e9, 8940.0),
+    "Inconel 625": (205e9, 8440.0),
+}
+
 FIN_MATERIALS = {
     "Alüminyum (k=237)": 237.0,
     "Karbon Çelik (k=45)": 45.0,

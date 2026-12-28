@@ -55,8 +55,8 @@ def tube_layout(
     """
     r_shell = D_shell_mm / 2.0
     r_tube_o = D_o_mm / 2.0
-    # TEMA Outer Tube Limit (OTL) clearance: typically 10 to 15 mm from shell ID
-    r_otl = max(r_tube_o, r_shell - max(8.0, D_o_mm * 0.4))
+    # TEMA Outer Tube Limit (OTL) clearance matches heat_exchanger._bundle_diameter (12 mm + 0.005*D_s)
+    r_otl = max(r_tube_o, r_shell - (6.0 + 0.0025 * D_shell_mm))
 
     try:
         angle = int(float(str(layout_angle).replace("°", "").strip()))
@@ -68,7 +68,8 @@ def tube_layout(
     halves = 2 if passes % 2 == 0 else 1
     n_cols = passes // halves
     cuts = [c * r_otl for c in _equal_area_cuts(n_cols)]
-    half_lane = (D_o_mm + 6.0) / 2.0
+    clear_lane = max(22.2 if D_shell_mm > 610.0 else 19.0, 0.75 * D_o_mm)
+    half_lane = (D_o_mm + clear_lane) / 2.0
 
     # shortcut: grid is capped at 200 pitches per side, raise it if N_tubes may exceed ~100 000
     span = min(200, int(math.ceil((r_shell * 2.0) / pitch_mm)) + 3)
@@ -125,6 +126,7 @@ def tube_layout(
         "horizontal_lane": halves == 2,
         "vertical_lanes": cuts,
         "lane_width": half_lane * 2.0,
+        "clear_lane": clear_lane,
     }
 
 
@@ -173,7 +175,10 @@ def generate_tubesheet_svg(
 
     # u is 1/100 of the shell radius, so text and strokes look the same for every shell size
     u = r_shell / 100.0
-    half_w, top, height = 172 * u, -122 * u, 292 * u
+    per_row = min(4, passes)
+    legend_rows = max(1, math.ceil(passes / per_row))
+    extra_h = max(0, legend_rows - 2) * 9 * u
+    half_w, top, height = 172 * u, -122 * u, 292 * u + extra_h
     font = 'font-family="-apple-system, Segoe UI, sans-serif"'
 
     def text(x: float, y: float, size: float, body: str, fill: str = "#1e293b", extra: str = "") -> str:
@@ -192,7 +197,7 @@ def generate_tubesheet_svg(
     ]
 
     # Pass partition plates
-    plate_t = layout["lane_width"] * 0.4
+    plate_t = min(12.7, max(6.0, layout["clear_lane"] * 0.55))
     plate = 'fill="#94a3b8" stroke="#475569"'
     if layout["horizontal_lane"]:
         svg_parts.append(
@@ -206,13 +211,34 @@ def generate_tubesheet_svg(
             f'{plate} stroke-width="{0.4 * u:.2f}"/>'
         )
 
-    for x, y, pass_no in tubes:
-        fill_c, stroke_c = PASS_COLORS[(pass_no - 1) % len(PASS_COLORS)]
-        svg_parts.append(
-            f'<circle cx="{x:.2f}" cy="{y:.2f}" r="{(r_tube_o + r_tube_i) / 2:.2f}" fill="#ffffff" stroke="{fill_c}" '
-            f'stroke-width="{r_tube_o - r_tube_i:.2f}"/>'
-            f'<circle cx="{x:.2f}" cy="{y:.2f}" r="{r_tube_o:.2f}" fill="none" stroke="{stroke_c}" stroke-width="{0.4 * u:.2f}"/>'
+    # Batch tubes by pass into two <path> elements per pass (compact SVG for large bundles)
+    r_mid = (r_tube_o + r_tube_i) / 2.0
+    t_wall = max(0.2, r_tube_o - r_tube_i)
+    for p_no in range(1, passes + 1):
+        pass_tubes = [(x, y) for x, y, tp in tubes if tp == p_no]
+        if not pass_tubes:
+            continue
+        fill_c, stroke_c = PASS_COLORS[(p_no - 1) % len(PASS_COLORS)]
+        d_mid = " ".join(
+            f"M {x - r_mid:.2f} {y:.2f} a {r_mid:.2f} {r_mid:.2f} 0 1 0 {2 * r_mid:.2f} 0 a {r_mid:.2f} {r_mid:.2f} 0 1 0 {-2 * r_mid:.2f} 0"
+            for x, y in pass_tubes
         )
+        d_out = " ".join(
+            f"M {x - r_tube_o:.2f} {y:.2f} a {r_tube_o:.2f} {r_tube_o:.2f} 0 1 0 {2 * r_tube_o:.2f} 0 a {r_tube_o:.2f} {r_tube_o:.2f} 0 1 0 {-2 * r_tube_o:.2f} 0"
+            for x, y in pass_tubes
+        )
+        svg_parts.append(
+            f'<path d="{d_mid}" fill="#ffffff" stroke="{fill_c}" stroke-width="{t_wall:.2f}"/>'
+            f'<path d="{d_out}" fill="none" stroke="{stroke_c}" stroke-width="{0.4 * u:.2f}"/>'
+        )
+        # Subtle pass-number centroid marker for colorblind accessibility
+        if passes > 1:
+            cx_p = sum(x for x, _ in pass_tubes) / len(pass_tubes)
+            cy_p = sum(y for _, y in pass_tubes) / len(pass_tubes)
+            svg_parts.append(
+                f'<circle cx="{cx_p:.2f}" cy="{cy_p:.2f}" r="{5.5 * u:.2f}" fill="rgba(255,255,255,0.88)" stroke="{stroke_c}" stroke-width="{0.5 * u:.2f}"/>'
+                + text(cx_p, cy_p + 2.3 * u, 6.2, str(p_no), "#0f172a", f'{mid} font-weight="800"')
+            )
 
     # Baffle cut edges: baffles alternate, so both edges are shown
     if baffle_cut and 0.0 < baffle_cut < 0.5:
@@ -233,15 +259,15 @@ def generate_tubesheet_svg(
     )
     svg_parts.append(text(0, y_dim + 9 * u, 7.5, f"Gövde iç çapı {D_shell_mm:.1f} mm", "#334155", mid))
 
-    # Tubes per pass
+    # Tubes per pass (no 8-pass truncation; wraps cleanly up to 16 passes)
     counts = [sum(1 for t in tubes if t[2] == p) for p in range(1, passes + 1)]
-    per_row = min(4, passes)
-    for idx, count in enumerate(counts[:8]):
+    for idx, count in enumerate(counts):
         cx = (idx % per_row - (per_row - 1) / 2.0) * 76 * u
         cy = (131 + 9 * (idx // per_row)) * u
-        fill_c, stroke_c = PASS_COLORS[idx]
+        fill_c, stroke_c = PASS_COLORS[idx % len(PASS_COLORS)]
         svg_parts.append(
-            f'<circle cx="{cx - 27 * u:.2f}" cy="{cy - 2.4 * u:.2f}" r="{2.8 * u:.2f}" fill="{fill_c}" stroke="{stroke_c}" stroke-width="{0.5 * u:.2f}"/>'
+            f'<circle cx="{cx - 27 * u:.2f}" cy="{cy - 2.4 * u:.2f}" r="{3.2 * u:.2f}" fill="{fill_c}" stroke="{stroke_c}" stroke-width="{0.5 * u:.2f}"/>'
+            + text(cx - 27 * u, cy - 0.9 * u, 4.4, str(idx + 1), "#0f172a", f'{mid} font-weight="700"')
         )
         svg_parts.append(text(cx - 22 * u, cy, 7, f"{idx + 1}. geçiş: {count}", "#334155"))
 
@@ -251,16 +277,16 @@ def generate_tubesheet_svg(
         f"TEMA {layout['angle']}° Açılı Ayna — {n_drawn}/{target} Boru | P={pitch_mm:.1f} mm "
         f"(P/Do={p_ratio:.2f}{ratio_warn}) | {passes} Geçiş"
     )
-    svg_parts.append(text(0, 151 * u, 7.8, title, "#0f172a", f'{mid} font-weight="700"'))
+    svg_parts.append(text(0, 151 * u + extra_h, 7.8, title, "#0f172a", f'{mid} font-weight="700"'))
     if n_drawn < target:
         note, color = f"⚠️ {target} boru bu gövdeye sığmıyor: en fazla {layout['capacity']} boru yerleşiyor.", "#b91c1c"
     else:
         note, color = f"Bu yerleşimde gövdeye en fazla {layout['capacity']} boru sığar.", "#475569"
-    svg_parts.append(text(0, 159.5 * u, 7, note, color, f'{mid} font-weight="600"'))
+    svg_parts.append(text(0, 159.5 * u + extra_h, 7, note, color, f'{mid} font-weight="600"'))
     svg_parts.append(
         text(
             0,
-            166.5 * u,
+            166.5 * u + extra_h,
             4.6,
             "Geometrik yerleşimdir; ayna kalınlığı ASME Part UHX / TEMA RCB-7 ile doğrulanmalıdır.",
             "#64748b",
