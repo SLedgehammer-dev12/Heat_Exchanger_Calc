@@ -463,3 +463,92 @@ def test_no_fixed_unit_text_left_in_live_values():
     """Ekrana yazılan sayılar birim yardımcılarından geçmeli; elle yazılmış birim seçimi izlemez."""
     for source in (get_orc_schematic_html(), get_orc_3d_plant_js()):
         assert re.findall(r"(?:\}|toFixed\(\d\) \+ ') ?(?:°C|kg/s|bar)\b", source) == []
+
+
+def test_coolprop_saturation_tables_and_round_trip():
+    """Browser JS T_sat, h_fg and P_sat match CoolProp saturation curves for all 6 ORC fluids."""
+    fluids = [
+        ("Cyclopentane", (1.5, 6.0, 14.0, 24.0)),
+        ("n-Pentane", (1.5, 6.0, 14.0, 24.0)),
+        ("Isopentane", (1.5, 6.0, 14.0, 24.0)),
+        ("R245fa", (2.0, 6.0, 14.0, 24.0)),
+        ("R1233zd(E)", (2.0, 6.0, 14.0, 24.0)),
+        ("Toluene", (0.4, 2.0, 8.0, 18.0)),
+    ]
+    queries = [{"fluid": fl, "p": p} for fl, ps in fluids for p in ps]
+    out = run_page(
+        f"""
+        const QS = {json.dumps(queries)};
+        console.log(JSON.stringify(QS.map(q => {{
+          const t = orcFluidTsat(q.p, q.fluid);
+          const pBack = orcFluidPsat(t, q.fluid);
+          const hfg = orcFluidHfg(t, q.fluid);
+          return {{ ...q, t, pBack, hfg }};
+        }})));
+        """
+    )
+    for row in out:
+        p_pa = row["p"] * 1e5
+        t_cp = CP.PropsSI("T", "P", p_pa, "Q", 0, row["fluid"]) - 273.15
+        hfg_cp = CP.PropsSI("H", "P", p_pa, "Q", 1, row["fluid"]) - CP.PropsSI("H", "P", p_pa, "Q", 0, row["fluid"])
+        assert row["t"] == pytest.approx(t_cp, abs=0.25), row
+        assert row["hfg"] == pytest.approx(hfg_cp, rel=0.01), row
+        assert row["pBack"] == pytest.approx(row["p"], rel=1e-4), row
+
+    # Direct Psat(T_cp) vs CoolProp, CpLiq vs CoolProp, and out-of-range Antoine/Watson fallback
+    extra = run_page(
+        f"""
+        const tCp14 = {CP.PropsSI("T", "P", 14e5, "Q", 0, "Cyclopentane") - 273.15};
+        const pDirect = orcFluidPsat(tCp14, 'Cyclopentane');
+        const cpLiq = orcFluidCpLiq(tCp14, 55.0, 'Cyclopentane', 1900.0);
+        const tFallback = orcFluidTsat(0.02, 'Cyclopentane');
+        const hFallback = orcFluidHfg(230.0, 'Cyclopentane');
+        console.log(JSON.stringify({{ pDirect, cpLiq, tFallback, hFallback }}));
+        """
+    )
+    hl_14 = CP.PropsSI("H", "P", 14e5, "Q", 0, "Cyclopentane")
+    t_sat_14 = CP.PropsSI("T", "P", 14e5, "Q", 0, "Cyclopentane") - 273.15
+    hl_55 = CP.PropsSI("H", "T", 55.0 + 273.15, "Q", 0, "Cyclopentane")
+    cp_liq_cp = (hl_14 - hl_55) / (t_sat_14 - 55.0)
+    assert extra["pDirect"] == pytest.approx(14.0, rel=0.01)
+    assert extra["cpLiq"] == pytest.approx(cp_liq_cp, rel=0.015)
+    assert -25.0 < extra["tFallback"] < 20.0
+    assert extra["hFallback"] > 50000.0
+
+
+def test_f_evap_stays_fixed_off_design_and_hud_shows_oil_cascade():
+    out = run_page(
+        """
+        const hud = fake();
+        document.getElementById = id => id === 'insp_live_hud' ? hud : el;
+        applyInitData({});
+        const des = solveDesignPoint();
+        const rDes = solvePlant(state, des);
+        const sOff = { ...state, P_evap_bar: 22.0, m_oil: 48.0 };
+        const rOff = solvePlant(sOff, des);
+        state.selected_eq = 'superheater';
+        recalculate();
+        const shHud = hud.innerHTML;
+        state.selected_eq = 'preheater';
+        recalculate();
+        const phHud = hud.innerHTML;
+        state.bypass_ratio = 1.0;
+        recalculate();
+        const phHudFullBypass = hud.innerHTML;
+        const qOrcFormula = kpiInfoData.q_orc.formula;
+        console.log(JSON.stringify({
+          fDes: des.f_evap, fBase: rDes.f_evap, fOff: rOff.f_evap,
+          pinch: rDes.delta_t_pinch, shHud, phHud, phHudFullBypass, qOrcFormula
+        }));
+        """
+    )
+    assert 0.50 < out["fDes"] < 0.68
+    assert out["fBase"] == pytest.approx(out["fDes"], abs=1e-6)
+    assert out["fOff"] == pytest.approx(out["fDes"], abs=1e-6)
+    assert "ΔT=" in out["shHud"]
+    assert "Yağ Kademesi (SH→Evap→PH):" in out["phHud"]
+    assert "Evap:" in out["phHud"] and "Ön Is.:" in out["phHud"]
+    assert out["pinch"] > 50.0 and "Yüksek pinch" in out["phHud"]
+    assert "Yüksek pinch" not in out["phHudFullBypass"]
+    assert "W_yağ_pompa,mil" in out["qOrcFormula"]
+    assert "Q_hat_kaybı" in out["qOrcFormula"]

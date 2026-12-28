@@ -28,6 +28,29 @@ def _orc_turbine_tables() -> dict[str, dict]:
     except Exception:
         return {}
     pe_all = (0.8, 1.5, 2.5, 4.0, 6.0, 10.0, 14.0, 18.0, 24.0, 30.0, 36.0, 40.0)
+    sat_p_all = (
+        0.05,
+        0.08,
+        0.12,
+        0.2,
+        0.3,
+        0.5,
+        0.8,
+        1.2,
+        1.8,
+        2.6,
+        3.8,
+        5.5,
+        7.5,
+        10.0,
+        13.0,
+        16.5,
+        20.5,
+        25.0,
+        30.0,
+        36.0,
+        40.0,
+    )
     pc_grid = [0.2, 0.4, 0.8, 1.5, 2.5, 4.0, 6.0]
     dt_grid = [0.0, 40.0, 100.0, 180.0, 250.0]
     tables: dict[str, dict] = {}
@@ -35,6 +58,24 @@ def _orc_turbine_tables() -> dict[str, dict]:
         try:
             p_crit_bar = CP.PropsSI("Pcrit", fluid) / 1e5
             pe_grid = [p for p in pe_all if p < 0.96 * p_crit_bar]
+            sat_p: list[float] = []
+            sat_t: list[float] = []
+            sat_hfg: list[float] = []
+            sat_hl: list[float] = []
+            for ps in sat_p_all:
+                if ps >= 0.96 * p_crit_bar:
+                    continue
+                try:
+                    ps_pa = ps * 1e5
+                    ts_k = CP.PropsSI("T", "P", ps_pa, "Q", 0, fluid)
+                    hl_v = CP.PropsSI("H", "P", ps_pa, "Q", 0, fluid) / 1000.0
+                    hv_v = CP.PropsSI("H", "P", ps_pa, "Q", 1, fluid) / 1000.0
+                    sat_p.append(ps)
+                    sat_t.append(round(ts_k - 273.15, 3))
+                    sat_hl.append(round(hl_v, 3))
+                    sat_hfg.append(round(max(0.0, hv_v - hl_v), 3))
+                except Exception:
+                    continue
             data: list[list[list[float]]] = []
             cpv_data: list[list[float]] = []
             tsat_row: list[float] = []
@@ -75,7 +116,15 @@ def _orc_turbine_tables() -> dict[str, dict]:
                             pc_rows.append(pc_rows[-1] if pc_rows else 0.0)
                     pe_rows.append(pc_rows)
                 data.append(pe_rows)
-            tables[fluid] = {"pe": pe_grid, "pc": pc_grid, "dt": dt_grid, "dh": data, "cpv": cpv_data, "tsat": tsat_row}
+            tables[fluid] = {
+                "pe": pe_grid,
+                "pc": pc_grid,
+                "dt": dt_grid,
+                "dh": data,
+                "cpv": cpv_data,
+                "tsat": tsat_row,
+                "sat": {"p": sat_p, "t": sat_t, "hfg": sat_hfg, "hl": sat_hl},
+            }
         except Exception:
             continue
     return tables
@@ -916,7 +965,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         <button class="kpi-info-btn" onclick="showKpiInfo('q_orc')" title="Hesaplama formülü ve mühendislik detayı">ℹ️</button>
       </div>
       <div class="kpi-value" id="kpi_q_orc">3,950 kW</div>
-      <div class="kpi-sub" id="kpi_q_orc_sub">Süperheater + Evaporatör</div>
+      <div class="kpi-sub" id="kpi_q_orc_sub">Süperheater + Evaporatör + Ön Isıtıcı</div>
     </div>
     <div class="kpi-card" style="border-top: 3px solid #9333ea;">
       <div class="kpi-title kpi-title-wrap">
@@ -2001,9 +2050,28 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return ORC_FLUIDS[state.orc_fluid_sel] || ORC_FLUIDS['Cyclopentane'];
     }
 
-    // Antoine saturation temperature calculation for selectable ORC fluid
+    // Monotonic linear interpolation helper for CoolProp saturation tables
+    function _satInterp(xs, ys, x, logX = false) {
+      const n = xs.length;
+      if (n < 2 || x < xs[0] || x > xs[n - 1]) return null;
+      let i = 0;
+      while (i < n - 2 && xs[i + 1] < x) i++;
+      const x0 = logX ? Math.log(xs[i]) : xs[i];
+      const x1 = logX ? Math.log(xs[i + 1]) : xs[i + 1];
+      const xv = logX ? Math.log(x) : x;
+      const w = x1 > x0 ? (xv - x0) / (x1 - x0) : 0.0;
+      return ys[i] + w * (ys[i + 1] - ys[i]);
+    }
+
+    // Saturation temperature for selectable ORC fluid (CoolProp log-P table with Antoine fallback)
     function orcFluidTsat(p_bar, fluidKey) {
-      const f = ORC_FLUIDS[fluidKey || state.orc_fluid_sel] || ORC_FLUIDS['Cyclopentane'];
+      const key = fluidKey || state.orc_fluid_sel;
+      const sat = (typeof ORC_TURB_TABLES !== 'undefined' && ORC_TURB_TABLES[key]) ? ORC_TURB_TABLES[key].sat : null;
+      if (sat && sat.p && sat.p.length >= 2) {
+        const t = _satInterp(sat.p, sat.t, p_bar, true);
+        if (t !== null) return t;
+      }
+      const f = ORC_FLUIDS[key] || ORC_FLUIDS['Cyclopentane'];
       const p_mmhg = Math.max(0.05, Math.min(f.p_crit * 0.95, p_bar)) * 750.06168;
       const log_p = Math.log10(p_mmhg);
       const [A, B, C] = f.antoine;
@@ -2013,19 +2081,46 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       return Math.max(-20.0, Math.min(f.t_crit, t_calc));
     }
 
-    // Inverse of orcFluidTsat: pressure at which the fluid condenses at t_c
+    // Exact inverse of orcFluidTsat: pressure at which the fluid condenses at t_c
     function orcFluidPsat(t_c, fluidKey) {
-      const f = ORC_FLUIDS[fluidKey] || ORC_FLUIDS['Cyclopentane'];
+      const key = fluidKey || state.orc_fluid_sel;
+      const sat = (typeof ORC_TURB_TABLES !== 'undefined' && ORC_TURB_TABLES[key]) ? ORC_TURB_TABLES[key].sat : null;
+      if (sat && sat.t && sat.t.length >= 2 && t_c >= sat.t[0] && t_c <= sat.t[sat.t.length - 1]) {
+        if (!sat._lnp) sat._lnp = sat.p.map(Math.log);
+        const lnP = _satInterp(sat.t, sat._lnp, t_c, false);
+        if (lnP !== null) return Math.exp(lnP);
+      }
+      const f = ORC_FLUIDS[key] || ORC_FLUIDS['Cyclopentane'];
       const [A, B, C] = f.antoine;
       return Math.min(f.p_crit * 0.95, Math.pow(10, A - B / (t_c + C)) / 750.06168);
     }
 
-    // Watson correlation for latent heat of vaporization
+    // Latent heat of vaporization (CoolProp saturation table with Watson fallback)
     function orcFluidHfg(t_c, fluidKey) {
-      const f = ORC_FLUIDS[fluidKey || state.orc_fluid_sel] || ORC_FLUIDS['Cyclopentane'];
+      const key = fluidKey || state.orc_fluid_sel;
+      const sat = (typeof ORC_TURB_TABLES !== 'undefined' && ORC_TURB_TABLES[key]) ? ORC_TURB_TABLES[key].sat : null;
+      if (sat && sat.t && sat.t.length >= 2) {
+        const hfgKj = _satInterp(sat.t, sat.hfg, t_c, false);
+        if (hfgKj !== null) return hfgKj * 1000.0;
+      }
+      const f = ORC_FLUIDS[key] || ORC_FLUIDS['Cyclopentane'];
       const t = Math.max(-20.0, Math.min(f.t_crit - 1.0, t_c));
       const tr = Math.max(0.01, (f.t_crit - t) / (f.t_crit - f.t_boil));
       return f.h_fg_ref * Math.pow(tr, 0.38);
+    }
+
+    // Mean liquid cp between t_liq_in and t_sat from CoolProp saturated liquid enthalpy (fallback: constant cp_liq)
+    function orcFluidCpLiq(t_sat, t_liq_in, fluidKey, fallbackCp) {
+      const key = fluidKey || state.orc_fluid_sel;
+      const sat = (typeof ORC_TURB_TABLES !== 'undefined' && ORC_TURB_TABLES[key]) ? ORC_TURB_TABLES[key].sat : null;
+      if (sat && sat.t && sat.hl && sat.t.length >= 2 && t_sat > t_liq_in + 0.5) {
+        const hlSat = _satInterp(sat.t, sat.hl, t_sat, false);
+        const hlIn = _satInterp(sat.t, sat.hl, t_liq_in, false);
+        if (hlSat !== null && hlIn !== null && hlSat > hlIn) {
+          return ((hlSat - hlIn) * 1000.0) / (t_sat - t_liq_in);
+        }
+      }
+      return fallbackCp;
     }
 
     // Backward compatibility alias for tests
@@ -2801,6 +2896,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           : Math.min(t_c_sat, Math.max(tCool + 0.5, t_c_sat - 0.5));
         const t_sat = orcFluidTsat(p_evap, s.orc_fluid_sel);
         const h_fg = orcFluidHfg(t_sat, s.orc_fluid_sel);
+        const cp_cp_liq_real = orcFluidCpLiq(t_sat, t_cp_liq_in, s.orc_fluid_sel, cp_cp_liq);
         const oil_op = oilProps((t_oil_sup + t_oil_ret_mixed) / 2.0, s);
         // Oil temperatures along the loop, from the previous pass where this one has not reached yet
         const t_mid = (t_oil_sup + t_oil_ret_mixed) / 2.0;
@@ -2872,11 +2968,12 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           const t_cp_sup = t_sat + q_sh / c_cp_v;
           const t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_sh;
 
-          // Dynamic enthalpy-based Evap/Preheater UA split (matches orc_system_model.py)
+          // Dynamic enthalpy-based Evap/Preheater UA split at design (kept fixed off-design)
           const q_evap_dem = m_vap * h_fg;
-          const c_cp_l = m_vap * cp_cp_liq;
+          const c_cp_l = m_vap * cp_cp_liq_real;
           const q_pre_dem = c_cp_l * Math.max(0.0, t_sat - t_cp_liq_in);
-          const f_evap = Math.max(0.35, Math.min(0.85, q_evap_dem / Math.max(1.0, q_evap_dem + q_pre_dem)));
+          const f_evap_calc = Math.max(0.35, Math.min(0.85, q_evap_dem / Math.max(1.0, q_evap_dem + q_pre_dem)));
+          const f_evap = (design && design.f_evap) ? design.f_evap : f_evap_calc;
           const ua_evap = s.UA_ph * f_evap * 1000.0 * scaleUa('evap', m_vap, oil_evap);
           const eps_evap = Math.min(0.95, 1.0 - Math.exp(-ua_evap / c_oil_evap));
           const q_evap = Math.min(q_evap_dem, eps_evap * c_oil_evap * Math.max(0.0, t_oil_sh_out - t_sat));
@@ -2889,14 +2986,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           const q_pre = Math.min(q_pre_dem, eps_pre * c_min_pre * Math.max(0.0, t_oil_evap_out - t_cp_liq_in));
           return {
             served: q_evap >= q_evap_dem - 1e-6 && q_pre >= q_pre_dem - 1e-6,
-            m_vap, q_sh, q_evap, q_pre, t_cp_sup, t_oil_sh_out, t_oil_evap_out,
+            m_vap, q_sh, q_evap, q_pre, f_evap, t_cp_sup, t_oil_sh_out, t_oil_evap_out,
             t_oil_ph_out: t_oil_evap_out - q_pre / c_oil_pre
           };
         };
 
         // The largest working-fluid flow (<= the feed pump's design flow) the oil can fully evaporate
         let orc = {
-          m_vap: 0.0, q_sh: 0.0, q_evap: 0.0, q_pre: 0.0, t_cp_sup: t_sat,
+          m_vap: 0.0, q_sh: 0.0, q_evap: 0.0, q_pre: 0.0, f_evap: (design && design.f_evap) ? design.f_evap : 0.65, t_cp_sup: t_sat,
           t_oil_sh_out: t_oil_sh_in, t_oil_evap_out: t_oil_sh_in, t_oil_ph_out: t_oil_sh_in
         };
         if (m_active >= 0.1 && t_oil_sh_in > t_sat && s.m_cp > 0) {
@@ -2983,10 +3080,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         // Balanced when another pass would change nothing and the oil gives off exactly the heat it takes up
         const balance_kw = (q_boiler - q_pipe_loss - q_orc_total) / 1000.0 + new_w_pump_shaft_kw;
         const step = Math.max(Math.abs(new_t_oil_sup - t_oil_sup), Math.abs(new_t_ret - t_oil_ret_mixed), Math.abs(new_t_c_sat - t_c_sat));
-        converged = step < 0.001 && Math.abs(new_p_evap - p_evap) < 0.0005 && Math.abs(balance_kw) <= Math.max(0.5, q_boiler * 1e-6);
+        converged = step < 0.001 && Math.abs(new_p_evap - p_evap) < 0.0005 && Math.abs(balance_kw) <= 0.5;
 
         r = {
-          p_cond_actual, t_cp_liq_in, t_sat, cp_cp_vap: cp_vap_real, oil_op, m_active, m_bypass, q_boiler, q_sh: orc.q_sh, q_ph, q_orc_total,
+          p_cond_actual, t_cp_liq_in, t_sat, cp_cp_vap: cp_vap_real, oil_op, m_active, m_bypass, q_boiler, q_sh: orc.q_sh, q_evap: orc.q_evap, q_pre: orc.q_pre, f_evap: orc.f_evap, q_ph, q_orc_total,
           t_oil_sh_in_final: t_oil_sh_in, delta_t_loss_final: new_t_oil_sup - t_oil_sh_in, t_cp_sup: orc.t_cp_sup,
           t_oil_sh_out: orc.t_oil_sh_out, t_oil_evap_out: orc.t_oil_evap_out, t_oil_ph_out: orc.t_oil_ph_out, q_pipe_loss, delta_t_pinch: orc.t_oil_evap_out - t_sat, m_cp_actual,
           t_oil_max, max_dp, min_dp, dp_diff: s.n_boilers > 1 ? max_dp - min_dp : 0.0,
@@ -3038,7 +3135,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const r = solvePlant(d);
       if (!(r.m_cp_actual > 0.01)) return null; // no vapour at the design point: nothing to rate the plant against
       return {
-        m_vap: r.m_cp_actual, t_cp_sup: r.t_cp_sup, q_cond: r.q_cond, tCool: r.tCool, m_active: r.m_active, oil: r.oil,
+        m_vap: r.m_cp_actual, t_cp_sup: r.t_cp_sup, q_cond: r.q_cond, tCool: r.tCool, m_active: r.m_active, oil: r.oil, f_evap: r.f_evap,
         m_oil_boiler: r.boiler_split.map(x => d.m_oil * (x > 0 ? x : 1.0 / d.n_boilers)), m_flue: d.boilers.map((b, i) => (i < d.n_boilers ? b : d.boilers[0]).m_flue)
       };
     }
@@ -3212,8 +3309,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const solved = solvePlant(state, design);
       const {
         p_evap, p_cond_actual, t_c_sat, t_sat, t_cp_liq_in, cp_cp_vap, oil_op, m_active, m_bypass, passes, converged, balance_kw,
-        q_boiler, q_sh, q_ph, q_orc_total, q_cond, m_cp_actual, t_cp_sup, delta_t_pinch,
-        t_oil_sup, t_oil_ret_mixed, t_oil_sh_in_final, delta_t_loss_final, t_oil_sh_out, t_oil_ph_out, t_oil_max,
+        q_boiler, q_sh, q_evap, q_pre, q_ph, q_orc_total, q_cond, m_cp_actual, t_cp_sup, delta_t_pinch,
+        t_oil_sup, t_oil_ret_mixed, t_oil_sh_in_final, delta_t_loss_final, t_oil_sh_out, t_oil_evap_out, t_oil_ph_out, t_oil_max,
         max_dp, min_dp, dp_diff, res_supply, res_bin, res_ret, res_byp, dp_pipes_sum_bar, dp_static_bar, dp_hx_bar, dp_sh_bar, dp_ph_bar, dp_fit_bar, dp_bar, oil,
         pr, dh_is, turb_eta_is, turb_eta_gen, eta_carnot, w_turb_mech_kw, w_turb_kw, w_pump_kw, w_cp_pump_kw, w_cond_parasitic_kw,
         isAirCond, tCool, dtCool, mCool, condInfeasible, boiler_split, boiler_q, boiler_t_fg_out, boiler_t_oil_out, boiler_dp
@@ -3305,7 +3402,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       setTxt('kpi_q_orc', (q_orc_total / 1000.0).toFixed(0) + ' kW');
       setTxt('kpi_q_orc_sub', m_cp_actual < state.m_cp - 0.05
         ? `Buhar ${uM(m_cp_actual, 1)} (tasarım ${uNum(state.m_cp, 1, 'kg/s')})`
-        : 'Süperheater + Evaporatör');
+        : 'Süperheater + Evaporatör + Ön Isıtıcı');
       setTxt('kpi_plant_eff', '%' + plant_eff.toFixed(1));
       setTxt('kpi_bypass', (state.bypass_ratio === 0) ? '%0 (Kapalı)' : '%' + (state.bypass_ratio * 100).toFixed(0));
       setTxt('kpi_bypass_flow', uM(m_bypass, 1) + ' yağı by-pass');
@@ -3377,7 +3474,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       setBadge('txt_oil_sup_fluid', `${uT(t_oil_sup, 1)} · ${uP(p_oil_sup_bar, 2)}`, `Kazan manifoldu · ${kgs(state.m_oil)}`);
       setBadge('txt_sh_in_fluid', `${uT(t_oil_sh_in_final, 1)} · ${kgs(m_active)}`, `SH girişi · kayıp ${uDT(delta_t_loss_final, 1)}`);
       setBadge('txt_oil_mid_fluid', `${uT(t_oil_sh_out, 1)} · ${uP(p_oil_mid_bar, 2)}`, `Yağ, SH çıkışı · ${kgs(m_active)}`);
-      setBadge('txt_oil_ret_fluid', `${uT(t_oil_ph_out, 1)} · ${uP(p_oil_ret_bar, 2)}`, `Yağ, evap. çıkışı · ${kgs(m_active)}`);
+      setBadge('txt_oil_ret_fluid', `${uT(t_oil_ph_out, 1)} · ${uP(p_oil_ret_bar, 2)}`, `Yağ, PH/Evap çıkışı · ${kgs(m_active)}`);
       setBadge('txt_oil_mixed_fluid', `${uT(t_oil_ret_mixed, 1)}`, `Dönüş yağı · ${kgs(state.m_oil)}`);
       setBadge('txt_cp_vap_fluid', `${uT(t_sat, 1)} · ${uP(p_evap, 1)}`, `Doymuş · ${kgs(m_cp_actual)}`);
       setBadge('txt_cp_sup_fluid', `${uT(t_cp_sup, 1)} · ${uP(p_evap, 1)}`, `Kızgın buhar · ${kgs(m_cp_actual)}`);
@@ -3418,6 +3515,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       updateInspectorLiveHUD({
         q_boiler: q_boiler / 1000.0,
         q_sh: q_sh / 1000.0,
+        q_evap: q_evap / 1000.0,
+        q_pre: q_pre / 1000.0,
         q_ph: q_ph / 1000.0,
         q_orc_total: q_orc_total / 1000.0,
         q_cond: q_cond / 1000.0,
@@ -3435,6 +3534,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         t_oil_sup: t_oil_sup,
         t_oil_sh_in: t_oil_sh_in_final,
         t_oil_sh_out: t_oil_sh_out,
+        t_oil_evap_out: t_oil_evap_out,
         t_oil_ph_out: t_oil_ph_out,
         t_oil_ret_mixed: t_oil_ret_mixed,
         t_sat: t_sat,
@@ -3488,8 +3588,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       const plant3DTelemetry = {
         n_boilers: state.n_boilers,
         boilers: boilerTelemetry,
-        superheater: { Q_kW: q_sh / 1000.0, T_oil_in: t_oil_sh_in_final, T_cp_out: t_cp_sup },
-        boiler: { Q_kW: q_ph / 1000.0, T_oil_out: t_oil_ph_out, T_sat: t_sat },
+        superheater: { Q_kW: q_sh / 1000.0, T_oil_in: t_oil_sh_in_final, T_oil_out: t_oil_sh_out, T_cp_out: t_cp_sup },
+        boiler: { Q_kW: q_ph / 1000.0, Q_evap_kW: q_evap / 1000.0, Q_pre_kW: q_pre / 1000.0, T_oil_in: t_oil_sh_out, T_oil_evap_out: t_oil_evap_out, T_oil_out: t_oil_ph_out, T_sat: t_sat },
         turbine: { W_mech_kW: w_turb_mech_kw, W_el_kW: w_turb_kw, eta_is: turb_eta_is, dh_is_kJ: dh_is / 1000.0, pr: pr },
         condenser: { Q_kW: q_cond / 1000.0, type: state.condenser_type, W_parasitic_kW: w_cond_parasitic_kw, T_coolant_in_C: tCool, T_coolant_out_C: tCool + dtCool, m_cw_kg_s: mCool },
         pump_oil: { W_kW: w_pump_kw, m_oil: state.m_oil, dp_bar: dp_bar },
@@ -3502,7 +3602,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         },
         // Stream temperatures by pipe run, for the 3D pipe colours
         lines: {
-          oil_sup: t_oil_sup, oil_sh_in: t_oil_sh_in_final, oil_mid: t_oil_sh_out, oil_ret: t_oil_ph_out, oil_mixed: t_oil_ret_mixed, bypass: t_oil_sh_in_final,
+          oil_sup: t_oil_sup, oil_sh_in: t_oil_sh_in_final, oil_mid: t_oil_sh_out, oil_ret: t_oil_ph_out, oil_mixed: t_oil_ret_mixed, bypass: t_oil_sup,
           cp_vap: t_sat, cp_sup: t_cp_sup, cp_exh: t_cp_exh, cp_cond: t_c_sat, cp_liq: t_cp_liq_in, coolant: tCool, coolant_out: tCool + dtCool
         },
         // Pressures shown on the line badges, for the pipe tooltips
@@ -3568,8 +3668,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         badge = `${q_b.toFixed(0)} kW`;
         rows = [
           { label: 'Kazan Isıl Gücü (Q_kazan):', val: `${q_b.toFixed(0)} kW`, color: '#ea580c' },
-          { label: 'Ana Çözücü Algoritması:', val: methodLabel, color: '#0f3a5d' },
-          { label: 'Akış Tipi & U Modu:', val: `${(state.whru_flow_type || 'Çapraz').split(' ')[0]} / ${(state.whru_u_mode || 'Basit').split(' ')[0]}`, color: '#475569' },
+          { label: 'Ana Çözücü Algoritması:', val: escHtml(methodLabel), color: '#0f3a5d' },
+          { label: 'Akış Tipi & U Modu:', val: `${escHtml((state.whru_flow_type || 'Çapraz').split(' ')[0])} / ${escHtml((state.whru_u_mode || 'Basit').split(' ')[0])}`, color: '#475569' },
           { label: 'Baca Gazı Giriş / Çıkış:', val: `${uT(state.boilers[bIdx].T_flue_in, 1)} ➔ ${uT(t_fg_out, 1)}`, color: '#0f172a' },
           { label: 'Kızgın Yağ Debisi (Pay):', val: `${uM(m_oil_b, 1)} (%${splitPct})`, color: '#0284c7' },
           { label: 'Yağ Döngüsü Sıcaklıkları:', val: `${uT(data.t_oil_ret_mixed, 1)} ➔ ${uT(data.boiler_t_oil_out[bIdx], 1)}`, color: '#0f172a' },
@@ -3589,10 +3689,10 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const v = pRes ? pRes.v : 0;
         const velSafe = (v >= 1.2 && v <= 2.6);
         const velStatus = velSafe ? '✅ İdeal Hız' : (v < 1.0 ? '⚠️ Düşük / Çökelme' : '⚠️ Yüksek / Aşınma');
-        title = `🔄 ${pObj.name} (${pObj.dn})`;
+        title = `🔄 ${escHtml(pObj.name)} (${escHtml(pObj.dn)})`;
         badge = `${uP(pRes ? pRes.dp_bar : 0, 3)}`;
         rows = [
-          { label: 'Nominal Çap / İç Çap:', val: `${pObj.dn} (Di = ${pObj.di_mm.toFixed(1)} mm)`, color: '#0f3a5d' },
+          { label: 'Nominal Çap / İç Çap:', val: `${escHtml(pObj.dn)} (Di = ${pObj.di_mm.toFixed(1)} mm)`, color: '#0f3a5d' },
           { label: 'Eşdeğer Hat Uzunluğu:', val: `${pObj.length_m.toFixed(1)} m`, color: '#0f172a' },
           { label: 'Akış Hızı (v):', val: `${v.toFixed(2)} m/s (${velStatus})`, color: velSafe ? '#16a34a' : '#d97706' },
           { label: 'Reynolds Sayısı (Re):', val: `${Math.round(pRes ? pRes.re : 0).toLocaleString('en-US')}`, color: '#0f172a' },
@@ -3626,7 +3726,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 
         rows = [
           { label: 'Kızdırıcı Isıl Gücü (Q_sh):', val: `${data.q_sh.toFixed(0)} kW`, color: '#ea580c' },
-          { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_in, 1)} ➔ ${uT(data.t_oil_sh_out, 1)}`, color: '#0f172a' },
+          { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_in, 1)} ➔ ${uT(data.t_oil_sh_out, 1)} (ΔT=${uDT(Math.max(0, data.t_oil_sh_in - data.t_oil_sh_out), 1)})`, color: '#0f172a' },
           { label: 'ORC Akışkan Doyma / Aşırı Kızdırma:', val: `${uT(data.t_sat, 1)} ➔ ${uT(data.t_cp_sup, 1)}`, color: '#0284c7' },
           { label: 'Aşırı Kızdırma Farkı (ΔT_sup):', val: `${uDT(dt_sup, 1)} ${dt_sup < 5.0 ? '⚠️ Düşük' : '✅ Kuru Buhar'}`, color: dt_sup < 5.0 ? '#dc2626' : '#16a34a' },
           { label: 'ASME UG-27 Cidar Kalınlığı (t_min):', val: `${t_min_sh.toFixed(1)} mm (P_des=${uP(p_des_sh, 1)}, CA=${ca_mm}mm)`, color: '#0f3a5d' },
@@ -3644,17 +3744,20 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         const ca_mm_ph = 1.5;
         const p_mpa_ph = p_des_ph * 0.1;
         const t_min_ph = ((p_mpa_ph * (r_ph_mm + ca_mm_ph)) / (118.0 * 0.85 - 0.6 * p_mpa_ph)) + ca_mm_ph;
+        const highPinchNote = (data.delta_t_pinch > 50.0 && data.m_active > 0.1)
+          ? ' | ℹ️ Yüksek pinch — daha fazla yağ ΔT için UA_ph / m_cp artırılabilir'
+          : '';
         rows = [
-          { label: 'Buharlaştırıcı Isıl Gücü (Q_ph):', val: `${data.q_ph.toFixed(0)} kW`, color: '#ea580c' },
+          { label: 'Buharlaştırıcı + Ön Isıtıcı Gücü:', val: `${data.q_ph.toFixed(0)} kW (Evap: ${(data.q_evap ?? 0).toFixed(0)} + Ön Is.: ${(data.q_pre ?? 0).toFixed(0)})`, color: '#ea580c' },
           { label: 'TEMA Tipi & Buhar Kubbesi:', val: `${escHtml((state.st_tema_type || 'K').split(' ')[0])} | Kubbe Çap Oranı: ${state.st_kettle_dome_ratio.toFixed(2)}`, color: '#0f3a5d' },
           ...(isKettle ? [
             { label: 'Gövde Çapı / Buhar Boşluğu:', val: `${dome.shell_mm.toFixed(0)} mm / ${dome.freeboard_mm.toFixed(0)} mm ${dome.freeboard_mm >= 250 ? '✅' : '⚠️ 250 mm altında'}`, color: dome.freeboard_mm >= 250 ? '#16a34a' : '#dc2626' },
             { label: 'Sıvı Yüzeyinde Buhar Hızı:', val: `${dome.v.toFixed(2)} m/s, sınır ${dome.v_max.toFixed(2)} m/s ${dome.load <= 1 ? '✅' : '⚠️ Damla sürüklenir'}`, color: dome.load <= 1 ? '#16a34a' : '#dc2626' }
           ] : []),
           { label: 'Demister (Damla Tutucu):', val: `${escHtml((state.st_demister_type || 'SS316').split(' ')[0])}`, color: '#475569' },
-          { label: 'Yağ Giriş / Çıkış:', val: `${uT(data.t_oil_sh_out, 1)} ➔ ${uT(data.t_oil_ph_out, 1)}`, color: '#0f172a' },
+          { label: 'Yağ Kademesi (SH→Evap→PH):', val: `${uT(data.t_oil_sh_out, 1)} ➔ ${uT(data.t_oil_evap_out, 1)} ➔ ${uT(data.t_oil_ph_out, 1)} (ΔT=${uDT(Math.max(0, data.t_oil_sh_out - data.t_oil_ph_out), 1)})`, color: '#0f172a' },
           { label: 'Doyma Sıcaklığı (T_sat):', val: `${uT(data.t_sat, 1)} (${uP(data.p_evap, 1)})`, color: '#0284c7' },
-          { label: 'Pinch Yaklaşımı (ΔT_pinch):', val: `${uDT(data.delta_t_pinch, 1)} (Hedef: ≥${uDT(targetPinch, 1)}) ${pinchTargetMet ? '✅ Sağlandı' : '⚠️ PINCH İHLALİ'}`, color: pinchTargetMet ? '#16a34a' : '#dc2626' },
+          { label: 'Pinch Yaklaşımı (ΔT_pinch):', val: `${uDT(data.delta_t_pinch, 1)} (Hedef: ≥${uDT(targetPinch, 1)}) ${pinchTargetMet ? '✅ Sağlandı' : '⚠️ PINCH İHLALİ'}${highPinchNote}`, color: pinchTargetMet ? '#16a34a' : '#dc2626' },
           { label: 'ASME UG-27 Kettle Gövde (t_min):', val: `${t_min_ph.toFixed(1)} mm (Gövde R=${r_ph_mm.toFixed(0)}mm, P_des=${uP(p_des_ph, 1)})`, color: '#0f3a5d' },
           { label: 'ORC Buharlaşma Debisi:', val: `${uM(data.m_cp_actual, 2)}`, color: '#0891b2' },
           { label: 'Şaşırtma Kesme / Aralık (bilgi):', val: `%${state.st_baffle_cut.toFixed(0)} / ${state.st_baffle_pitch.toFixed(0)} mm`, color: '#64748b' }
@@ -4467,8 +4570,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       },
       q_orc: {
         title: "🔄 ORC Isı Girişi (Q_orc) Hesaplaması",
-        formula: "Q_orc = Q_sh + Q_ph ≤ Q_kazan × (1 - By-Pass) - Q_hat_kaybı",
-        desc: "Kazan kolektöründen gelen kızgın yağın, aşırı kızdırıcı (SH), buharlaştırıcı ve ön ısıtıcıya (PH) aktardığı faydalı ısıl güçtür. Oransal by-pass vanası açıldığında yağ ORC eşanjörlerini atlayarak doğrudan dönüş hattına yönelir ve döngüye aktarılan ısı yükü orantılı olarak düşer."
+        formula: "Q_orc = Q_sh + Q_evap + Q_pre = Q_kazan + W_yağ_pompa,mil − Q_hat_kaybı",
+        desc: "Kazan kolektöründen gelen kızgın yağın, aşırı kızdırıcı (SH), buharlaştırıcı (Evap) ve ön ısıtıcıya (Pre) aktardığı toplam faydalı ısıl güçtür. Kapalı yağ devresinde dolaşım pompasının mil gücü (W_yağ_pompa,mil, tipik ~4–5 kW) sürtünme yoluyla yağa ısı olarak geçer; bu yüzden hat ısı kaybı 0 °C iken kararlı durumda Q_orc değeri Q_kazan değerini bu küçük pompa mil gücü kadar aşabilir."
       },
       plant_eff: {
         title: "📊 Tesis Isıl Verimi (η_tesis) Hesaplaması",
@@ -4588,7 +4691,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           state.T_cp_in = parsedTCp;
         }
       }
-      const pEvapVal = initData.P_evap_bar !== undefined ? initData.P_evap_bar : (initData.st_shell_p_des_bar !== undefined ? initData.st_shell_p_des_bar : initData.st_tube_p_des_bar);
+      const pEvapVal = initData.P_evap_bar;
       if (pEvapVal !== undefined && !isNaN(parseFloat(pEvapVal)) && parseFloat(pEvapVal) > 0) {
         state.P_evap_bar = parseFloat(pEvapVal);
       }

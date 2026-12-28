@@ -9,6 +9,7 @@ Validates:
 5. 1 to 5 parallel WHRU trains and bypass ratios (0% to 100%)
 """
 
+import math
 import sys
 
 import numpy as np
@@ -154,22 +155,50 @@ def run_scenario_matrix():
         # 1. First Law Verification: Q_boiler >= Q_ORC
         # Kararlı halde baypas edilen yağ ısısını döngüde tutar: Q_ORC = Q_boiler - Q_pipe_loss (%0.1 yakınsama payı)
         q_expected = q_boiler - res["superheater"]["Q_pipe_loss_kW"] if bypass < 0.99 else 0.0
-        first_law_ok = abs(q_orc - q_expected) <= 0.001 * max(q_boiler, 1.0) + 0.02
+        q_sum_zones = res["superheater"]["Q_kW"] + res["evaporator"]["Q_kW"] + res["preheater"]["Q_kW"]
+        all_finite = all(
+            math.isfinite(float(v))
+            for v in (
+                q_boiler,
+                q_orc,
+                w_net,
+                w_turb,
+                cond["Q_kW"],
+                res["superheater"]["T_oil_in_C"],
+                res["superheater"]["T_oil_out_C"],
+                res["evaporator"]["T_oil_out_C"],
+                res["preheater"]["T_oil_out_C"],
+                res["orc"]["delta_T_pinch_C"],
+            )
+        )
+        first_law_ok = (
+            all_finite
+            and bool(res["orc"].get("converged", False))
+            and abs(q_orc - q_expected) <= 0.001 * max(q_boiler, 1.0) + 0.02
+            and abs(q_orc - q_sum_zones) <= 0.2
+            and res["superheater"]["T_oil_in_C"] >= res["superheater"]["T_oil_out_C"] - 0.1
+            and res["superheater"]["T_oil_out_C"] >= res["evaporator"]["T_oil_out_C"] - 0.1
+            and res["evaporator"]["T_oil_out_C"] >= res["preheater"]["T_oil_out_C"] - 0.1
+            and (res["orc"]["m_cp_actual_kg_s"] <= 0.01 or res["orc"]["delta_T_pinch_C"] >= -0.1)
+        )
 
         if not first_law_ok:
             first_law_violations += 1
             print(
-                f"❌ FIRST LAW VIOLATION in #{s_id}: Q_boiler={q_boiler:.2f} kW, Q_ORC={q_orc:.2f} kW, Bypass={bypass:.2f}"
+                f"❌ FIRST LAW / CONVERGENCE VIOLATION in #{s_id}: Q_boiler={q_boiler:.2f} kW, Q_ORC={q_orc:.2f} kW, "
+                f"sum_zones={q_sum_zones:.2f} kW, conv={res['orc'].get('converged')}, finite={all_finite}, Bypass={bypass:.2f}"
             )
 
         # 1b. Second Law & Full-Bypass Guard
         eta_carnot_pct = float(res["orc"]["eta_carnot"]) * 100.0
         cycle_eff_pct = float(res["orc"].get("cycle_eff_pct", 0.0))
+        carnot_w_cap = q_orc * float(res["orc"]["eta_carnot"]) + 0.1
         full_bypass_bad = bypass >= 0.999 and q_orc > 1e-3
-        if cycle_eff_pct > eta_carnot_pct + 0.1 or full_bypass_bad:
+        if not all_finite or cycle_eff_pct > eta_carnot_pct + 0.1 or w_turb > carnot_w_cap or full_bypass_bad:
             second_law_violations += 1
             print(
-                f"❌ SECOND LAW / BYPASS VIOLATION in #{s_id}: eff={cycle_eff_pct:.2f}% > carnot={eta_carnot_pct:.2f}%, Q_ORC={q_orc:.3f}"
+                f"❌ SECOND LAW / BYPASS VIOLATION in #{s_id}: eff={cycle_eff_pct:.2f}% > carnot={eta_carnot_pct:.2f}%, "
+                f"W_turb={w_turb:.2f} > cap={carnot_w_cap:.2f}, Q_ORC={q_orc:.3f}"
             )
 
         # 2. Check m_flue monotonic increase

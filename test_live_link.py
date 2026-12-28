@@ -199,6 +199,20 @@ def test_design_point_follows_inputs_before_the_first_calculation(app):
     assert app.session_state["sent"]["design"]["m_oil"] == pytest.approx(12.0)
 
 
+def test_p_evap_bar_is_decoupled_from_mechanical_shell_design_pressure(app):
+    assert app.session_state["sent"]["st_shell_p_des_bar"] == pytest.approx(16.0)
+    assert app.session_state["sent"]["P_evap_bar"] == pytest.approx(14.0)
+    app.number_input(key="cfg_st_shell_p_des").set_value(20.0).run()
+    assert not app.exception
+    assert app.session_state["sent"]["st_shell_p_des_bar"] == pytest.approx(20.0)
+    assert app.session_state["sent"]["P_evap_bar"] == pytest.approx(14.0)
+    # Reverse direction: live P_evap_bar edit must not alter mechanical design pressure
+    edit(app, "p_rev", P_evap_bar=18.0)
+    assert app.session_state["sent"]["P_evap_bar"] == pytest.approx(18.0)
+    assert app.session_state["sent"]["st_shell_p_des_bar"] == pytest.approx(20.0)
+    assert app.number_input(key="cfg_st_shell_p_des").value == pytest.approx(20.0)
+
+
 def test_failed_calculation_keeps_the_design_point(app, monkeypatch):
     click(app, "HESAPLA")
     edit(app, "a", m_oil=45.0)

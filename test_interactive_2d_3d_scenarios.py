@@ -1,4 +1,4 @@
-"""60-scenario dynamic cyclic 2D/3D verification, transition tests & Advanced menu checks."""
+"""100-scenario dynamic cyclic 2D/3D verification, transition tests & Advanced menu checks."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ def _run_both_scripts(runner_js: str) -> dict:
     return json.loads(done.stdout)
 
 
-def _build_60_scenarios() -> list[dict]:
+def _build_100_scenarios() -> list[dict]:
     scenarios: list[dict] = []
 
     def add(name: str, **cfg):
@@ -217,12 +217,119 @@ def _build_60_scenarios() -> list[dict]:
     add("moil_16", set={"m_oil": 16.0})
     add("moil_64", set={"m_oil": 64.0})
 
-    assert len(scenarios) >= 60
+    # 64-72: SH/PH UA & m_cp high-oil-ΔT sweeps
+    for ua_sh, ua_ph, m_cp in (
+        (10.0, 80.0, 14.0),
+        (20.0, 100.0, 18.0),
+        (30.0, 150.0, 22.0),
+        (60.0, 250.0, 30.0),
+        (5.0, 20.0, 5.0),
+        (15.0, 60.0, 12.0),
+        (25.0, 200.0, 16.0),
+        (40.0, 160.0, 25.0),
+        (60.0, 120.0, 20.0),
+    ):
+        add(f"hx_sh{int(ua_sh)}_ph{int(ua_ph)}_mcp{int(m_cp)}", set={"UA_sh": ua_sh, "UA_ph": ua_ph, "m_cp": m_cp})
+
+    # 73-78: Cyclopentane P_evap_bar sweep (CoolProp saturation accuracy)
+    for pe in (6.0, 10.0, 14.0, 18.0, 22.0, 25.0):
+        add(f"pevap_cp_{int(pe)}", set={"orc_fluid_sel": "Cyclopentane", "P_evap_bar": pe, "P_cond_bar": 1.8})
+
+    # 79-83: P_cond_bar sweep
+    for pc in (1.0, 1.5, 2.0, 2.8, 3.5):
+        add(f"pcond_cp_{pc}", set={"condenser_type": "air", "P_evap_bar": 14.0, "P_cond_bar": pc})
+
+    # 84-87: Additional thermal oils / high-flow combos
+    for tag, cfg in (
+        ("oil_vp1_high_duty", {"oil_fluid_sel": "Therminol VP-1", "m_oil": 48.0, "UA_ph": 120.0, "m_cp": 18.0}),
+        ("oil_dj_low_flow", {"oil_fluid_sel": "Dowtherm J", "m_oil": 20.0, "UA_ph": 60.0, "m_cp": 9.0}),
+        ("oil_t66_5boilers", {"oil_fluid_sel": "Therminol 66", "m_oil": 70.0, "UA_ph": 200.0, "m_cp": 25.0}),
+        (
+            "oil_custom_high",
+            {
+                "oil_fluid_sel": "Custom Oil",
+                "oil_rho": 820.0,
+                "oil_cp": 2350.0,
+                "oil_mu": 0.0007,
+                "oil_k": 0.12,
+                "m_oil": 40.0,
+            },
+        ),
+    ):
+        add(tag, n_boilers=5 if "5boilers" in tag else 2, set=cfg)
+
+    # 88-90: Extreme pipe heat losses
+    for loss in (5.0, 30.0, 50.0):
+        add(f"pipe_loss_ext_{int(loss)}", set={"delta_T_pipe_loss": loss})
+
+    # 91-94: Extreme coolant temperatures
+    add("air_extreme_5", set={"condenser_type": "air", "T_air_in": 5.0})
+    add("air_extreme_45", set={"condenser_type": "air", "T_air_in": 45.0})
+    add("cw_extreme_10", set={"condenser_type": "water", "P_cond_bar": 1.2, "T_cw_in": 10.0})
+    add("cw_extreme_38", set={"condenser_type": "water", "P_cond_bar": 2.0, "T_cw_in": 38.0})
+
+    # 95-100: Combined multi-train, bypass, fouling, and subcooling scenarios
+    add(
+        "combo_3b_byp15_clean",
+        n_boilers=3,
+        set={"bypass_ratio": 0.15, "ua_basis": "clean", "UA_sh": 25.0, "UA_ph": 90.0, "m_cp": 15.0},
+    )
+    add(
+        "combo_4b_byp25_foul",
+        n_boilers=4,
+        set={
+            "bypass_ratio": 0.25,
+            "ua_basis": "design",
+            "sh_shell_fouling": 0.0004,
+            "ph_shell_fouling": 0.0004,
+            "UA_ph": 140.0,
+            "m_cp": 20.0,
+        },
+    )
+    add(
+        "combo_5b_water_high",
+        n_boilers=5,
+        set={"condenser_type": "water", "P_cond_bar": 1.5, "m_oil": 80.0, "UA_sh": 45.0, "UA_ph": 220.0, "m_cp": 28.0},
+    )
+    add(
+        "combo_1b_low_gas_sub",
+        n_boilers=1,
+        b_all={"T_flue_in": 340.0, "m_flue": 14.0},
+        set={"enable_multizone": True, "t_subcool": 48.0, "P_evap_bar": 10.0, "UA_ph": 50.0},
+    )
+    add(
+        "combo_2b_r245fa_hot",
+        n_boilers=2,
+        set={
+            "orc_fluid_sel": "R245fa",
+            "condenser_type": "air",
+            "T_air_in": 38.0,
+            "P_evap_bar": 18.0,
+            "P_cond_bar": 3.5,
+            "UA_ph": 110.0,
+            "m_cp": 18.0,
+        },
+    )
+    add(
+        "combo_2b_toluene_loss",
+        n_boilers=2,
+        b_all={"T_flue_in": 560.0},
+        set={
+            "orc_fluid_sel": "Toluene",
+            "P_evap_bar": 12.0,
+            "P_cond_bar": 0.5,
+            "delta_T_pipe_loss": 20.0,
+            "UA_sh": 25.0,
+            "UA_ph": 85.0,
+        },
+    )
+
+    assert len(scenarios) == 100, f"Expected 100 scenarios, got {len(scenarios)}"
     return scenarios
 
 
-def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
-    scenarios = _build_60_scenarios()
+def test_100_dynamic_cyclic_scenarios_2d_3d_parity():
+    scenarios = _build_100_scenarios()
     runner = (
         f"const SCENARIOS = {json.dumps(scenarios)};\n"
         """
@@ -247,6 +354,17 @@ def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
             condInfeasible: r.condInfeasible,
             t_cp_liq_in: r.t_cp_liq_in,
             tCool: r.tCool,
+            t_sat: r.t_sat,
+            t_cp_sup: r.t_cp_sup,
+            t_oil_sup: r.t_oil_sup,
+            t_oil_sh_in: r.t_oil_sh_in_final,
+            t_oil_sh_out: r.t_oil_sh_out,
+            t_oil_evap_out: r.t_oil_evap_out,
+            t_oil_ph_out: r.t_oil_ph_out,
+            delta_t_pinch: r.delta_t_pinch,
+            m_cp_actual: r.m_cp_actual,
+            q_pipe_loss: r.q_pipe_loss,
+            w_pump_shaft_kw: r.w_pump_shaft_kw,
             w_turb_kw: r.w_turb_kw,
             q_orc_total: r.q_orc_total,
             q_boiler: r.q_boiler,
@@ -255,7 +373,17 @@ def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
             eta_carnot: r.eta_carnot,
             w_net_kw: netPowerKw(r),
             plant_eff: r.q_boiler > 10000.0 ? (netPowerKw(r) / (r.q_boiler / 1000.0) * 100.0) : 0.0,
-            t3d_ok: Boolean(t3d && t3d.turbine && t3d.condenser && t3d.pump_oil && t3d.pump_cp && t3d.valve && t3d.operating_point),
+            t3d_ok: Boolean(
+              t3d && t3d.superheater && t3d.boiler && t3d.turbine && t3d.condenser
+              && t3d.pump_oil && t3d.pump_cp && t3d.valve && t3d.operating_point
+              && Number.isFinite(t3d.superheater.T_oil_out)
+              && Number.isFinite(t3d.boiler.T_oil_in)
+              && Number.isFinite(t3d.boiler.T_oil_evap_out)
+              && Number.isFinite(t3d.boiler.Q_evap_kW)
+              && Number.isFinite(t3d.boiler.Q_pre_kW)
+              && Math.abs(t3d.superheater.T_oil_out - t3d.boiler.T_oil_in) < 1e-4
+            ),
+            t3d_bypass_line: t3d && t3d.lines ? t3d.lines.bypass : null,
             t3d_boilers_len: t3d && t3d.boilers ? t3d.boilers.length : -1,
             t3d_wt: t3d && t3d.turbine ? t3d.turbine.W_el_kW : null,
             t3d_qc: t3d && t3d.condenser ? t3d.condenser.Q_kW : null,
@@ -268,12 +396,21 @@ def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
         """
     )
     results = _run_both_scripts(runner)
-    assert len(results) >= 60
+    assert len(results) == 100
 
     for res in results:
         tag = res["name"]
         assert res["converged"], f"{tag}: did not converge"
+        indep_gap_kw = (res["q_boiler"] - res["q_pipe_loss"] - res["q_orc_total"]) / 1000.0 + res["w_pump_shaft_kw"]
+        assert abs(indep_gap_kw) <= 0.5, f"{tag}: independent energy_gap_kw={indep_gap_kw}"
         assert abs(res["balance_kw"]) <= 0.5, f"{tag}: balance_kw={res['balance_kw']}"
+        # 2nd-law monotonic oil temperature cascade across SH -> Evap -> Preheater
+        assert res["t_oil_sh_in"] >= res["t_oil_sh_out"] - 1e-4, f"{tag}: oil rose in SH"
+        assert res["t_oil_sh_out"] >= res["t_oil_evap_out"] - 1e-4, f"{tag}: oil rose in Evap"
+        assert res["t_oil_evap_out"] >= res["t_oil_ph_out"] - 1e-4, f"{tag}: oil rose in Preheater"
+        assert res["t_cp_sup"] >= res["t_sat"] - 1e-4, f"{tag}: t_cp_sup < t_sat"
+        if res["m_cp_actual"] > 0.01:
+            assert res["delta_t_pinch"] >= -1e-4, f"{tag}: negative pinch {res['delta_t_pinch']}"
         if not res["condInfeasible"]:
             if res["q_cond"] > 1000.0:
                 assert res["t_cp_liq_in"] > res["tCool"], (
@@ -283,17 +420,22 @@ def test_60_dynamic_cyclic_scenarios_2d_3d_parity():
                 assert res["t_cp_liq_in"] >= res["tCool"], (
                     f"{tag}: 2nd law violation t_liq={res['t_cp_liq_in']} < tCool={res['tCool']}"
                 )
-        carnot_cap = (res["q_orc_total"] / 1000.0) * res["eta_carnot"] + 0.05
+        carnot_cap = (res["q_orc_total"] / 1000.0) * (res["eta_carnot"] * 0.85) + 0.05
         assert res["w_turb_kw"] <= carnot_cap, f"{tag}: w_turb={res['w_turb_kw']} > carnot_cap={carnot_cap}"
         if res["q_cond"] <= 1000.0:
             assert res["w_cond_parasitic_kw"] == 0.0, f"{tag}: fan/pump active at zero condenser duty"
         if res["bypass_ratio"] == 1.0:
             assert res["plant_eff"] == 0.0, f"{tag}: plant_eff={res['plant_eff']} at 100% bypass"
+            assert res["q_orc_total"] == 0.0, f"{tag}: q_orc_total nonzero at 100% bypass"
+            assert res["w_turb_kw"] == 0.0, f"{tag}: w_turb_kw nonzero at 100% bypass"
             assert res["rates"]["oil_sh_in"] == 0.0, f"{tag}: oil_sh_in rate nonzero at 100% bypass"
         if res["bypass_ratio"] == 0.0:
             assert res["rates"]["bypass"] == 0.0, f"{tag}: bypass rate nonzero at 0% bypass"
 
-        assert res["t3d_ok"], f"{tag}: missing 3D telemetry objects"
+        assert res["t3d_ok"], f"{tag}: missing 3D telemetry objects or SH/PH oil cascade fields"
+        assert res["t3d_bypass_line"] == pytest.approx(res["t_oil_sup"], abs=1e-4), (
+            f"{tag}: bypass line temp must match t_oil_sup"
+        )
         assert res["t3d_boilers_len"] == res["n_boilers"], f"{tag}: 3D boiler count mismatch"
         assert res["t3d_wt"] == pytest.approx(res["w_turb_kw"], abs=0.2), f"{tag}: 3D turbine parity mismatch"
         assert res["t3d_qc"] == pytest.approx(res["q_cond"] / 1000.0, abs=0.5), f"{tag}: 3D condenser parity mismatch"

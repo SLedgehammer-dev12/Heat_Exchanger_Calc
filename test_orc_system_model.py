@@ -408,6 +408,33 @@ class TestOrcSystemModel(unittest.TestCase):
         self.assertEqual(res["net_power_blocked"], res["orc"]["W_net_kW"] <= 0.0)
         self.assertIn("thermo_fallback", res)
 
+    def test_zone_oil_cp_and_live_vapor_cp_respect_first_law_and_coolprop(self):
+        import CoolProp.CoolProp as CP
+
+        from orc_system_model import solve_orc_system
+
+        res = solve_orc_system(
+            {"P_evap_bar": 14.0, "m_oil": 32.0, "m_cp": 11.5, "UA_sh_kW_K": 25.0, "UA_ph_kW_K": 80.0}
+        )
+        self.assertAlmostEqual(res["boiler"]["Q_kW"], res["orc"]["Q_total_kW"], delta=0.5)
+        self.assertGreater(res["superheater"]["T_oil_in_C"], res["superheater"]["T_oil_out_C"])
+        self.assertGreater(res["evaporator"]["T_oil_in_C"], res["evaporator"]["T_oil_out_C"])
+        self.assertGreater(res["preheater"]["T_oil_in_C"], res["preheater"]["T_oil_out_C"])
+        # Compare total ORC duty (SH + Evap + Preheater) against CoolProp real-fluid enthalpy change
+        p_pa = 14.0 * 1e5
+        m_cp = res["orc"]["m_cp_actual_kg_s"]
+        t_in_k = 45.0 + 273.15
+        t_sup_k = res["orc"]["T_sup_C"] + 273.15
+        q_cp_kw = (
+            m_cp
+            * (
+                CP.PropsSI("H", "P", p_pa, "T", t_sup_k, "Cyclopentane")
+                - CP.PropsSI("H", "P", p_pa, "T", t_in_k, "Cyclopentane")
+            )
+            / 1000.0
+        )
+        self.assertAlmostEqual(res["orc"]["Q_total_kW"], q_cp_kw, delta=0.02 * q_cp_kw)
+
 
 if __name__ == "__main__":
     unittest.main()

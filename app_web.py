@@ -2166,7 +2166,7 @@ current_data = {
     "oil_k": k_hot if oil_on == "hot" else k_cold,
     "flue_typed": any(typed is not None for typed in hot_typed[:1]),  # yalnız cp: yoğunluk ve viskozite ısıyı etkilemez
     "orc_fluid_sel": cold_fluid_sel if orc_live_link.is_orc_fluid(cold_fluid_sel) else None,
-    "P_evap_bar": st_shell_p_des,
+    "P_evap_bar": float(get_val("P_evap_bar") or 14.0),
     "P_cond_bar": 2.0 if is_acc else 1.5,
     "U_value": float(get_val("U_value", 500.0) or 500.0),
     "Area": float(get_val("Area", 50.0) or 50.0),

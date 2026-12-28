@@ -2783,11 +2783,15 @@ def get_orc_3d_plant_js() -> str:
       const shData = res.superheater || {};
       const qSH = shData.Q_kW !== undefined ? shData.Q_kW.toFixed(1) : "–";
       const tOilIn = shData.T_oil_in !== undefined ? uT(shData.T_oil_in, 1) : "–";
+      const tOilOut = shData.T_oil_out !== undefined ? uT(shData.T_oil_out, 1) : "–";
+      const dtOilSh = (Number.isFinite(shData.T_oil_in) && Number.isFinite(shData.T_oil_out))
+        ? ` (ΔT = ${uDT(Math.max(0, shData.T_oil_in - shData.T_oil_out), 1)})`
+        : "";
       const tCpOut = shData.T_cp_out !== undefined ? uT(shData.T_cp_out, 1) : "–";
       const fluidName = String((res.orc && res.orc.fluid) ? res.orc.fluid : "Siklopentan").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
       html = `
         <div><b>Isıl Görev:</b> <span style="color:#ef4444;font-weight:700;">${qSH} kW</span></div>
-        <div><b>Kızgın Yağ Giriş:</b> ${tOilIn}</div>
+        <div><b>Kızgın Yağ:</b> ${tOilIn} → ${tOilOut}${dtOilSh}</div>
         <div><b>${fluidName} Buhar Çıkış:</b> ${tCpOut}</div>
         <div><b>Bağlantı:</b> Termal Genleşme Lupu (U-Turn) ile Türbine</div>
         <div><b>Mesnet:</b> İkiz Çelik Semer & Beton Pabuç</div>
@@ -2795,11 +2799,22 @@ def get_orc_3d_plant_js() -> str:
     } else if (data.type === "ph") {
       const phData = res.boiler || {};
       const qPH = phData.Q_kW !== undefined ? phData.Q_kW.toFixed(1) : "–";
-      const tOilOut = phData.T_oil_out !== undefined ? uT(phData.T_oil_out, 1) : "–";
+      const qSplit = (Number.isFinite(phData.Q_evap_kW) && Number.isFinite(phData.Q_pre_kW))
+        ? ` (Evap: ${phData.Q_evap_kW.toFixed(0)} + Ön Is.: ${phData.Q_pre_kW.toFixed(0)})`
+        : "";
+      const tOilIn = Number.isFinite(phData.T_oil_in) ? uT(phData.T_oil_in, 1) : "–";
+      const tOilEvap = Number.isFinite(phData.T_oil_evap_out) ? uT(phData.T_oil_evap_out, 1) : "–";
+      const tOilOut = Number.isFinite(phData.T_oil_out) ? uT(phData.T_oil_out, 1) : "–";
+      const dtOilPh = (Number.isFinite(phData.T_oil_in) && Number.isFinite(phData.T_oil_out))
+        ? ` (ΔT = ${uDT(Math.max(0, phData.T_oil_in - phData.T_oil_out), 1)})`
+        : "";
+      const oilCascade = Number.isFinite(phData.T_oil_in) && Number.isFinite(phData.T_oil_evap_out)
+        ? `${tOilIn} → ${tOilEvap} → ${tOilOut}${dtOilPh}`
+        : `${tOilOut}`;
       const tSat = phData.T_sat !== undefined ? uT(phData.T_sat, 1) : "–";
       html = `
-        <div><b>Buharlaşma Yükü:</b> <span style="color:#f59e0b;font-weight:700;">${qPH} kW</span></div>
-        <div><b>Kızgın Yağ Dönüş:</b> ${tOilOut}</div>
+        <div><b>Buharlaşma + Ön Isıtma:</b> <span style="color:#f59e0b;font-weight:700;">${qPH} kW</span>${qSplit}</div>
+        <div><b>Kızgın Yağ:</b> ${oilCascade}</div>
         <div><b>Doyma Sıcaklığı (T_sat):</b> ${tSat}</div>
         <div><b>TEMA Tipi:</b> Genişletilmiş Kubbeli Kettle Reboiler</div>
         <div><b>Mesnet:</b> İkiz Çelik Semer & Beton Pabuç</div>
@@ -2957,11 +2972,12 @@ def get_orc_3d_plant_js() -> str:
     const condType = (calcResult.condenser && calcResult.condenser.type) || calcResult.condenser_type || "air";
     const isAir = (condType === "air" || condType === "acc" || condType === "hava" || condType === "air_cooled");
 
+    const visChanged = (accGroup && accGroup.visible !== isAir) || (waterCondenserGroup && waterCondenserGroup.visible !== !isAir);
     if (accGroup) accGroup.visible = isAir;
     if (waterCondenserGroup) waterCondenserGroup.visible = !isAir;
     if (accPipingGroup) accPipingGroup.visible = isAir;
     if (waterPipingGroup) waterPipingGroup.visible = !isAir;
-    if (renderer3D) renderer3D.shadowMap.needsUpdate = true;
+    if (visChanged && renderer3D) renderer3D.shadowMap.needsUpdate = true;
     refreshFlowView();
 
     // Pipe colour follows temperature, ring speed follows mass flow, rotor speed follows power
@@ -2983,7 +2999,10 @@ def get_orc_3d_plant_js() -> str:
       if (el) el.textContent = uT(TEMP_SCALE_3D[end], 0);
     });
     const sh = calcResult.superheater || {}, evap = calcResult.boiler || {}, cond = calcResult.condenser || {};
-    [["oil_hot", "Sıcak yağ", sh.T_oil_in], ["oil_ret", "Dönüş yağı", evap.T_oil_out], ["cp_vap", "Kızgın buhar", sh.T_cp_out],
+    const tOilRetLegend = (calcResult.operating_point && Number.isFinite(calcResult.operating_point.T_oil_return_C))
+      ? calcResult.operating_point.T_oil_return_C
+      : evap.T_oil_out;
+    [["oil_hot", "Sıcak yağ", sh.T_oil_in], ["oil_ret", "Dönüş yağı", tOilRetLegend], ["cp_vap", "Kızgın buhar", sh.T_cp_out],
      ["cp_liq", "ORC sıvısı", (calcResult.pump_cp || {}).T_liq_C], ["coolant", isAir ? "Soğutma havası" : "Soğutma suyu", cond.T_coolant_in_C]
     ].forEach(([key, name, t]) => {
       const el = document.getElementById("leg3d_" + key);

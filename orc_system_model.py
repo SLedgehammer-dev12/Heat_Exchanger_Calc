@@ -359,12 +359,19 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         t_c_out = t_c_in + q / c_cold
         return q, t_h_out, t_c_out
 
-    def _solve_orc_exchangers(m_vap: float, t_oil_sh_in: float, c_oil_active: float) -> tuple[bool, dict[str, float]]:
+    def _solve_orc_exchangers(
+        m_vap: float,
+        t_oil_sh_in: float,
+        c_oil_sh: float,
+        c_oil_evap: float,
+        c_oil_pre: float,
+        cp_vap_eff: float,
+    ) -> tuple[bool, dict[str, float]]:
         """Kızdırıcı → evaporatör → ön ısıtıcı; `served` verilen buhar debisi tam ısıtılabiliyorsa True."""
         # 3. Superheater (Series stage 1)
-        c_cp_vap_flow = m_vap * cp_cp_vap
-        c_min_sh = min(c_oil_active, c_cp_vap_flow)
-        c_max_sh = max(c_oil_active, c_cp_vap_flow)
+        c_cp_vap_flow = m_vap * cp_vap_eff
+        c_min_sh = min(c_oil_sh, c_cp_vap_flow)
+        c_max_sh = max(c_oil_sh, c_cp_vap_flow)
         cr_sh = c_min_sh / c_max_sh if c_max_sh > 0 else 1.0
         ntu_sh = ua_sh / c_min_sh
         eps_sh = (
@@ -377,15 +384,15 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         q_sh_max = c_min_sh * max(0.0, t_oil_sh_in - t_sat)
         q_sh = max(0.0, eps_sh * q_sh_max)
         t_cp_sup = t_sat + q_sh / c_cp_vap_flow
-        t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_active
+        t_oil_sh_out = t_oil_sh_in - q_sh / c_oil_sh
 
         # 4. Evaporator (Series stage 2a - Pool Boiling)
         q_evap_dem = m_vap * h_fg
-        ntu_evap = ua_evap / c_oil_active
+        ntu_evap = ua_evap / c_oil_evap
         eps_evap = max(0.0, min(0.95, 1.0 - math.exp(-ntu_evap)))
-        q_evap_max = c_oil_active * max(0.0, t_oil_sh_out - t_sat)
+        q_evap_max = c_oil_evap * max(0.0, t_oil_sh_out - t_sat)
         q_evap = min(q_evap_dem, eps_evap * q_evap_max)
-        t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_active
+        t_oil_evap_out = t_oil_sh_out - q_evap / c_oil_evap
 
         # 5. Pinch Point Evaluation (Between Evaporator Exit Oil and Tsat)
         delta_t_pinch = t_oil_evap_out - t_sat
@@ -393,8 +400,8 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
         # 6. Liquid Preheater (Series stage 2b - Sensible Liquid Counterflow)
         q_pre_dem = m_vap * max(0.0, h_l - h_in)
         c_cp_l = m_vap * cp_cp_liq
-        c_min_pre = min(c_oil_active, c_cp_l)
-        c_max_pre = max(c_oil_active, c_cp_l)
+        c_min_pre = min(c_oil_pre, c_cp_l)
+        c_max_pre = max(c_oil_pre, c_cp_l)
         cr_pre = c_min_pre / c_max_pre if c_max_pre > 0 else 1.0
         ntu_pre = ua_pre / c_min_pre
         eps_pre = (
@@ -406,7 +413,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
 
         q_pre_max = c_min_pre * max(0.0, t_oil_evap_out - t_cp_in)
         q_pre = min(q_pre_dem, eps_pre * q_pre_max)
-        t_oil_ph_out = t_oil_evap_out - q_pre / c_oil_active
+        t_oil_ph_out = t_oil_evap_out - q_pre / c_oil_pre
 
         served = q_evap >= q_evap_dem - 1e-6 and q_pre >= q_pre_dem - 1e-6
         return served, {
@@ -420,10 +427,38 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             "delta_t_pinch": delta_t_pinch,
         }
 
-    def _oil_cp_mean(t1: float, t2: float) -> float:
-        tm = 0.5 * (t1 + t2)
-        return (therminol66_cp(t1) + 4.0 * therminol66_cp(tm) + therminol66_cp(t2)) / 6.0
+    # Exact cumulative enthalpy integral of therminol66_cp(T) so zone cp averages satisfy exact First-Law additivity
+    # (prevents Simpson-rule kink mismatch across T_sup > 360 C clamp and wide bypass mixing ranges).
+    _h_step = 10.0
+    _h_grid_n = 36  # 0..360 C
+    _h_cp_nodes = [therminol66_cp(i * _h_step) for i in range(_h_grid_n + 1)]
+    _h_cum = [0.0] * (_h_grid_n + 1)
+    for _i in range(1, _h_grid_n + 1):
+        _h_cum[_i] = _h_cum[_i - 1] + 0.5 * (_h_cp_nodes[_i - 1] + _h_cp_nodes[_i]) * _h_step
 
+    def _oil_h(t: float) -> float:
+        if t <= 0.0:
+            return _h_cp_nodes[0] * t
+        if t >= _h_grid_n * _h_step:
+            return _h_cum[-1] + _h_cp_nodes[-1] * (t - _h_grid_n * _h_step)
+        idx = int(t // _h_step)
+        dt = t - idx * _h_step
+        cp0 = _h_cp_nodes[idx]
+        cp1 = _h_cp_nodes[idx + 1]
+        cp_t = cp0 + (cp1 - cp0) * (dt / _h_step)
+        return _h_cum[idx] + 0.5 * (cp0 + cp_t) * dt
+
+    def _oil_cp_mean(t1: float, t2: float) -> float:
+        if abs(t2 - t1) < 1e-6:
+            return therminol66_cp(0.5 * (t1 + t2))
+        return (_oil_h(t2) - _oil_h(t1)) / (t2 - t1)
+
+    t_mid_init = 0.5 * (t_oil_supply + t_oil_ret_mixed)
+    t_oil_sh_out_prev = t_mid_init
+    t_oil_evap_out_prev = t_mid_init
+    t_oil_ph_out_prev = t_oil_ret_mixed
+    t_cp_sup_prev = t_sat + 20.0
+    cp_cp_vap_eff = cp_cp_vap
     relax = 0.5
     last_drift = 0.0
     for _ in range(400):
@@ -467,8 +502,6 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             q_pipe_loss = 0.0
             delta_t_loss = 0.0
         else:
-            c_oil_active = m_oil_active * cp_oil_avg
-
             # Calculate actual Superheater oil inlet temperature (accounting for pipe distance heat loss or manual override)
             if t_oil_sh_in_manual is not None:
                 t_oil_sh_in = min(new_t_oil_supply, float(t_oil_sh_in_manual))
@@ -477,27 +510,47 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
                 delta_t_loss = max(0.0, delta_t_pipe_loss_param)
                 t_oil_sh_in = max(0.0, new_t_oil_supply - delta_t_loss)
 
-            q_pipe_loss = m_oil_active * cp_oil_avg * delta_t_loss  # Watts
+            q_pipe_loss = m_oil_active * _oil_cp_mean(new_t_oil_supply, t_oil_sh_in) * delta_t_loss  # Watts
+
+            # Zone-specific oil heat capacities and real vapor cp at actual superheat temperature
+            c_oil_sh = m_oil_active * _oil_cp_mean(t_oil_sh_in, t_oil_sh_out_prev)
+            c_oil_evap = m_oil_active * _oil_cp_mean(t_oil_sh_out_prev, t_oil_evap_out_prev)
+            c_oil_pre = m_oil_active * _oil_cp_mean(t_oil_evap_out_prev, t_oil_ph_out_prev)
+            if t_cp_sup_prev > t_sat + 1.0:
+                try:
+                    cp_v_live = float(
+                        cyclopentane_properties(p_evap, t_sup_c=t_cp_sup_prev, t_in_c=t_cp_in).get("cp_v", cp_cp_vap)
+                    )
+                    if cp_v_live > 500.0:
+                        cp_cp_vap_eff = cp_v_live
+                except Exception:
+                    cp_cp_vap_eff = cp_cp_vap
+            else:
+                cp_cp_vap_eff = cp_cp_vap
 
             # 3-6. Working-fluid flow: the largest flow (<= design m_cp) the oil can fully preheat and evaporate.
             # Every ORC component uses this single flow, so exchanger duty and turbine flow cannot disagree.
             m_vap = m_cp
-            served, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_active)
+            served, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_sh, c_oil_evap, c_oil_pre, cp_cp_vap_eff)
             if not served:
                 lo, hi = 0.0, m_cp
                 for _bisect in range(40):
                     mid = 0.5 * (lo + hi)
-                    if _solve_orc_exchangers(mid, t_oil_sh_in, c_oil_active)[0]:
+                    if _solve_orc_exchangers(mid, t_oil_sh_in, c_oil_sh, c_oil_evap, c_oil_pre, cp_cp_vap_eff)[0]:
                         lo = mid
                     else:
                         hi = mid
                 m_vap = max(lo, 1e-9)
-                _, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_active)
+                _, orc_hx = _solve_orc_exchangers(m_vap, t_oil_sh_in, c_oil_sh, c_oil_evap, c_oil_pre, cp_cp_vap_eff)
             q_sh, q_evap, q_pre = orc_hx["q_sh"], orc_hx["q_evap"], orc_hx["q_pre"]
             t_cp_sup = orc_hx["t_cp_sup"]
             t_oil_sh_out = orc_hx["t_oil_sh_out"]
             t_oil_evap_out = orc_hx["t_oil_evap_out"]
             t_oil_ph_out = orc_hx["t_oil_ph_out"]
+            t_oil_sh_out_prev = t_oil_sh_out
+            t_oil_evap_out_prev = t_oil_evap_out
+            t_oil_ph_out_prev = t_oil_ph_out
+            t_cp_sup_prev = t_cp_sup
             delta_t_pinch = orc_hx["delta_t_pinch"]
             q_orc_total = q_sh + q_evap + q_pre
 
@@ -542,7 +595,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
             t_oil_ph_out = t_oil_evap_out - (q_pre / max(1e-4, c_oil_act))
             t_oil_ret_mixed = (1.0 - bypass) * t_oil_ph_out + bypass * t_oil_supply
             delta_t_pinch = t_oil_evap_out - t_sat
-        t_cp_sup = t_sat + (q_sh / max(1e-4, m_vap * cp_cp_vap)) if (m_vap > 1e-6 and cp_cp_vap > 0) else t_sat
+        t_cp_sup = t_sat + (q_sh / max(1e-4, m_vap * cp_cp_vap_eff)) if (m_vap > 1e-6 and cp_cp_vap_eff > 0) else t_sat
 
     # Hydraulic and Electrical Calculations (suction density for pump volumetric flow)
     rho_oil = therminol66_density((t_oil_supply + t_oil_ret_mixed) / 2.0)
@@ -597,7 +650,7 @@ def solve_orc_system(params: dict[str, Any] | None = None) -> dict[str, Any]:
     rho_l_cond = props_exp["rho_l_cond"]
 
     # Working fluid total specific heat required to heat liquid from T_cp_in, evaporate, and superheat (J/kg)
-    dh_cycle_req = cp_cp_liq * max(0.0, t_sat - t_cp_in) + h_fg + cp_cp_vap * max(0.0, t_cp_sup - t_sat)
+    dh_cycle_req = cp_cp_liq * max(0.0, t_sat - t_cp_in) + h_fg + cp_cp_vap_eff * max(0.0, t_cp_sup - t_sat)
     # First Law Enforced: Actual vapor mass flow rate to turbine cannot exceed heat absorbed by ORC fluid
     m_cp_actual = min(m_cp, q_orc_total / dh_cycle_req) if (dh_cycle_req > 0 and q_orc_total > 10.0) else 0.0
 
