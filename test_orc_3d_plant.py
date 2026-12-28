@@ -390,6 +390,17 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertGreater(z0, -63)
         self.assertLess(x1, 56)
 
+    def test_3d_reinit_resets_stale_arrays_and_handles_zero_dp_standalone(self):
+        js = orc_3d_plant_component.get_orc_3d_plant_js()
+        standalone = orc_3d_plant_component.get_standalone_3d_plant_html()
+        for reset_stmt in ("pipeMeshes3D = [];", "lineMats3D = {};", "accLooks3D = {};", "siteGroup = null;"):
+            self.assertIn(reset_stmt, js)
+        self.assertEqual(js.count('window.addEventListener("resize", on3DWindowResize, false);'), 1)
+        self.assertIn("Number.isFinite(bData.dp_bar)", js)
+        self.assertIn("Number.isFinite(bData.T_flue_out_C)", js)
+        self.assertIn("const uT =", standalone)
+        self.assertIn("const state = { boilers: [] };", standalone)
+
 
 if __name__ == "__main__":
     unittest.main()

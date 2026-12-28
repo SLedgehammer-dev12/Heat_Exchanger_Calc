@@ -552,3 +552,29 @@ def test_f_evap_stays_fixed_off_design_and_hud_shows_oil_cascade():
     assert "Yüksek pinch" not in out["phHudFullBypass"]
     assert "W_yağ_pompa,mil" in out["qOrcFormula"]
     assert "Q_hat_kaybı" in out["qOrcFormula"]
+
+
+def test_saturation_table_covers_090_pcrit_and_pump_hud_tank_label():
+    fluids = ("Cyclopentane", "n-Pentane", "Isopentane", "R245fa", "R1233zd(E)", "Toluene")
+    queries = [{"fluid": fl, "p": round(0.90 * CP.PropsSI("Pcrit", fl) / 1e5, 2)} for fl in fluids]
+    out = run_page(
+        f"""
+        const QS = {json.dumps(queries)};
+        const satRows = QS.map(q => ({{ ...q, t: orcFluidTsat(q.p, q.fluid), hfg: orcFluidHfg(orcFluidTsat(q.p, q.fluid), q.fluid) }}));
+        const hud = fake();
+        document.getElementById = id => id === 'insp_live_hud' ? hud : el;
+        applyInitData({{}});
+        state.P_oil_tank_bar = 3.5;
+        state.selected_eq = 'pump';
+        recalculate();
+        console.log(JSON.stringify({{ satRows, pumpHud: hud.innerHTML }}));
+        """
+    )
+    for row in out["satRows"]:
+        p_pa = row["p"] * 1e5
+        t_cp = CP.PropsSI("T", "P", p_pa, "Q", 0, row["fluid"]) - 273.15
+        hfg_cp = CP.PropsSI("H", "P", p_pa, "Q", 1, row["fluid"]) - CP.PropsSI("H", "P", p_pa, "Q", 0, row["fluid"])
+        assert row["t"] == pytest.approx(t_cp, abs=0.4), row
+        assert row["hfg"] == pytest.approx(hfg_cp, rel=0.025), row
+    assert "Tank 3.5 bar" in out["pumpHud"]
+    assert "Tank 2 bar" not in out["pumpHud"]

@@ -447,3 +447,41 @@ console.log(JSON.stringify({ dedupCalls, afterIdle, whileHidden, cancels }));
     assert res2.returncode == 0, res2.stderr[-1500:]
     out2 = json.loads(res2.stdout.strip().splitlines()[-1])
     assert out2["dedupCalls"] == 1 and out2["afterIdle"] == 1 and out2["whileHidden"] == 1
+
+
+def test_portal_link_no_sidebar_and_top_toolbar_apptest(monkeypatch):
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    import orc_live_link
+
+    src = Path("app_web.py").read_text(encoding="utf-8")
+    assert "st.sidebar" not in src
+    assert 'initial_sidebar_state="collapsed"' in src
+    assert "Portala Dön" in src
+    assert "st.popover(" in src
+
+    monkeypatch.setattr(orc_live_link, "render_live", lambda ss, data: None)
+    monkeypatch.setattr("updater.check_for_update", lambda timeout=3: {"ok": True, "update_available": False})
+
+    # Default portal URL
+    monkeypatch.delenv("PORTAL_URL", raising=False)
+    at = AppTest.from_file("app_web.py", default_timeout=120).run()
+    assert not at.exception
+    html_blocks = "\n".join(m.value for m in at.markdown)
+    assert 'href="https://erbaseng.com"' in html_blocks
+    assert "Portala Dön" in html_blocks
+    assert any(b.key == "btn_p_tema_water_water" for b in at.button)
+
+    # Custom safe PORTAL_URL
+    monkeypatch.setenv("PORTAL_URL", "https://portal.example.org/")
+    at2 = AppTest.from_file("app_web.py", default_timeout=120).run()
+    assert 'href="https://portal.example.org"' in "\n".join(m.value for m in at2.markdown)
+
+    # Unsafe scheme rejected -> falls back to https://erbaseng.com
+    monkeypatch.setenv("PORTAL_URL", "javascript:alert(1)")
+    at3 = AppTest.from_file("app_web.py", default_timeout=120).run()
+    blocks3 = "\n".join(m.value for m in at3.markdown)
+    assert "javascript:" not in blocks3
+    assert 'href="https://erbaseng.com"' in blocks3

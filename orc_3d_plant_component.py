@@ -328,6 +328,7 @@ def get_orc_3d_plant_js() -> str:
         if (document.hidden) stop3DAnimation();
         else if (is3DInitialized && box && box.style.display !== "none") start3DAnimation();
       });
+      window.addEventListener("resize", on3DWindowResize, false);
       window.addEventListener("pagehide", () => {
         stop3DAnimation();
         if (_plantRO3D) { _plantRO3D.disconnect(); _plantRO3D = null; }
@@ -391,6 +392,10 @@ def get_orc_3d_plant_js() -> str:
     interactiveObjects = [];
     flowStreams3D = [];
     airArrows3D = [];
+    pipeMeshes3D = [];
+    lineMats3D = {};
+    accLooks3D = {};
+    siteGroup = null;
     plant3DGroup = new THREE.Group();
     scene3D.add(plant3DGroup);
 
@@ -432,7 +437,6 @@ def get_orc_3d_plant_js() -> str:
       hoveredObject = null;
     }, false);
     container.addEventListener("pointerdown", e => { pointerDown3D = [e.clientX, e.clientY]; }, true);
-    window.addEventListener("resize", on3DWindowResize, false);
     if (window.ResizeObserver && container) {
       try {
         _plantRO3D = new ResizeObserver(() => on3DWindowResize());
@@ -2748,11 +2752,11 @@ def get_orc_3d_plant_js() -> str:
     } else if (data.type === "boiler") {
       const bIdx = data.boilerIndex || 1;
       const bData = (res.boilers && res.boilers[bIdx - 1]) ? res.boilers[bIdx - 1] : null;
-      const qVal = bData ? bData.Q_kW.toFixed(1) : "–";
-      const tOut = bData ? uT(bData.T_oil_out_C, 1) : "–";
-      const mOil = bData ? uM(bData.m_oil_kg_s, 2) : "–";
-      const tFgOut = (bData && bData.T_flue_out_C) ? uT(bData.T_flue_out_C, 1) : "–";
-      const dpB = (bData && bData.dp_bar) ? uP(bData.dp_bar, 2) : "–";
+      const qVal = (bData && Number.isFinite(bData.Q_kW)) ? bData.Q_kW.toFixed(1) : "–";
+      const tOut = (bData && Number.isFinite(bData.T_oil_out_C)) ? uT(bData.T_oil_out_C, 1) : "–";
+      const mOil = (bData && Number.isFinite(bData.m_oil_kg_s)) ? uM(bData.m_oil_kg_s, 2) : "–";
+      const tFgOut = (bData && Number.isFinite(bData.T_flue_out_C)) ? uT(bData.T_flue_out_C, 1) : "–";
+      const dpB = (bData && Number.isFinite(bData.dp_bar)) ? uP(bData.dp_bar, 2) : "–";
       html = `
         <div><b>Isıl Kapasite:</b> <span style="color:#ef4444;font-weight:700;">${qVal} kW</span></div>
         <div><b>Kızgın Yağ Çıkışı:</b> ${tOut} (ΔP: ${dpB})</div>
@@ -2762,7 +2766,8 @@ def get_orc_3d_plant_js() -> str:
         <div><b>Temel:</b> Pahlanmış Betonarme Kaide</div>
       `;
     } else if (data.type === "gas_turbine") {
-      const gas = state.boilers[data.boilerIndex - 1] || {}, b = (res.boilers || [])[data.boilerIndex - 1] || {};
+      const gas = ((typeof state !== "undefined" && state.boilers) ? state.boilers[data.boilerIndex - 1] : null) || {};
+      const b = (res.boilers || [])[data.boilerIndex - 1] || {};
       html = `
         <div><b>Egzoz Gazı Debisi:</b> <span style="color:#ef4444;font-weight:700;">${Number.isFinite(gas.m_flue) ? uM(gas.m_flue, 1) : "–"}</span></div>
         <div><b>Egzoz Sıcaklığı:</b> ${Number.isFinite(gas.T_flue_in) ? uT(gas.T_flue_in, 0) : "–"}</div>
@@ -3265,6 +3270,12 @@ def get_standalone_3d_plant_html(initial_data: dict[str, Any] | None = None) -> 
   {container_html}
   <script>
     const initialData = {init_json};
+    const uT = (v, d = 1) => Number.isFinite(v) ? `${{Number(v).toFixed(d)}} °C` : "–";
+    const uDT = (v, d = 1) => Number.isFinite(v) ? `${{Number(v).toFixed(d)}} K` : "–";
+    const uP = (v, d = 2) => Number.isFinite(v) ? `${{Number(v).toFixed(d)}} bar` : "–";
+    const uM = (v, d = 1) => Number.isFinite(v) ? `${{Number(v).toFixed(d)}} kg/s` : "–";
+    const state = {{ boilers: [] }};
+    const oilLineTable = (id) => `<div><b>Hat:</b> ${{id || "–"}}</div>`;
     {plant_js}
     document.addEventListener("DOMContentLoaded", function() {{
       const c = document.getElementById("container_3d");

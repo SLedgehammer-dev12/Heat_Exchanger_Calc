@@ -1006,7 +1006,7 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log, current_has
         st.code(log_text, language="log")
 
 
-st.set_page_config(page_title=APP_NAME, page_icon="🌡️", layout="wide")
+st.set_page_config(page_title=APP_NAME, page_icon="🌡️", layout="wide", initial_sidebar_state="collapsed")
 set_language("en" if "EN" in str(st.session_state.get("ui_lang", "")) else "tr")
 
 st.markdown(
@@ -1331,6 +1331,43 @@ st.markdown(
         border: 1px solid #334155 !important;
     }
 
+    /* Ergonomic full-width layout: hide unused left sidebar (controls live in top toolbar) */
+    [data-testid="stSidebar"],
+    [data-testid="collapsedControl"],
+    [data-testid="stSidebarCollapsedControl"] {
+        display: none !important;
+    }
+    .block-container {
+        padding-top: 3.75rem !important;
+        padding-left: 1.4rem !important;
+        padding-right: 1.4rem !important;
+        max-width: 100% !important;
+    }
+    .app-header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+    }
+    .app-portal-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(255, 255, 255, 0.16);
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 7px;
+        padding: 5px 12px;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #f8fafc !important;
+        text-decoration: none !important;
+        transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .app-portal-btn:hover {
+        background: rgba(255, 255, 255, 0.28);
+        border-color: rgba(255, 255, 255, 0.65);
+    }
+
     /* Action & Download Buttons */
     .stDownloadButton > button {
         background-color: #ffffff !important;
@@ -1361,6 +1398,13 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+def _get_portal_url() -> str:
+    raw = os.environ.get("PORTAL_URL", "https://erbaseng.com").strip().rstrip("/")
+    return raw if raw.startswith(("https://", "http://")) else "https://erbaseng.com"
+
+
+_portal_url = _get_portal_url()
 st.markdown(
     f"""
 <div class="app-header-banner">
@@ -1368,7 +1412,10 @@ st.markdown(
         <div class="app-header-title">🌡️ {html.escape(str(APP_NAME))}</div>
         <div class="app-header-sub">{html.escape(_("Modern Isı Değiştirici Termodinamik Analiz ve Canlı Sistem Simülatörü"))}</div>
     </div>
-    <div class="app-header-badge">v{html.escape(str(VERSION))} | {html.escape(_("Mühendislik Sürümü"))}</div>
+    <div class="app-header-actions">
+        <a class="app-portal-btn" href="{html.escape(_portal_url, quote=True)}" target="_self" rel="noopener">← {html.escape(_("Portala Dön"))}</a>
+        <div class="app-header-badge">v{html.escape(str(VERSION))} | {html.escape(_("Mühendislik Sürümü"))}</div>
+    </div>
 </div>
 """,
     unsafe_allow_html=True,
@@ -1399,72 +1446,83 @@ orc_live_link.apply_event(
     lambda label: _get_allowed_flow_labels(EXCH_TYPE_INTERNAL[label]),
 )
 
-# --- SIDEBAR: Yapılandırılmış ve Ergonomik Kontroller ---
-with st.sidebar.expander(_("🛠️ İleri Ayarlar (Pompa/Fan/Dil)"), expanded=False):
-    pump_eff = st.slider(
-        _("Pompa Verimi (sıvı)"), 0.05, 1.0, float(get_val("pump_efficiency") or 0.70), 0.01, key="cfg_pump_efficiency"
-    )
-    fan_eff = st.slider(_("Fan Verimi (gaz)"), 0.05, 1.0, float(get_val("fan_efficiency") or 0.60), 0.01)
-    _ui_lang = st.selectbox("Dil / Language", ["Türkçe (TR)", "English (EN)"], index=0, key="ui_lang")
-    set_language("en" if "EN" in _ui_lang else "tr")
+# --- ÜST ARAÇ ÇUBUĞU: Yan menü yerine tam genişlikli ergonomik kontroller ---
+with st.container():
+    tb_settings, tb_project, tb_save, tb_presets = st.columns(4)
+    with tb_settings, st.popover(_("🛠️ Ayarlar"), use_container_width=True):
+        pump_eff = st.slider(
+            _("Pompa Verimi (sıvı)"),
+            0.05,
+            1.0,
+            float(get_val("pump_efficiency") or 0.70),
+            0.01,
+            key="cfg_pump_efficiency",
+        )
+        fan_eff = st.slider(_("Fan Verimi (gaz)"), 0.05, 1.0, float(get_val("fan_efficiency") or 0.60), 0.01)
+        _ui_lang = st.selectbox("Dil / Language", ["Türkçe (TR)", "English (EN)"], index=0, key="ui_lang")
+        set_language("en" if "EN" in _ui_lang else "tr")
 
-with st.sidebar.expander(_("💾 Proje & Veri Yönetimi"), expanded=False):
-    uploaded_file = st.file_uploader(_("Kayıtlı verileri yükle (.json)"), type=["json"])
-    if uploaded_file is not None:
-        try:
-            loaded_data = normalize_loaded_state(json.load(uploaded_file))
-            if st.session_state.get("last_uploaded_file") != uploaded_file.name:
-                orc_live_link.forget(st.session_state)
-                st.session_state[orc_live_link.LOAD_KEY] = loaded_data
-                st.session_state["last_uploaded_file"] = uploaded_file.name
-                st.toast("Veriler yüklendi", icon="✅")
-                st.rerun()
-        except Exception as exc:
-            logger.exception("Saved input file could not be loaded.")
-            st.error(f"Dosya yüklenemedi: {exc}")
+    with tb_project, st.popover(_("💾 Proje & Veri"), use_container_width=True):
+        uploaded_file = st.file_uploader(_("Kayıtlı verileri yükle (.json)"), type=["json"])
+        if uploaded_file is not None:
+            try:
+                loaded_data = normalize_loaded_state(json.load(uploaded_file))
+                if st.session_state.get("last_uploaded_file") != uploaded_file.name:
+                    orc_live_link.forget(st.session_state)
+                    st.session_state[orc_live_link.LOAD_KEY] = loaded_data
+                    st.session_state["last_uploaded_file"] = uploaded_file.name
+                    st.toast("Veriler yüklendi", icon="✅")
+                    st.rerun()
+            except Exception as exc:
+                logger.exception("Saved input file could not be loaded.")
+                st.error(f"Dosya yüklenemedi: {exc}")
 
-    st.caption(f"{_('Sürüm')}: v{VERSION}")
-    if "update_checked" not in st.session_state:
-        st.session_state["update_checked"] = True
-        st.session_state["update_result"] = _cached_check_for_update(timeout=3)
-    update_result = st.session_state.get("update_result")
-    if update_result and update_result.get("update_available"):
-        st.warning(update_result["message"])
-        allow_local_updater = getattr(sys, "frozen", False) or os.environ.get("ALLOW_LOCAL_UPDATER") == "1"
-        if allow_local_updater:
-            target_dir = st.text_input(
-                "İndirme klasörü",
-                value=st.session_state.get("update_download_dir", default_download_dir()),
-                key="update_download_dir",
-            )
-            if st.button("Güncelleme Paketini İndir"):
-                try:
-                    with st.status("Güncelleme indiriliyor...", expanded=False):
-                        download_result = download_release_asset(update_result, target_dir, app_kind="web", timeout=120)
-                    st.success(f"İndirildi: {download_result['path']}")
-                    if not download_result.get("sha256_verified"):
-                        st.warning(
-                            "Not: Yayın SHA256 doğrulama özeti içermiyordu; dosyayı çalıştırmadan önce kaynağını doğrulayın."
+        st.caption(f"{_('Sürüm')}: v{VERSION}")
+        if "update_checked" not in st.session_state:
+            st.session_state["update_checked"] = True
+            st.session_state["update_result"] = _cached_check_for_update(timeout=3)
+        update_result = st.session_state.get("update_result")
+        if update_result and update_result.get("update_available"):
+            st.warning(update_result["message"])
+            allow_local_updater = getattr(sys, "frozen", False) or os.environ.get("ALLOW_LOCAL_UPDATER") == "1"
+            if allow_local_updater:
+                target_dir = st.text_input(
+                    "İndirme klasörü",
+                    value=st.session_state.get("update_download_dir", default_download_dir()),
+                    key="update_download_dir",
+                )
+                if st.button("Güncelleme Paketini İndir"):
+                    try:
+                        with st.status("Güncelleme indiriliyor...", expanded=False):
+                            download_result = download_release_asset(
+                                update_result, target_dir, app_kind="web", timeout=120
+                            )
+                        st.success(f"İndirildi: {download_result['path']}")
+                        if not download_result.get("sha256_verified"):
+                            st.warning(
+                                "Not: Yayın SHA256 doğrulama özeti içermiyordu; dosyayı çalıştırmadan önce kaynağını doğrulayın."
+                            )
+                        logger.info(
+                            "Update downloaded: %s (%s bytes)", download_result["path"], download_result["size"]
                         )
-                    logger.info("Update downloaded: %s (%s bytes)", download_result["path"], download_result["size"])
-                except Exception as exc:
-                    logger.exception("Update download failed.")
-                    st.error(f"Güncelleme indirilemedi: {exc}")
-        elif update_result.get("release_url"):
-            st.link_button("Sürüm Sayfasını Aç", update_result["release_url"])
-    elif update_result and not update_result.get("ok"):
-        st.info(update_result.get("message"))
-    if st.button(_("Güncellemeyi Kontrol Et")):
-        _cached_check_for_update.clear()
-        st.session_state["update_result"] = check_for_update(timeout=5)
-        st.rerun()
+                    except Exception as exc:
+                        logger.exception("Update download failed.")
+                        st.error(f"Güncelleme indirilemedi: {exc}")
+            elif update_result.get("release_url"):
+                st.link_button("Sürüm Sayfasını Aç", update_result["release_url"])
+        elif update_result and not update_result.get("ok"):
+            st.info(update_result.get("message"))
+        if st.button(_("Güncellemeyi Kontrol Et")):
+            _cached_check_for_update.clear()
+            st.session_state["update_result"] = check_for_update(timeout=5)
+            st.rerun()
 
-# --- HIZLI MÜHENDİSLİK ŞABLONLARI ---
-with st.expander(_("⚡ Hızlı Mühendislik Şablonları (Tek Tıkla Senaryo Yükle)"), expanded=False):
-    st.caption("Farklı eşanjör tiplerini ve çalışma koşullarını hazır parametrelerle anında test edin:")
-    p_c1, p_c2, p_c3 = st.columns(3)
-    for col, (p_id, p_info) in zip((p_c1, p_c2, p_c3), ENGINEERING_PRESETS.items(), strict=False):
-        with col:
+    with tb_save:
+        _save_btn_slot = st.empty()
+
+    with tb_presets, st.popover(_("⚡ Hızlı Şablonlar"), use_container_width=True):
+        st.caption("Farklı eşanjör tiplerini ve çalışma koşullarını hazır parametrelerle anında test edin:")
+        for p_id, p_info in ENGINEERING_PRESETS.items():
             st.markdown(f"**{p_info['title']}**")
             st.caption(p_info["desc"])
             if st.button(f"Yükle: {p_info['title'].split()[1]}", key=f"btn_p_{p_id}", use_container_width=True):
@@ -1713,7 +1771,7 @@ with tab_config:
             st.warning(msg)
         if cold_data.get("feed_pressure"):
             # Besleme pompasının bastığı basınç; evaporatörde doyma basıncının hemen üstü, yani kaynama noktasında sıvı
-            cold_data["pressure"] = float(get_val("cfg_st_shell_p_des") or get_val("st_shell_p_des_bar") or 14.0) * 1e5
+            cold_data["pressure"] = float(get_val("P_evap_bar") or 14.0) * 1e5
             saturated = latent_heat(cold_data["name"], T_cold_in) if "Evaporatör" in calc_purpose else None
             if saturated:
                 cold_data["pressure"] = 1.01 * saturated[1]
@@ -2656,8 +2714,8 @@ with tab_orc:
         _orc_unlinked_slot.empty()
     orc_live_link.render_live(st.session_state, current_data)
 
-st.sidebar.download_button(
-    label=_("💾 Mevcut Girdileri Kaydet (.json)"),
+_save_btn_slot.download_button(
+    label=_("💾 Kaydet (.json)"),
     data=save_state(current_data),
     file_name="heat_exchanger_save.json",
     mime="application/json",

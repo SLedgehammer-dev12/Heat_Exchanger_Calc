@@ -62,7 +62,13 @@ def _orc_turbine_tables() -> dict[str, dict]:
             sat_t: list[float] = []
             sat_hfg: list[float] = []
             sat_hl: list[float] = []
-            for ps in sat_p_all:
+            sat_p_fluid = list(sat_p_all)
+            for p_frac in (0.90, 0.95):
+                p_hi = round(p_frac * p_crit_bar, 2)
+                if p_hi > 0 and p_hi not in sat_p_fluid:
+                    sat_p_fluid.append(p_hi)
+            sat_p_fluid.sort()
+            for ps in sat_p_fluid:
                 if ps >= 0.96 * p_crit_bar:
                     continue
                 try:
@@ -3824,9 +3830,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Kuru Buhar / Aşınma Durumu:', val: isDry ? '✅ Kuru Genleşme (Sıfır Aşınma)' : '⚠️ Sıvı Yoğuşma Riski', color: isDry ? '#16a34a' : '#dc2626' }
         ];
       } else if (eq === 'pump') {
-        const v = data.v_oil || 0;
-        const velSafe = (v >= 1.2 && v <= 2.6);
-        const velStatus = velSafe ? '✅ Optimum Hız' : (v < 1.0 ? '⚠️ Düşük Hız / Çökelme' : '⚠️ Yüksek Hız / Aşınma');
         const p_tank_pa = (state.P_oil_tank_bar || 2.0) * 1e5;
         const p_sat_oil_pa = oilVaporPressurePa(data.oil.cold.t);
         const h_f_oil = calcPipeDarcy(state.pipes.return_line.di_mm, 15.0, state.m_oil, data.oil.cold.rho, data.oil.cold.mu).dp_pa / (data.oil.cold.rho * 9.81);
@@ -3839,7 +3842,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           { label: 'Elektrik / Mil Gücü (W_el / BHP):', val: `${data.w_pump_kw.toFixed(1)} / ${(data.w_pump_shaft_kw || 0).toFixed(1)} kW`, color: '#ea580c' },
           { label: 'Pompa Girişindeki Yağ:', val: `${uT(data.oil.cold.t, 1)}, ρ=${data.oil.cold.rho.toFixed(0)} kg/m³, μ=${(data.oil.cold.mu * 1000).toFixed(2)} mPa·s`, color: '#0f3a5d' },
           { label: 'Toplam Karşı Basınç (ΔP_toplam):', val: `${uP(data.dp_bar, 3)}`, color: '#0f172a' },
-          { label: 'Yağ NPSH Payı (Tank 2 bar):', val: `${npsh_margin_oil.toFixed(2)} m (${npsh_a_oil.toFixed(1)}/${npsh_r_oil.toFixed(1)} m) ${npsh_margin_oil >= 0.5 ? '✅' : '⚠️ KAVİTASYON'}`, color: npsh_margin_oil >= 0.5 ? '#16a34a' : '#dc2626' },
+          { label: `Yağ NPSH Payı (Tank ${uP(state.P_oil_tank_bar || 2.0, 1)}):`, val: `${npsh_margin_oil.toFixed(2)} m (${npsh_a_oil.toFixed(1)}/${npsh_r_oil.toFixed(1)} m) ${npsh_margin_oil >= 0.5 ? '✅' : '⚠️ KAVİTASYON'}`, color: npsh_margin_oil >= 0.5 ? '#16a34a' : '#dc2626' },
           { label: 'Statik Kot Farkı (kapalı devre, toplama girmez):', val: `${uP(data.dp_static_bar, 3)} (${(state.static_elevation_m ?? 8.0).toFixed(1)} m)`, color: '#475569' }
         ];
         if (state.pump_motor_kw > 0) {
