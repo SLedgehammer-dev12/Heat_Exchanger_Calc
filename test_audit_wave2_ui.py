@@ -314,7 +314,9 @@ out.dh_small = orcTurbineDhIs('Cyclopentane', 5.0, 3.5, 130, 110, 1700, 1.08);
 out.dh_zero = orcTurbineDhIs('Cyclopentane', 2.0, 2.0, 130, 110, 1700, 1.08);
 console.log(JSON.stringify(out));
 """
-    res = subprocess.run(["node", "-"], input=harness + script + checks, text=True, capture_output=True)
+    res = subprocess.run(
+        ["node", "-"], input=harness + script + checks, text=True, encoding="utf-8", capture_output=True
+    )
     assert res.returncode == 0, res.stderr[-1500:]
     out = json.loads(res.stdout.strip().splitlines()[-1])
     assert out["esc"] == "&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;"
@@ -398,7 +400,9 @@ const tsAfterStop = lastFrameTs3D;
 advance3D = origAdvance;
 console.log(JSON.stringify({ tbl, z3d, z2d, gotStep, tsAfterStop }));
 """
-    res = subprocess.run(["node", "-"], input=harness + s0 + s1 + checks, text=True, capture_output=True)
+    res = subprocess.run(
+        ["node", "-"], input=harness + s0 + s1 + checks, text=True, encoding="utf-8", capture_output=True
+    )
     assert res.returncode == 0, res.stderr[-1500:]
     out = json.loads(res.stdout.strip().splitlines()[-1])
     assert "<img" not in out["tbl"] and "&lt;img" in out["tbl"]
@@ -437,7 +441,9 @@ requestRender(); // ignored while hidden
 const whileHidden = rafCalls;
 console.log(JSON.stringify({ dedupCalls, afterIdle, whileHidden, cancels }));
 """
-    res2 = subprocess.run(["node", "-"], input=harness + ex_js + ex_check, text=True, capture_output=True)
+    res2 = subprocess.run(
+        ["node", "-"], input=harness + ex_js + ex_check, text=True, encoding="utf-8", capture_output=True
+    )
     assert res2.returncode == 0, res2.stderr[-1500:]
     out2 = json.loads(res2.stdout.strip().splitlines()[-1])
     assert out2["dedupCalls"] == 1 and out2["afterIdle"] == 1 and out2["whileHidden"] == 1

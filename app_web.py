@@ -688,7 +688,7 @@ def render_mixture_editor(side_label, state_prefix, T_c):
         )
 
         new_mix = {}
-        for _, row in edited_df.iterrows():
+        for _idx, row in edited_df.iterrows():
             if pd.notna(row["Bileşen"]) and pd.notna(row[value_label]):
                 gas = str(row["Bileşen"])
                 val = float(row[value_label])
