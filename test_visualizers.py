@@ -314,7 +314,7 @@ class TestVisualizersAndDeliverables(unittest.TestCase):
         from orc_3d_plant_component import get_orc_3d_plant_js
 
         js = get_orc_3d_plant_js()
-        self.assertIn("const stainlessMat = new THREE.MeshStandardMaterial", js)
+        self.assertIn("stainlessMat = M.stainless", js)
         self.assertIn("WebGLRenderer", js)
         self.assertIn("Tarayıcınızda WebGL donanım hızlandırması başlatılamadı", js)
 

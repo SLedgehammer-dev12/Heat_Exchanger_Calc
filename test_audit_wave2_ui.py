@@ -53,7 +53,7 @@ def test_orc_3d_plant_delta_time_material_clones_shadow_and_cleanup():
     container = get_orc_3d_plant_container_html()
     js = get_orc_3d_plant_js()
     assert "window.selected3DObject=null" in container
-    for mat_clone in ("bundleMat.clone()", "steelShellMat.clone()", "frpTowerMat.clone()", "valveMat.clone()"):
+    for mat_clone in ("bundleMat.clone()", "steelShellMat.clone()", "frpTowerMat.clone()", "M.motor.clone()"):
         assert mat_clone in js
     for marker in (
         "lastFrameTs3D",
