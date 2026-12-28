@@ -20,3 +20,6 @@ htmlcov/
 *.png
 heat_exchanger_save.json
 
+# Installed by tools/install_machine_design.sh; upstream has no license
+.agents/skills/machine-design/
+.claude/skills/machine-design/
