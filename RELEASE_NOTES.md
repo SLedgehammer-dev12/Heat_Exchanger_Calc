@@ -1,3 +1,17 @@
+# Heat Exchanger Calc v0.4.4
+
+Security and reporting fixes, ASME/TEMA/API 661 mechanical accuracy improvements, cyclic thermodynamic and ORC solver hardening, interactive 2D/3D transition fixes, and Basic/Advanced inspector grouping across all equipment panels.
+
+## Security, Engineering Accuracy & 2D/3D UX (v0.4.4)
+
+- **Security & Report Integrity** — Enforced allowlisted JSON state loading, hardened `updater.py` URL and filename validation, re-enabled Streamlit CORS/XSRF protection, registered `DejaVuSans` TTF fonts for Turkish PDF output, fixed tube/shell fluid-side mapping in PDF datasheets, stripped raw markup tags, and fixed Excel required-area reporting.
+- **Mechanical, ASME, TEMA & API 661 Accuracy** — Added material-aware tube FIV critical velocity and gas damping corrections, fixed API 661 SI noise formula (`36.1`), cold-ambient fan BHP sizing and WHRU face-velocity guard, and improved impingement and bundle-fit diagnostics.
+- **Thermodynamic & Cyclic ORC Solver Hardening** — Implemented damped iterative refinement, analytical Bell-Delaware `R_b`/`R_l` factors, laminar crossflow/window pressure drops, CoolProp real-fluid turbine tables with diagonal `ln(P)` scaling, wired subcooling with Second Law protection, harmonized API 661 ACC fan power, Darcy suction NPSH checks, and net cycle efficiency diagnostics.
+- **Interactive 2D/3D Digital Twin & UX** — Synchronized and cleaned up 2D↔3D view transitions, added session-only Basic/Advanced inspector grouping across all 8 equipment panels (auto-expanding for custom DN / oil selections), expanded the `#node_pump` click target, and fixed i18n, packaging, and Windows UTF-8 test subprocess handling.
+- **Verification** — Validated with 512 passing pytest tests (including 63 dynamic 2D/3D cyclic scenarios), 104-scenario verification sweep, `ruff check`/`format`, and `mypy`.
+
+---
+
 # Heat Exchanger Calc v0.4.3
 
 Thermodynamic First Law balance closure, elimination of silent input clamping, 3D theme & ground contrast upgrade, and ASME/TEMA engineering provenance audit release.
