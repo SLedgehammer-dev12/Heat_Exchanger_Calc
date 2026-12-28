@@ -129,37 +129,51 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       --cp-purple: #9333ea;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { background: var(--bg); color: var(--text); padding: 12px; }
+    body { background: var(--bg); color: var(--text); padding: 0 12px 12px 12px; }
+    .live-sticky-top {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--bg);
+      padding: 8px 0 6px 0;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
     .kpi-bar {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 10px;
-      margin-bottom: 12px;
+      gap: 8px;
+      margin-bottom: 6px;
     }
     .kpi-card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px;
+      padding: 7px 8px;
       box-shadow: 0 1px 3px rgba(0,0,0,0.04);
       text-align: center;
     }
-    .kpi-title { font-size: 11.5px; text-transform: uppercase; color: #475569; font-weight: 700; letter-spacing: 0.2px; }
-    .kpi-value { font-size: 20px; font-weight: 800; color: var(--primary); margin-top: 3px; }
-    .kpi-sub { font-size: 11.5px; color: #64748b; font-weight: 500; margin-top: 2px; }
+    .kpi-title { font-size: 11px; text-transform: uppercase; color: #475569; font-weight: 700; letter-spacing: 0.2px; }
+    .kpi-value { font-size: 18px; font-weight: 800; color: var(--primary); margin-top: 2px; }
+    .kpi-sub { font-size: 11px; color: #64748b; font-weight: 500; margin-top: 1px; }
 
     .main-grid {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 390px;
-      gap: 16px;
+      gap: 14px;
+      align-items: start;
     }
     .schematic-scroll { overflow-x: auto; }
+    @media (max-width: 1500px) and (min-width: 1121px) {
+      .main-grid { grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; }
+    }
     /* Dar pencerede etiketler okunabilsin diye ayar paneli şemanın altına iner */
-    @media (max-width: 1500px) {
+    @media (max-width: 1120px) {
       .main-grid { grid-template-columns: minmax(0, 1fr); }
       #schematic_svg { min-width: 960px; }
       /* Panel kendi içinde kayar: değer değiştirilirken şema ve 3D görünüm ekranda kalır */
       .main-grid .inspector-box { max-height: 40vh; overflow-y: auto; }
+      #container_3d { height: 420px !important; }
     }
     .schematic-box {
       background: #ffffff;
@@ -173,9 +187,9 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 10px;
+      margin-bottom: 0;
       background: #f1f5f9;
-      padding: 8px 14px;
+      padding: 6px 12px;
       border-radius: 8px;
       border: 1px solid #e2e8f0;
       flex-wrap: wrap;
@@ -269,8 +283,8 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       background: #f8fafc;
       border: 1px solid #cbd5e1;
       border-radius: 8px;
-      padding: 8px 14px;
-      margin-bottom: 12px;
+      padding: 5px 12px;
+      margin-bottom: 6px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -359,11 +373,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
+      padding: 14px;
       box-shadow: 0 4px 14px rgba(0,0,0,0.05);
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
+      max-height: calc(100vh - 195px);
+      min-height: 440px;
+      overflow-y: auto;
     }
     .inspector-header {
       border-bottom: 1px solid var(--border);
@@ -874,6 +891,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
 </head>
 <body>
 
+  <div class="live-sticky-top">
   <!-- Top KPI Dashboard -->
   <div class="kpi-bar">
     <div class="kpi-card" style="border-top: 3px solid #dc2626;">
@@ -957,6 +975,44 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     </div>
   </div>
 
+  <!-- Mode & WHRU Scaler Bar (Pinned with KPI cards) -->
+  <div class="mode-bar">
+    <div class="mode-toggle-group">
+      <!-- View Switcher (2D P&ID <-> 3D Digital Twin) -->
+      <div style="display: flex; gap: 4px; margin-right: 10px; background: #e2e8f0; padding: 2px 4px; border-radius: 7px;">
+        <button type="button" id="btn_view_2d" class="mode-toggle-btn active" aria-pressed="true" style="font-size: 11.5px; padding: 4px 9px;" onclick="switchViewMode('2d')">📐 2D P&ID Şema</button>
+        <button type="button" id="btn_view_3d" class="mode-toggle-btn" aria-pressed="false" style="font-size: 11.5px; padding: 4px 9px;" onclick="switchViewMode('3d')">🌐 3D Dijital İkiz</button>
+      </div>
+
+      <span style="font-size: 12px; font-weight: 700; color: #1e293b;">🏭 Atık Isı Kazanları (WHRU):</span>
+      <button id="btn_remove_whru" class="btn-whru-action btn-whru-del" onclick="changeBoilerCount(-1)" title="Bir kazan eksilt">➖ WHRU Çıkar</button>
+      <button id="btn_add_whru" class="btn-whru-action btn-whru-add" onclick="changeBoilerCount(1)" title="Bir kazan ekle">➕ WHRU Ekle</button>
+      <span style="font-size: 11px; color:#64748b; margin: 0 4px;">|</span>
+      <button id="btn_mode_single" class="mode-toggle-btn" onclick="setBoilerCount(1)">1</button>
+      <button id="btn_mode_dual" class="mode-toggle-btn active" onclick="setBoilerCount(2)">2</button>
+      <button id="btn_mode_3" class="mode-toggle-btn" onclick="setBoilerCount(3)">3</button>
+      <button id="btn_mode_4" class="mode-toggle-btn" onclick="setBoilerCount(4)">4</button>
+      <button id="btn_mode_5" class="mode-toggle-btn" onclick="setBoilerCount(5)">5</button>
+      <span id="lbl_whru_count" style="font-size: 11.5px; font-weight: 700; color: #0f3a5d; margin-left: 6px;">(2 Adet Aktif)</span>
+      <span style="font-size: 11px; color:#64748b; margin: 0 6px;">|</span>
+      <span style="font-size: 11.5px; font-weight: 700; color: #1e293b;">❄️ Kondenser:</span>
+      <button id="btn_cond_mode_air" class="mode-toggle-btn active" style="font-size: 11px; padding: 3px 8px;" onclick="setCondenserType('air')" title="Hava Soğutmalı Kondenser (A-Frame ACC)">💨 ACC (Hava)</button>
+      <button id="btn_cond_mode_water" class="mode-toggle-btn" style="font-size: 11px; padding: 3px 8px;" onclick="setCondenserType('water')" title="Su Soğutmalı Yüzey Kondenseri & Soğutma Kulesi">💧 Kule (Su)</button>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <div id="badge_oil_temp" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
+      <div id="badge_condenser" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
+      <div id="badge_balance" class="badge-hydraulics" role="status"></div>
+      <div id="badge_hydraulics" class="badge-hydraulics">
+        ⚖️ Hidrolik: Dengeli (ΔP = 0.35 bar)
+      </div>
+      <button id="btn_export_json" class="btn-whru-action" style="background:#0284c7; color:#ffffff; border-color:#0284c7; font-weight:600; padding:4px 9px; font-size:11.5px; border-radius:6px; cursor:pointer;" onclick="exportSimulationJSON()" title="Mevcut tesis ve simülasyon parametrelerini JSON veri paketi olarak indir">
+        📥 JSON İndir
+      </button>
+    </div>
+  </div>
+  </div>
+
   <!-- KPI Info Modal Dialog -->
   <div id="kpi_modal" class="modal-backdrop" onclick="closeKpiModal(event)">
     <div class="modal-content" onclick="event.stopPropagation()">
@@ -971,42 +1027,6 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
   <div class="main-grid">
     <!-- SVG Interactive Schematic Canvas (1520 x 620 Expanded ViewBox) -->
     <div class="schematic-box">
-      <!-- Mode & WHRU Scaler Bar -->
-      <div class="mode-bar">
-        <div class="mode-toggle-group">
-          <!-- View Switcher (2D P&ID <-> 3D Digital Twin) -->
-          <div style="display: flex; gap: 4px; margin-right: 10px; background: #e2e8f0; padding: 2px 4px; border-radius: 7px;">
-            <button id="btn_view_2d" class="mode-toggle-btn active" style="font-size: 11.5px; padding: 4px 9px;" onclick="switchViewMode('2d')">📐 2D P&ID Şema</button>
-            <button id="btn_view_3d" class="mode-toggle-btn" style="font-size: 11.5px; padding: 4px 9px;" onclick="switchViewMode('3d')">🌐 3D Dijital İkiz</button>
-          </div>
-
-          <span style="font-size: 12px; font-weight: 700; color: #1e293b;">🏭 Atık Isı Kazanları (WHRU):</span>
-          <button id="btn_remove_whru" class="btn-whru-action btn-whru-del" onclick="changeBoilerCount(-1)" title="Bir kazan eksilt">➖ WHRU Çıkar</button>
-          <button id="btn_add_whru" class="btn-whru-action btn-whru-add" onclick="changeBoilerCount(1)" title="Bir kazan ekle">➕ WHRU Ekle</button>
-          <span style="font-size: 11px; color:#64748b; margin: 0 4px;">|</span>
-          <button id="btn_mode_single" class="mode-toggle-btn" onclick="setBoilerCount(1)">1</button>
-          <button id="btn_mode_dual" class="mode-toggle-btn active" onclick="setBoilerCount(2)">2</button>
-          <button id="btn_mode_3" class="mode-toggle-btn" onclick="setBoilerCount(3)">3</button>
-          <button id="btn_mode_4" class="mode-toggle-btn" onclick="setBoilerCount(4)">4</button>
-          <button id="btn_mode_5" class="mode-toggle-btn" onclick="setBoilerCount(5)">5</button>
-          <span id="lbl_whru_count" style="font-size: 11.5px; font-weight: 700; color: #0f3a5d; margin-left: 6px;">(2 Adet Aktif)</span>
-          <span style="font-size: 11px; color:#64748b; margin: 0 6px;">|</span>
-          <span style="font-size: 11.5px; font-weight: 700; color: #1e293b;">❄️ Kondenser:</span>
-          <button id="btn_cond_mode_air" class="mode-toggle-btn active" style="font-size: 11px; padding: 3px 8px;" onclick="setCondenserType('air')" title="Hava Soğutmalı Kondenser (A-Frame ACC)">💨 ACC (Hava)</button>
-          <button id="btn_cond_mode_water" class="mode-toggle-btn" style="font-size: 11px; padding: 3px 8px;" onclick="setCondenserType('water')" title="Su Soğutmalı Yüzey Kondenseri & Soğutma Kulesi">💧 Kule (Su)</button>
-        </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <div id="badge_oil_temp" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
-          <div id="badge_condenser" class="badge-hydraulics" role="alert" style="display:none; color:#b91c1c; border-color:#dc2626; background:#fef2f2;"></div>
-          <div id="badge_balance" class="badge-hydraulics" role="status"></div>
-          <div id="badge_hydraulics" class="badge-hydraulics">
-            ⚖️ Hidrolik: Dengeli (ΔP = 0.35 bar)
-          </div>
-          <button id="btn_export_json" class="btn-whru-action" style="background:#0284c7; color:#ffffff; border-color:#0284c7; font-weight:600; padding:4px 9px; font-size:11.5px; border-radius:6px; cursor:pointer;" onclick="exportSimulationJSON()" title="Mevcut tesis ve simülasyon parametrelerini JSON veri paketi olarak indir">
-            📥 JSON İndir
-          </button>
-        </div>
-      </div>
 
       <div class="change-bar">
         <span id="change_summary"></span>
@@ -3979,7 +3999,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
           <div class="insp-section-header hot">🔥 Temel Kazan Parametreleri</div>
           ${makeParamControl(`b${bNum}_T_flue_in`, `Baca Gazı ${bNum} Giriş Sıcaklığı`, 350, 550, 5, b.T_flue_in, '°C')}
           ${makeParamControl(`b${bNum}_m_flue`, `Baca Gazı ${bNum} Debisi`, 5, 45, 0.5, b.m_flue, 'kg/s')}
-          ${makeParamControl(`b${bNum}_UA`, `Kazan ${bNum} Isı Transfer Katsayısı (UA)`, 1, 80, 1, b.UA, 'kW/K')}
+          ${makeParamControl(`b${bNum}_UA`, `Kazan ${bNum} Isı Transfer Katsayısı (UA)`, 0.01, 80, 1, b.UA, 'kW/K')}
           ${makeParamControl(`b${bNum}_split`, `Kızgın Yağ Debisi Payı (% WHRU-${bNum})`, 0, 1, 0.05, b.split, '%', true)}
           <div class="param-group">
             <div class="param-title"><span>WHRU-${bNum} Yağ Kütlesel Debisi</span></div>
@@ -4592,10 +4612,15 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         state.cw_pump_eff = cwe > 1.0 ? cwe / 100.0 : cwe;
       }
       // Each exchanger takes only its own UA; one that was not calculated keeps the page's starting value
-      state.UA_sh = parseFloat(initData.UA_sh) || 15.0;
-      state.UA_ph = parseFloat(initData.UA_ph) || 45.0;
+      const rawUaSh = parseFloat(initData.UA_sh);
+      const rawUaPh = parseFloat(initData.UA_ph);
+      state.UA_sh = (Number.isFinite(rawUaSh) && rawUaSh > 0) ? rawUaSh : 15.0;
+      state.UA_ph = (Number.isFinite(rawUaPh) && rawUaPh > 0) ? rawUaPh : 45.0;
       // The configuration tab sizes all boilers as one flue gas - oil exchanger, shared here by identical boilers
-      const uaBoiler = +((parseFloat(initData.UA_boilers) || 0.0) / (state.n_boilers || 1)).toFixed(2) || 35.0;
+      const rawUaBoilers = parseFloat(initData.UA_boilers);
+      const uaBoiler = (Number.isFinite(rawUaBoilers) && rawUaBoilers > 0)
+        ? Math.max(0.01, +(rawUaBoilers / (state.n_boilers || 1)).toFixed(2))
+        : 35.0;
       state.boilers.forEach(b => { b.UA = uaBoiler; });
       if (initData.pipe_di_mm !== undefined && !isNaN(parseFloat(initData.pipe_di_mm))) {
         state.pipe_di_mm = Math.max(40.0, parseFloat(initData.pipe_di_mm));
@@ -4835,7 +4860,7 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
         applyFromApp();
       });
       toStreamlit('componentReady', { apiVersion: 1 });
-      toStreamlit('setFrameHeight', { height: 890 });
+      toStreamlit('setFrameHeight', { height: 920 });
     }
 
     window.exportSimulationJSON = function() {
@@ -4909,7 +4934,14 @@ def get_orc_schematic_html(initial_data: dict | None = None, live_link: bool = F
     // Panel şemanın altındayken seçilen ekipmanın ayarları, şema ekrandan çıkmadan görünür alana gelsin
     function showInspector() {
       const panel = document.querySelector('.inspector-box');
-      if (panel.getBoundingClientRect().top > innerHeight * 0.7) panel.scrollIntoView({ block: 'end' });
+      if (!panel) return;
+      const rect = panel.getBoundingClientRect();
+      if (rect.top > window.innerHeight * 0.72) {
+        const sticky = document.querySelector('.live-sticky-top');
+        const stickyBottom = sticky ? sticky.getBoundingClientRect().bottom : 0;
+        const delta = Math.max(0, Math.min(rect.top - stickyBottom - 8, rect.bottom - window.innerHeight + 12));
+        if (delta > 0) window.scrollBy({ top: delta, behavior: 'smooth' });
+      }
     }
     const _svgEl = document.getElementById('schematic_svg');
     let _svgPan = null;

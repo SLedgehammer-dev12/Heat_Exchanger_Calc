@@ -785,6 +785,13 @@ def _render_calc_results(data, tab_results, tab_crosscheck, tab_log, current_has
         if geo_res:
             kpi7.metric("Boru ΔP", f"{geo_res.get('delta_p_tube', 0) / 1000.0:.2f} kPa")
             kpi8.metric("Gövde/Hava ΔP", f"{geo_res.get('delta_p_shell', 0) / 1000.0:.2f} kPa")
+            n_par = int(geo_res.get("n_parallel_units") or 1)
+            if n_par > 1:
+                a_unit = float(geo_res.get("A_single_unit", Area / n_par))
+                st.caption(
+                    f"🏭 **{n_par} paralel özdeş kazan:** Toplam alan **{Area:.2f} m²** "
+                    f"(kazan başına **{a_unit:.2f} m²**); **U** ve **ΔP** tek kazan debisine (`m/{n_par}`) göre hesaplandı."
+                )
         elif res_actual:
             kpi7.metric("Gereken U", f"{res_actual.get('U_required', 0):.1f} W/m²K")
             kpi8.metric("Gerçek ε", f"%{res_actual.get('epsilon_actual', 0) * 100:.1f}")
@@ -2228,6 +2235,7 @@ with tab_geom:
                 min_value=0.1,
                 value=float(get_val("U_value")),
                 step=1.0,
+                key="cfg_U_value",
             )
         with c_u2:
             Area = st.number_input(
@@ -2235,6 +2243,7 @@ with tab_geom:
                 min_value=0.1,
                 value=float(get_val("Area")),
                 step=1.0,
+                key="cfg_Area",
             )
         current_data["U_value"] = U_value
         current_data["Area"] = Area
@@ -2242,6 +2251,13 @@ with tab_geom:
         st.success(
             "Geometrik mod aktif: U katsayısı ve ısı transfer alanı boru/gövde geometrisi üzerinden hesaplanacaktır."
         )
+        if orc_live_link.exchanger(hot_fluid_sel, cold_fluid_sel) == "boiler":
+            _n_b_geom = max(1, int(current_data.get("n_boilers") or 1))
+            if _n_b_geom > 1:
+                st.caption(
+                    f"🏭 **{_n_b_geom} özdeş paralel kazan:** Tek kazan geometrisi `m/{_n_b_geom}` debisiyle çözülür; "
+                    f"toplam alan ve pompa/fan gücü ×{_n_b_geom} olarak ölçeklenir."
+                )
         g1, g2, g3 = st.columns(3)
 
         with g1:
@@ -2568,15 +2584,58 @@ with tab_orc:
         "ön ısıtıcı/evaporatörü içeren etkileşimli tesis modeli. **2D Şematik** veya **3D Dijital İkiz** modları arasında geçiş yapabilir, "
         "ekipmanlara tıklayarak canlı telemetri değerlerini ve hidrolik manifold dengesini izleyebilirsiniz."
     )
-    if current_data.get("synced_from_calc"):
-        st.success(
-            f"🔗 **Hesap Birliği Aktif:** Tab 1 / Tab 2'de tasarlanan eşanjör geometrisi "
-            f"(U = **{current_data['U_value']:.1f} W/m²K**, A = **{current_data['Area']:.1f} m²** "
-            f"➜ UA = **{(current_data['U_value'] * current_data['Area'] / 1000.0):.1f} kW/K**) "
-            f"ve Darcy-Weisbach boru hattı parametreleri (**{pipe_dn_sel}**, L = **{pipe_length_m:.0f} m**) canlı P&ID simülasyonuna entegre edilmiştir."
+    _orc_sync_slot = st.empty()
+    _active_orc_part = orc_live_link.exchanger(hot_fluid_sel, cold_fluid_sel)
+    _cc_orc = st.session_state.get("calc_cache") or {}
+    _cc_part = _cc_orc.get("calc_part")
+    _calc_ua_kw = (
+        float(_cc_orc["U_value"]) * float(_cc_orc["Area"]) / 1000.0
+        if (_cc_orc.get("U_value") and _cc_orc.get("Area") and _cc_part == _active_orc_part)
+        else None
+    )
+    _parts_orc = current_data.get(orc_live_link.PARTS_KEY) or {}
+    _design_orc = current_data.get(orc_live_link.DESIGN_KEY) or current_data
+    _design_boiler_ua = _parts_orc.get("boiler", {}).get("ua", {}).get("UA_boilers")
+    _design_orc_ua = _parts_orc.get("orc", {}).get("ua", {})
+    if _active_orc_part == "boiler" and _design_boiler_ua:
+        _ua_b_tot = float(_design_boiler_ua)
+        _n_b_des = max(1, int(_design_orc.get("n_boilers") or 1))
+        _n_b_live = max(1, int(current_data.get("n_boilers") or 1))
+        _ua_b_each = _ua_b_tot / _n_b_des
+        _stale_ua_note = ""
+        if _calc_ua_kw is not None and abs(_calc_ua_kw - _ua_b_tot) > 0.01 * max(_ua_b_tot, 1.0):
+            _stale_ua_note = f" *(Son otomatik hesap U×A = **{_calc_ua_kw:.1f} kW/K**; 2D/3D tasarım UA'sını güncellemek için **'🚀 HESAPLA'**ya basın.)*"
+        _count_drift_note = (
+            f" *(Canlı kazan sayısı **{_n_b_live}** olduğu için şema toplam **{_n_b_live * _ua_b_each:.1f} kW/K** kullanır.)*"
+            if _n_b_live != _n_b_des
+            else ""
+        )
+        _orc_sync_slot.success(
+            f"🔗 **Hesap Birliği Aktif (Kazanlar):** Tasarım UA = **{_ua_b_tot:.1f} kW/K** "
+            f"(**{_n_b_des}** kazan × **{_ua_b_each:.2f} kW/K**), boru hattı (**{pipe_dn_sel}**, L = **{pipe_length_m:.0f} m**)."
+            f"{_count_drift_note}{_stale_ua_note}"
+        )
+    elif _active_orc_part == "orc" and (_design_orc_ua.get("UA_ph") or _design_orc_ua.get("UA_sh")):
+        _ua_ph = float(_design_orc_ua.get("UA_ph") or 0.0)
+        _ua_sh = float(_design_orc_ua.get("UA_sh") or 0.0)
+        _is_evap_cc = "Evaporatör" in str(_cc_orc.get("calc_purpose", ""))
+        _ua_cmp = _ua_ph if _is_evap_cc else (_ua_ph + _ua_sh)
+        _stale_ua_note = ""
+        if _calc_ua_kw is not None and _ua_cmp > 0 and abs(_calc_ua_kw - _ua_cmp) > 0.01 * max(_ua_cmp, 1.0):
+            _stale_ua_note = f" *(Son otomatik hesap U×A = **{_calc_ua_kw:.1f} kW/K**; 2D/3D tasarım UA'sını güncellemek için **'🚀 HESAPLA'**ya basın.)*"
+        _orc_sync_slot.success(
+            f"🔗 **Hesap Birliği Aktif (ORC):** Tasarım UA_ph = **{_ua_ph:.1f} kW/K**"
+            f"{f', UA_sh = **{_ua_sh:.1f} kW/K**' if _ua_sh > 0 else ''}, "
+            f"boru hattı (**{pipe_dn_sel}**, L = **{pipe_length_m:.0f} m**).{_stale_ua_note}"
+        )
+    elif current_data.get("synced_from_calc"):
+        _orc_sync_slot.info(
+            f"ℹ️ **Hesap Birliği:** Son hesap (**U = {float(_cc_orc.get('U_value') or 0):.1f} W/m²K**, **A = {float(_cc_orc.get('Area') or 0):.1f} m²**) "
+            f"farklı bir akışkan çiftine ait olduğu için 2D/3D kazan/ORC tasarım UA değerleri korunmuştur. "
+            f"Borulama parametreleri (**{pipe_dn_sel}**, L = **{pipe_length_m:.0f} m**) aktarıldı."
         )
     else:
-        st.info(
+        _orc_sync_slot.info(
             f"ℹ️ **Hesap Birliği:** Tab 1'deki borulama parametreleri (**{pipe_dn_sel}**, L = **{pipe_length_m:.0f} m**) ve akışkan debileri "
             f"canlı P&ID'ye aktarılmıştır. Tab 2'de hesaplanan özel eşanjör U ve Alan değerlerinin P&ID'ye tam yansıması için "
             f"**'🚀 HESAPLA'** butonunu çalıştırabilirsiniz."
@@ -2587,11 +2646,14 @@ with tab_orc:
         "değişiklikte bütün hesaplar sonuçlar değişmeyene kadar döngüyle tekrarlanır."
     )
     unlinked = orc_live_link.unlinked(live, hot_fluid_sel, cold_fluid_sel)
+    _orc_unlinked_slot = st.empty()
     if unlinked:
-        st.warning(
+        _orc_unlinked_slot.warning(
             f"Bu sekmedeki {' ve '.join(unlinked)} değişiklikleri ana hesaba yansımıyor: konfigürasyon sekmesinde "
             "sıcak tarafta egzoz gazı, soğuk tarafta kızgın yağ seçili olmalı."
         )
+    else:
+        _orc_unlinked_slot.empty()
     orc_live_link.render_live(st.session_state, current_data)
 
 st.sidebar.download_button(
@@ -2748,18 +2810,31 @@ if not hata_var:
         hata_var = True
 
 # --- ACTION BAR: Belirgin ve Ergonomik Çözüm Paneli ---
+_cur_input_hash = calc_input_fingerprint(current_data)
 st.markdown("---")
 c_act_info, c_act_btn = st.columns([3, 1])
 with c_act_info:
     if hata_var:
+        st.session_state[orc_live_link.RECALC_KEY] = False
         for err in validation_errors:
             st.error(f"❌ {err}")
     elif "calc_cache" in st.session_state:
-        _q_val = st.session_state.calc_cache["res_main"].get("Q [W]", 0.0) / 1000.0
-        _eps = st.session_state.calc_cache["res_main"].get("epsilon", 0.0) * 100.0
-        st.info(
-            f"💡 **Son Hesaplama:** Q = **{_q_val:.1f} kW** | ε = **%{_eps:.1f}** — Detaylı analiz ve föyler için **'📊 Sonuçlar'** sekmesini açabilirsiniz."
-        )
+        _cc = st.session_state.calc_cache
+        _q_val = _cc["res_main"].get("Q [W]", 0.0) / 1000.0
+        _eps = _cc["res_main"].get("epsilon", 0.0) * 100.0
+        _u_val = float(_cc.get("U_value") or 0.0)
+        _a_val = float(_cc.get("Area") or 0.0)
+        _is_stale = bool(_cc.get("input_hash") and _cc["input_hash"] != _cur_input_hash)
+        if _is_stale:
+            st.warning(
+                f"⚠️ **Girdiler değişti — sonuç güncel değil.** Son hesap: Q = **{_q_val:.1f} kW** | "
+                f"ε = **%{_eps:.1f}** — Sonuçları ve 2D/3D tasarım noktasını güncellemek için **'🚀 HESAPLA'**ya basın."
+            )
+        else:
+            st.info(
+                f"💡 **Son Hesaplama:** Q = **{_q_val:.1f} kW** | ε = **%{_eps:.1f}** | "
+                f"U = **{_u_val:.1f} W/m²K** | A = **{_a_val:.1f} m²** — Detaylı analiz ve föyler için **'📊 Sonuçlar'** sekmesini açabilirsiniz."
+            )
     else:
         st.caption("ℹ️ Girdilerinizi tamamladıktan sonra hesaplamayı başlatmak için 'HESAPLA' butonuna basın.")
 
@@ -2767,6 +2842,7 @@ with c_act_btn:
     run_calc = st.button(_("🚀 HESAPLA"), use_container_width=True, type="primary", disabled=hata_var)
 
 if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY)):
+    st.session_state[orc_live_link.RECALC_KEY] = False
     # --- Logging Setup for this Run ---
     log_stream = io.StringIO()
     handler = logging.StreamHandler(log_stream)
@@ -2803,6 +2879,31 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
         if (is_condenser or is_evaporator) and h_fg > 0:
             hx.set_phase_change("condenser" if is_condenser else "evaporator", h_fg, T_hot_in, T_cold_in)
 
+        _active_live_part = orc_live_link.exchanger(hot_fluid_sel, cold_fluid_sel)
+        _n_parallel_boilers = (
+            max(1, int(current_data.get("n_boilers") or 1))
+            if (u_calc_mode == U_MODE_OPTIONS[1] and _active_live_part == "boiler")
+            else 1
+        )
+
+        def _scale_parallel_geo(gr: dict[str, Any], n_units: int) -> dict[str, Any]:
+            gr["n_parallel_units"] = n_units
+            gr["A_single_unit"] = gr["A_total"]
+            if n_units > 1:
+                # Raporların (TXT/PDF/TEMA/CSV/Excel) toplam Q ve debiyle tutarlı olması için toplam alan ve güçleri ölçekle
+                for _k in (
+                    "A_total",
+                    "A_bare_total",
+                    "A_fin_total",
+                    "pump_power_tube",
+                    "pump_power_shell",
+                    "pump_power_tube_el",
+                    "pump_power_shell_el",
+                ):
+                    if _k in gr and gr[_k] is not None:
+                        gr[_k] = float(gr[_k]) * n_units
+            return gr
+
         geo_res = None
         if u_calc_mode == U_MODE_OPTIONS[1]:
             if geom_dict["D_i"] >= geom_dict["D_o"]:
@@ -2812,9 +2913,19 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
                 st.error("❌ Mantıksal Hata: Boru boyu ve boru sayısı sıfırdan büyük olmalıdır!")
                 st.stop()
             try:
-                geo_res = hx.calculate_geometric_U(geom_dict, m_hot, m_cold, hot_is_tube)
+                geo_res = _scale_parallel_geo(
+                    hx.calculate_geometric_U(
+                        geom_dict,
+                        m_hot / _n_parallel_boilers,
+                        m_cold / _n_parallel_boilers,
+                        hot_is_tube,
+                    ),
+                    _n_parallel_boilers,
+                )
                 U_value = geo_res["U"]
                 Area = geo_res["A_total"]
+                hx.U = U_value
+                hx.A = Area
             except Exception as exc:
                 root_logger.exception("Geometric calculation failed.")
                 st.error(f"Geometrik hesaplama hatası: {exc}")
@@ -2895,9 +3006,18 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
                     _hx.pump_efficiency = float(pump_eff)
                     _hx.fan_efficiency = float(fan_eff)
                     if u_calc_mode == U_MODE_OPTIONS[1]:
-                        holder["geo_res"] = _hx.calculate_geometric_U(geom_dict, _m_hot, _m_cold, hot_is_tube)
-                        _hx.U = holder["geo_res"]["U"]
-                        _hx.A = holder["geo_res"]["A_total"]
+                        _gr = _scale_parallel_geo(
+                            _hx.calculate_geometric_U(
+                                geom_dict,
+                                _m_hot / _n_parallel_boilers,
+                                _m_cold / _n_parallel_boilers,
+                                hot_is_tube,
+                            ),
+                            _n_parallel_boilers,
+                        )
+                        holder["geo_res"] = _gr
+                        _hx.U = _gr["U"]
+                        _hx.A = _gr["A_total"]
                     else:
                         _hx.U = U_value
                         _hx.A = Area
@@ -3009,12 +3129,15 @@ if not hata_var and (run_calc or st.session_state.get(orc_live_link.RECALC_KEY))
             "Area": Area,
             "u_t_hot": u_t_hot,
             "u_t_cold": u_t_cold,
-            "input_hash": calc_input_fingerprint(current_data),
+            "calc_part": _active_live_part,
+            "calc_purpose": calc_purpose,
+            "input_hash": _cur_input_hash,
         }
         st.session_state.calc_cache = calc_cache
-        st.session_state[orc_live_link.RECALC_KEY] = False
-        if run_calc:  # yeni bir tasarım hesabı: hesaplanan eşanjörün UA değeri ve tasarım noktası bu hesaptan alınır
-            orc_live_link.new_design(st.session_state, current_data, float(U_value * Area) / 1000.0)
+        if run_calc and orc_live_link.new_design(
+            st.session_state, current_data, float(U_value * Area) / 1000.0
+        ):  # yeni bir tasarım hesabı: elle girilen UA değiştiyse kullanıcıya bildir
+            st.toast("Canlı sekmede elle girilen önceki UA değerleri yeni tasarımla güncellendi.", icon="ℹ️")
     finally:
         spinner_stack.close()
         root_logger.removeHandler(handler)
@@ -3028,7 +3151,7 @@ if "calc_cache" in st.session_state and not hata_var:
         tab_results,
         tab_crosscheck,
         tab_log,
-        current_hash=calc_input_fingerprint(current_data),
+        current_hash=_cur_input_hash,
     )
 else:
     with tab_results:

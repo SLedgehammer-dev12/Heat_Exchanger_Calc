@@ -539,3 +539,65 @@ def test_all_equipment_panels_basic_vs_advanced_grouping():
     assert res["wAfterGen"] < res["w0"]
     assert res["dpAfterFit"] > res["dp0"]
     assert res["qAfterFlueCp"] > 0.0
+
+
+def test_sticky_results_view_switcher_and_stable_app_web_slots():
+    from pathlib import Path
+
+    html = get_orc_schematic_html(live_link=True)
+    # 1. Sticky top dock wraps KPI cards, power strip, and 2D/3D switcher
+    assert ".live-sticky-top {" in html
+    assert "position: sticky;" in html
+    sticky_start = html.index('<div class="live-sticky-top">')
+    modal_start = html.index('<div id="kpi_modal"')
+    sticky_block = html[sticky_start:modal_start]
+    for marker in (
+        'class="kpi-bar"',
+        'class="power-balance-bar"',
+        'class="mode-bar"',
+        'id="btn_view_2d"',
+        'id="btn_view_3d"',
+    ):
+        assert marker in sticky_block, f"Missing {marker} inside .live-sticky-top"
+    assert 'class="mode-bar"' not in html[modal_start:]
+
+    # 2. showInspector scrolls only inside the iframe and accounts for sticky dock
+    show_insp = html[html.index("function showInspector()") : html.index("const _svgEl")]
+    assert "window.scrollBy(" in show_insp
+    assert ".live-sticky-top" in show_insp
+    assert "scrollIntoView" not in show_insp
+    assert 'aria-pressed="true"' in html and 'id="btn_view_2d"' in html
+
+    # 3. app_web keeps stable st.empty() slots above orc_live_link.render_live
+    app_src = Path("app_web.py").read_text(encoding="utf-8")
+    tab_orc_block = app_src[app_src.index("with tab_orc:") : app_src.index("orc_live_link.render_live(")]
+    assert "_orc_sync_slot = st.empty()" in tab_orc_block
+    assert "_orc_unlinked_slot = st.empty()" in tab_orc_block
+    assert "_orc_unlinked_slot.empty()" in tab_orc_block
+
+
+def test_tiny_ua_boilers_does_not_jump_to_default_35():
+    res = _run_both_scripts(
+        """
+        applyInitData({ n_boilers: 2, UA_boilers: 0.004, UA_sh: -5, UA_ph: 0 });
+        const tinyUa = state.boilers[0].UA;
+        const badSh = state.UA_sh;
+        const badPh = state.UA_ph;
+        applyInitData({ n_boilers: 2, UA_boilers: 0.0 });
+        const zeroUa = state.boilers[0].UA;
+        applyInitData({ n_boilers: 2, UA_boilers: -10 });
+        const negUa = state.boilers[0].UA;
+        applyInitData({ n_boilers: 2 });
+        const omittedUa = state.boilers[0].UA;
+        applyInitData({ n_boilers: 2, UA_boilers: 10.0 });
+        const normalUa = state.boilers[0].UA;
+        console.log(JSON.stringify({ tinyUa, badSh, badPh, zeroUa, negUa, omittedUa, normalUa }));
+        """
+    )
+    assert res["tinyUa"] == pytest.approx(0.01)
+    assert res["badSh"] == pytest.approx(15.0)
+    assert res["badPh"] == pytest.approx(45.0)
+    assert res["zeroUa"] == pytest.approx(35.0)
+    assert res["negUa"] == pytest.approx(35.0)
+    assert res["omittedUa"] == pytest.approx(35.0)
+    assert res["normalUa"] == pytest.approx(5.0)

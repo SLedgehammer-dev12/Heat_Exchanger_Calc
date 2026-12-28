@@ -32,7 +32,7 @@ def get_orc_3d_plant_container_html() -> str:
     """Return the container HTML element and toolbar for the 3D plant digital twin."""
     return """
       <!-- 3D Digital Twin Container (Toggled via View Switcher) -->
-      <div id="container_3d" style="display: none; position: relative; width: 100%; height: 620px; background: linear-gradient(180deg, #dbeafe 0%, #eff6ff 55%, #e2e8f0 100%); border-radius: 10px; overflow: hidden; border: 1px solid #cbd5e1; box-shadow: inset 0 2px 8px rgba(15,23,42,0.08);">
+      <div id="container_3d" style="display: none; position: relative; width: 100%; height: clamp(440px, calc(100vh - 285px), 600px); background: linear-gradient(180deg, #dbeafe 0%, #eff6ff 55%, #e2e8f0 100%); border-radius: 10px; overflow: hidden; border: 1px solid #cbd5e1; box-shadow: inset 0 2px 8px rgba(15,23,42,0.08);">
         <!-- 3D Canvas Mount Point -->
         <div id="canvas_3d_mount" style="width: 100%; height: 100%; cursor: grab;"></div>
 
@@ -3161,8 +3161,8 @@ def get_orc_3d_plant_js() -> str:
       if (svgEl) svgEl.style.display = "none";
       if (zoomCtrl) zoomCtrl.style.display = "none";
       if (container3D) container3D.style.display = "block";
-      if (btn2D) btn2D.classList.remove("active");
-      if (btn3D) btn3D.classList.add("active");
+      if (btn2D) { btn2D.classList.remove("active"); btn2D.setAttribute("aria-pressed", "false"); }
+      if (btn3D) { btn3D.classList.add("active"); btn3D.setAttribute("aria-pressed", "true"); }
       init3DPlant();
       if (is3DInitialized) start3DAnimation();
       on3DWindowResize();
@@ -3190,8 +3190,8 @@ def get_orc_3d_plant_js() -> str:
       if (scroll2D) scroll2D.style.display = "";
       if (svgEl) svgEl.style.display = "block";
       if (zoomCtrl) zoomCtrl.style.display = "inline-flex";
-      if (btn2D) btn2D.classList.add("active");
-      if (btn3D) btn3D.classList.remove("active");
+      if (btn2D) { btn2D.classList.add("active"); btn2D.setAttribute("aria-pressed", "true"); }
+      if (btn3D) { btn3D.classList.remove("active"); btn3D.setAttribute("aria-pressed", "false"); }
       if (typeof window.applySchematicViewBox === "function") window.applySchematicViewBox();
       refreshFlowView();
       if (typeof window.recalculate === "function") window.recalculate();

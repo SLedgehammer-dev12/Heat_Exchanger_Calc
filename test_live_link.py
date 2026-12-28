@@ -282,3 +282,70 @@ def test_view_stays_on_screen_while_a_value_is_edited():
     app_css = Path("app_web.py").read_text(encoding="utf-8")
     # Streamlit çerçeve başlığını modül ve bileşen adından kurar; ad değişirse kural sessizce boşa düşer
     assert f'iframe[title="{orc_live_link.__name__}.orc_live"]' in app_css
+
+
+def test_recalc_key_cleared_when_calculation_stops_on_error(app, monkeypatch):
+    monkeypatch.setattr("heat_exchanger.FinTubeHeatExchanger.solve_ntu", lambda *a, **k: 1 / 0)
+    app.session_state[orc_live_link.RECALC_KEY] = True
+    app.run()
+    assert not app.exception
+    assert app.session_state[orc_live_link.RECALC_KEY] is False
+    assert any("Hesaplama motoru hatası" in e.value for e in app.error)
+
+
+def test_parallel_boilers_geometric_mode_scales_per_unit_flow_and_area(app):
+    app.selectbox(key="cfg_u_calc_mode").set_value("Geometrik Mod (Malzeme ve Çap ile Hesapla)").run()
+    edit(app, "b2", boilers=boilers(10.0, 480.0), n_boilers=2, m_oil=20.0)
+    click(app, "HESAPLA")
+    cc2 = app.session_state["calc_cache"]
+    s2 = app.session_state["sent"]
+    assert cc2["geo_res"]["n_parallel_units"] == 2
+    u2 = cc2["U_value"]
+    a2 = cc2["Area"]
+    ua_each_2 = s2["UA_boilers"] / 2.0
+
+    # Double parallel boilers AND total flows: per-boiler flow is unchanged, so U and UA/kazan stay invariant
+    edit(app, "b4", boilers=boilers(10.0, 480.0), n_boilers=4, m_oil=40.0)
+    click(app, "HESAPLA")
+    cc4 = app.session_state["calc_cache"]
+    s4 = app.session_state["sent"]
+    assert cc4["geo_res"]["n_parallel_units"] == 4
+    assert cc4["U_value"] == pytest.approx(u2, rel=1e-3)
+    assert cc4["Area"] == pytest.approx(a2 * 2.0, rel=1e-3)
+    assert cc4["geo_res"]["A_total"] == pytest.approx(cc4["Area"], rel=1e-6)
+    assert cc4["geo_res"]["A_single_unit"] == pytest.approx(cc4["Area"] / 4.0, rel=1e-6)
+    from reporting import _fmt
+
+    assert f"Hesaplanan toplam alan: {_fmt(cc4['Area'], 4)} m2" in cc4["report_text"]
+    assert (s4["UA_boilers"] / 4.0) == pytest.approx(ua_each_2, rel=1e-3)
+
+
+def test_new_design_reports_replaced_manual_ua_and_action_bar_warns_when_stale(app):
+    click(app, "HESAPLA")
+    # Echoing boiler UA during a T_flue_in edit must NOT falsely report manual UA replacement
+    b_echo = [{"m_flue": 10.0, "T_flue_in": 490.0, "UA": 5.0, "split": 0.5} for _ in range(5)]
+    edit(app, "e1", boilers=b_echo, n_boilers=2)
+    click(app, "HESAPLA")
+    assert not any("elle girilen önceki UA" in t.value for t in app.toast)
+
+    # Actually changing boiler UA in live tab, then pressing HESAPLA -> triggers toast once
+    b_manual = [{"m_flue": 10.0, "T_flue_in": 490.0, "UA": 55.0, "split": 0.5} for _ in range(5)]
+    edit(app, "m1", boilers=b_manual, n_boilers=2)
+    click(app, "HESAPLA")
+    assert any("elle girilen önceki UA" in t.value for t in app.toast)
+
+    # Change input without pressing HESAPLA -> action bar warns that results are stale
+    app.number_input(key="cfg_m_hot").set_value(25.0).run()
+    assert any("sonuç güncel değil" in w.value for w in app.warning)
+
+    # Changing Basit Mod U without recalculating must NOT mislabel widget value as "Son otomatik hesap"
+    app.number_input(key="cfg_U_value").set_value(120.0).run()
+    assert not any("Son otomatik hesap U×A = **24.0" in s.value for s in app.success)
+
+    # Live edit recalculates calc_cache U*A without moving design UA_boilers -> tab_orc banner reports mismatch
+    edit(app, "m2", m_oil=30.0)
+    assert any("Son otomatik hesap U×A" in s.value for s in app.success)
+
+    # Changing live boiler count reports drift cleanly against design n_boilers
+    edit(app, "m3", n_boilers=3)
+    assert any("Canlı kazan sayısı **3**" in s.value for s in app.success)

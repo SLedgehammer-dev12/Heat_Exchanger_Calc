@@ -334,13 +334,16 @@ def exchanger(hot_sel: Any, cold_sel: Any) -> str | None:
     return None
 
 
-def new_design(ss: Any, current_data: dict[str, Any], ua: float) -> None:
-    """HESAPLA'dan sonra UA'yı [kW/K] yalnız hesaplanan eşanjöre yaz; diğer eşanjörün son hesabı saklı kalır."""
-    ss.pop(DESIGN_KEY, None)
+def new_design(ss: Any, current_data: dict[str, Any], ua: float) -> bool:
+    """HESAPLA'dan sonra UA'yı [kW/K] yalnız hesaplanan eşanjöre yaz; diğer eşanjörün son hesabı saklı kalır.
+
+    Döndürülen değer, canlı sekmede elle değiştirilmiş bir UA değerinin yeni tasarımla ezilip ezilmediğidir.
+    """
+    old_design = ss.pop(DESIGN_KEY, None)
     ss.pop(DESIGN_FOLLOWS_KEY, None)
     name = exchanger(current_data["hot_fluid_sel"], current_data["cold_fluid_sel"])
     if name is None:
-        return
+        return False
     if name == "boiler":
         new = {"UA_boilers": ua}
     elif "Evaporatör" in str(current_data["calc_purpose"]):
@@ -348,14 +351,25 @@ def new_design(ss: Any, current_data: dict[str, Any], ua: float) -> None:
     else:
         new = {"UA_ph": ua * 0.70, "UA_sh": ua * 0.30}
     parts = ss.get(PARTS_KEY) or {}
+    old_part_ua = parts.get(name, {}).get("ua", {})
     inputs = {k: current_data[k] for k in _PART_INPUTS[name] if current_data.get(k) is not None}
-    ss[PARTS_KEY] = {**parts, name: {"ua": {**parts.get(name, {}).get("ua", {}), **new}, "inputs": inputs}}
+    ss[PARTS_KEY] = {**parts, name: {"ua": {**old_part_ua, **new}, "inputs": inputs}}
     # Canlı sekmede elle girilen değer, aynı eşanjörün yeni hesabına yerini bırakır
-    live = {k: e for k, e in (ss.get(STATE_KEY) or {}).items() if k not in new}
+    old_live = ss.get(STATE_KEY) or {}
+    replaced = any(k in old_live for k in new)
+    live = {k: e for k, e in old_live.items() if k not in new}
     if name == "boiler" and "boilers" in live:
         entry = live["boilers"]
+        old_tot = old_part_ua.get("UA_boilers")
+        old_n = max(1, int((old_design or current_data).get("n_boilers") or 1))
+        old_each = (float(old_tot) / old_n) if old_tot else 35.0
+        n_active = max(1, int(current_data.get("n_boilers") or old_n))
+        # liveSnapshot() her kazan düzenlemesinde UA'yı da taşır; yalnız gerçek farklılaşma "elle girildi" sayılır
+        if any("UA" in b and abs(float(b["UA"]) - old_each) > 0.05 for b in entry["v"][:n_active]):
+            replaced = True
         live["boilers"] = {**entry, "v": [{k: v for k, v in b.items() if k != "UA"} for b in entry["v"]]}
     ss[STATE_KEY] = live
+    return replaced
 
 
 def add_parts(ss: Any, current_data: dict[str, Any]) -> None:
