@@ -477,3 +477,65 @@ def test_cycles5_6_annulus_friction_bypass_dp_tubesheet_and_api661_velocity_head
     fp_static = api661_fan_power_check(100.0, 125.0, num_fans=2)
     fp_dyn = api661_fan_power_check(100.0, 125.0, num_fans=2, fan_diameter=3.0)
     assert fp_dyn["fan_brake_power_kw"] > fp_static["fan_brake_power_kw"]
+
+
+def test_ug28_tube_external_pressure_failure_is_not_swallowed(monkeypatch):
+    import mechanical as mech
+
+    def _fail_ext(*_args, **_kwargs):
+        raise mech.MechanicalDesignError("UG-28 collapse capacity exceeded")
+
+    monkeypatch.setattr(mech, "external_pressure_thickness", _fail_ext)
+    rows = mech.mechanical_design_report(
+        {
+            "design_pressure": 20e5,
+            "design_stress": 120e6,
+            "D_shell": 0.6,
+            "D_o": 0.0254,
+            "D_i": 0.0211,
+            "baffle_spacing": 0.8,
+            "tube_material": "Alüminyum (k=237)",
+        }
+    )
+    tube_row = next(r for r in rows if "UG-27/UG-28" in r["label"])
+    assert tube_row["ok"] is False
+    assert "UG-28" in tube_row["status"]
+
+
+def test_cycle2_fiv_supercritical_span_and_impingement_checks():
+    from mechanical import mechanical_design_report
+
+    rows = mechanical_design_report(
+        {
+            "design_pressure": 10e5,
+            "design_stress": 120e6,
+            "D_shell": 0.8,
+            "D_o": 0.020,
+            "D_i": 0.016,
+            "pitch": 0.025,
+            "baffle_spacing": 0.85,  # 2*0.85/0.020 = 85 > 60
+            "v_cross": 6.0,
+            "v_nozzle": 4.0,
+            "rho_shell": 800.0,  # rho*v^2 = 12800 > 2230
+            "rho_tube": 750.0,
+        }
+    )
+    fiv_row = next(r for r in rows if "Doğal Frekans" in r["label"])
+    span_row = next(r for r in rows if "Desteklenmeyen Boru Açıklığı" in r["label"])
+    imp_row = next(r for r in rows if "RCB-4.62" in r["label"])
+    assert fiv_row["ok"] is False
+    assert "> 1.2" in fiv_row["status"] or "0.8 ≤ fv/fn ≤ 1.2" in fiv_row["status"]
+    assert span_row["ok"] is False
+    assert imp_row["ok"] is False
+
+    # Non-ferrous (52·Do) vs carbon steel (60·Do) unsupported span limit at 2*0.72/0.0254 = 56.7
+    al_rows = mechanical_design_report(
+        {"design_pressure": 10e5, "D_o": 0.0254, "baffle_spacing": 0.72, "tube_material": "Alüminyum (k=237)"}
+    )
+    cs_rows = mechanical_design_report(
+        {"design_pressure": 10e5, "D_o": 0.0254, "baffle_spacing": 0.72, "tube_material": "Karbon Çelik"}
+    )
+    al_span = next(r for r in al_rows if "Desteklenmeyen Boru Açıklığı" in r["label"])
+    cs_span = next(r for r in cs_rows if "Desteklenmeyen Boru Açıklığı" in r["label"])
+    assert al_span["ok"] is False and "52" in al_span["value"]
+    assert cs_span["ok"] is True and "60" in cs_span["value"]

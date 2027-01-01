@@ -114,6 +114,8 @@ def get_orc_3d_plant_js() -> str:
   let airArrows3D = [];
   let pipeMeshes3D = [];
   let accGroup = null;
+  let recupGroup = null;
+  let recupPipingGroup = null;
   let waterCondenserGroup = null;
   let accFanRotors = [];
   let towerFanRotor = null;
@@ -231,7 +233,7 @@ def get_orc_3d_plant_js() -> str:
     const part = (v, digits, unit) => Number.isFinite(v) ? [`${v.toFixed(digits)} ${unit}`] : [];
     const inUnit = (v, show) => Number.isFinite(v) ? [show(v, 1)] : [];
     const values = [...inUnit(massFlows()[info.flow], uM), ...inUnit((res.lines || {})[line], uT), ...inUnit((res.lines_bar || {})[line], uP)];
-    const oil = info.fluid === "oil" && res.lines ? lineOil(line) : {};
+    const oil = info.fluid === "oil" && res.lines && typeof lineOil === "function" ? lineOil(line) : {};
     const props = [...part(oil.rho, 0, "kg/m³"), ...part(oil.cp, 0, "J/kgK"), ...part(oil.mu * 1000, 2, "mPa·s"), ...part(oil.k, 3, "W/mK")];
     const fluidName = (res.fluids || {})[info.fluid === "vapour" || info.fluid === "liquid" ? "orc" : info.fluid];
     tip.textContent = [info.name + (fluidName ? ` (${fluidName})` : ""), values.join(" · "), props.join(" · ")].filter(Boolean).join(String.fromCharCode(10));
@@ -2108,6 +2110,55 @@ def get_orc_3d_plant_js() -> str:
     plant3DGroup.add(cpPumpGrp);
     interactiveObjects.push(cpVolute);
     cpVolute.userData = cpPumpGrp.userData;
+
+    // H. İsteğe Bağlı Reküperatör (HE-9302)
+    recupGroup = new THREE.Group();
+    recupGroup.position.set(18, 0, 20);
+    const recupShellMat = new THREE.MeshStandardMaterial({ color: 0x0d9488, metalness: 0.35, roughness: 0.30 });
+    const recupMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, metalness: 0.40, roughness: 0.32 });
+    const recupPlinthMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.05, roughness: 0.85 });
+    const recupPlinth = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.35, 2.8), recupPlinthMat);
+    recupPlinth.position.set(0, 0.175, 0);
+    recupGroup.add(recupPlinth);
+    const recupShell = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, 8.2, 24), recupShellMat);
+    recupShell.rotation.z = Math.PI / 2;
+    recupShell.position.set(0, 2.3, 0);
+    recupShell.castShadow = true;
+    recupGroup.add(recupShell);
+    // Dished elliptical heads at both shell ends
+    [-4.1, 4.1].forEach(hx => {
+      const head = new THREE.Mesh(new THREE.SphereGeometry(1.15, 16, 12), recupShellMat);
+      head.scale.set(0.45, 1.0, 1.0);
+      head.position.set(hx, 2.3, 0);
+      recupGroup.add(head);
+    });
+    [-2.8, 2.8].forEach(sx => {
+      const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.6, 1.25, 2.1), steelShellMat);
+      saddle.position.set(sx, 0.975, 0);
+      recupGroup.add(saddle);
+    });
+    // 4 flanged nozzle stubs (2 top LP vapor, 2 side HP liquid) toggled with recupGroup
+    [[-2.2, 3.65, 0], [2.2, 3.65, 0]].forEach(([nx, ny, nz]) => {
+      const stub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 1.2, 14), recupMat);
+      stub.position.set(nx, ny, nz);
+      const flange = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.48, 0.14, 14), steelShellMat);
+      flange.position.set(nx, ny + 0.56, nz);
+      recupGroup.add(stub, flange);
+    });
+    [[-2.2, 2.3, -1.45], [2.2, 2.3, -1.45]].forEach(([nx, ny, nz]) => {
+      const stub = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.9, 14), recupMat);
+      stub.rotation.x = Math.PI / 2;
+      stub.position.set(nx, ny, nz);
+      const flange = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.12, 14), steelShellMat);
+      flange.rotation.x = Math.PI / 2;
+      flange.position.set(nx, ny, nz - 0.42);
+      recupGroup.add(stub, flange);
+    });
+    recupGroup.visible = Boolean(typeof initialData !== "undefined" && initialData && initialData.enable_recuperator);
+    recupGroup.userData = { id: "node_recuperator", name: "Reküperatör (HE-9302)", type: "recuperator" };
+    recupShell.userData = recupGroup.userData;
+    plant3DGroup.add(recupGroup);
+    interactiveObjects.push(recupShell);
   }
 
   /* -------------------------------------------------------------------------
@@ -2461,6 +2512,19 @@ def get_orc_3d_plant_js() -> str:
     plant3DGroup.add(accPipingGroup);
     plant3DGroup.add(waterPipingGroup);
 
+    // Optional HE-9302 recuperator orthogonal tie-in runs (toggled together with recupGroup)
+    recupPipingGroup = new THREE.Group();
+    [
+      [new THREE.Vector3(15.8, 2.3, 18.13), new THREE.Vector3(15.8, 3.5, 18.13), new THREE.Vector3(15.8, 3.5, 12.0)],
+      [new THREE.Vector3(20.2, 2.3, 18.13), new THREE.Vector3(20.2, 3.5, 18.13), new THREE.Vector3(20.2, 3.5, 12.0)]
+    ].forEach(pts => buildOrthogonalRun(pts, 0.24, pipeMat('cp_liq'), recupPipingGroup));
+    [
+      [new THREE.Vector3(20.2, 4.21, 20.0), new THREE.Vector3(20.2, 9.0, 20.0), new THREE.Vector3(20.2, 9.0, 32.0)],
+      [new THREE.Vector3(15.8, 4.21, 20.0), new THREE.Vector3(15.8, 9.0, 20.0), new THREE.Vector3(15.8, 9.0, 32.0)]
+    ].forEach(pts => buildOrthogonalRun(pts, 0.34, pipeMat('cp_exh'), recupPipingGroup));
+    recupPipingGroup.visible = Boolean(recupGroup && recupGroup.visible);
+    plant3DGroup.add(recupPipingGroup);
+
     const initCondPipe = (typeof initialData !== "undefined" && initialData && (initialData.condenser_type || (initialData.condenser && initialData.condenser.type))) ||
                          (window.latestCalcResult && window.latestCalcResult.condenser && window.latestCalcResult.condenser.type) || "air";
     const isAirInitPipe = (initCondPipe === "air" || initCondPipe === "acc" || initCondPipe === "hava" || initCondPipe === "air_cooled");
@@ -2699,7 +2763,7 @@ def get_orc_3d_plant_js() -> str:
       const line = obj.material.userData.line;
       if (line) {
         window.focusFluid(FLOW_LINES[line].fluid);
-        if (OIL_LINE_PANEL[line]) selectEquipment(OIL_LINE_PANEL[line]);
+        if (OIL_LINE_PANEL[line] && typeof selectEquipment === "function") selectEquipment(OIL_LINE_PANEL[line]);
         showFlowTip(line, event.clientX, event.clientY);
         return;
       }
@@ -2716,7 +2780,7 @@ def get_orc_3d_plant_js() -> str:
   window.sync3DSelectedEquipment = function(eqId) {
     if (!is3DInitialized || !interactiveObjects.length) return;
     const canon = String(eqId || "").replace(/^node_/, "");
-    if (PIPE_OILS[canon]) {
+    if (typeof PIPE_OILS !== "undefined" && PIPE_OILS[canon]) {
       window.selected3DObject = { userData: { type: "oil_line", id: canon, name: "Kızgın Yağ Hattı" } };
       show3DTelemetryHUD(window.selected3DObject.userData);
       return;
@@ -2890,6 +2954,21 @@ def get_orc_3d_plant_js() -> str:
         <div><b>Siklopentan Debisi:</b> ${mCp}</div>
         <div><b>Pompa Tipi:</b> Çok Kademeli Santrifüj ORC Besleme Pompası (API 610)</div>
       `;
+    } else if (data.type === "recuperator") {
+      const rc = res.recuperator || {};
+      const qRec = Number.isFinite(rc.Q_kW) ? rc.Q_kW.toFixed(1) : "–";
+      const tHi = Number.isFinite(rc.T_hot_in) ? uT(rc.T_hot_in, 1) : "–";
+      const tHo = Number.isFinite(rc.T_hot_out) ? uT(rc.T_hot_out, 1) : "–";
+      const tCi = Number.isFinite(rc.T_cold_in) ? uT(rc.T_cold_in, 1) : "–";
+      const tCo = Number.isFinite(rc.T_cold_out) ? uT(rc.T_cold_out, 1) : "–";
+      const eff = Number.isFinite(rc.eff) ? (rc.eff * 100).toFixed(0) : "–";
+      html = `
+        <div><b>Geri Kazanılan Isı:</b> <span style="color:#14b8a6;font-weight:700;">${qRec} kW</span></div>
+        <div><b>Türbin Egzoz (Sıcak):</b> ${tHi} → ${tHo}</div>
+        <div><b>Besleme Sıvısı (Soğuk):</b> ${tCi} → ${tCo}</div>
+        <div><b>Etkinlik (ε_recup):</b> %${eff}</div>
+        <div><b>Etiket:</b> HE-9302 Gövde-Boru Reküperatör</div>
+      `;
     } else if (data.type === "valve") {
       const vData = res.valve || {};
       const bPct = vData.bypass_pct !== undefined ? vData.bypass_pct.toFixed(0) : "–";
@@ -2977,7 +3056,11 @@ def get_orc_3d_plant_js() -> str:
     const condType = (calcResult.condenser && calcResult.condenser.type) || calcResult.condenser_type || "air";
     const isAir = (condType === "air" || condType === "acc" || condType === "hava" || condType === "air_cooled");
 
-    const visChanged = (accGroup && accGroup.visible !== isAir) || (waterCondenserGroup && waterCondenserGroup.visible !== !isAir);
+    const showRecup = Boolean(calcResult.recuperator && calcResult.recuperator.enabled);
+    const recupVisChanged = Boolean(recupGroup && recupGroup.visible !== showRecup);
+    if (recupGroup) recupGroup.visible = showRecup;
+    if (recupPipingGroup) recupPipingGroup.visible = showRecup;
+    const visChanged = recupVisChanged || (accGroup && accGroup.visible !== isAir) || (waterCondenserGroup && waterCondenserGroup.visible !== !isAir);
     if (accGroup) accGroup.visible = isAir;
     if (waterCondenserGroup) waterCondenserGroup.visible = !isAir;
     if (accPipingGroup) accPipingGroup.visible = isAir;

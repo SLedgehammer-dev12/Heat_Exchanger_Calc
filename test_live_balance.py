@@ -57,7 +57,7 @@ def solve(*cases):
 
 
 def energy_gap_kw(r):
-    return (r["q_boiler"] - r["q_pipe_loss"] - r["q_orc_total"]) / 1000 + r.get("w_pump_shaft_kw", r["w_pump_kw"])
+    return (r["q_boiler"] - r["q_pipe_loss"] - r["q_orc_total"]) / 1000
 
 
 def test_design_point_keeps_the_given_pressures():
@@ -230,7 +230,8 @@ def test_oil_properties_follow_the_temperature_of_each_section():
         assert abs(energy_gap_kw(r)) < 0.7
         oil = r["oil"]
         assert oil["cold"]["t"] == pytest.approx(r["t_oil_ret_mixed"], abs=0.01)
-        assert oil["cold"]["t"] < oil["bin"]["t"] < oil["boiler"]["t"] < oil["hot"]["t"]
+        assert oil["bin"]["t"] == pytest.approx(oil["cold"]["t"], abs=0.01)
+        assert oil["bin"]["t"] < oil["boiler"]["t"] < oil["hot"]["t"]
         # Pompa mil gücü pompa girişindeki yoğunlukla, elektrik gücü motor verimi (0.92) dahil
         assert r["w_pump_shaft_kw"] == pytest.approx(32.0 / oil["cold"]["rho"] * r["dp_bar"] * 100.0 / 0.75, rel=1e-3)
         assert r["w_pump_kw"] == pytest.approx(r["w_pump_shaft_kw"] / 0.92, rel=1e-3)
@@ -550,7 +551,7 @@ def test_f_evap_stays_fixed_off_design_and_hud_shows_oil_cascade():
     assert "Evap:" in out["phHud"] and "Ön Is.:" in out["phHud"]
     assert out["pinch"] > 50.0 and "Yüksek pinch" in out["phHud"]
     assert "Yüksek pinch" not in out["phHudFullBypass"]
-    assert "W_yağ_pompa,mil" in out["qOrcFormula"]
+    assert "Q_kazan" in out["qOrcFormula"] and "W_yağ_pompa,mil" not in out["qOrcFormula"]
     assert "Q_hat_kaybı" in out["qOrcFormula"]
 
 
@@ -578,3 +579,185 @@ def test_saturation_table_covers_090_pcrit_and_pump_hud_tank_label():
         assert row["hfg"] == pytest.approx(hfg_cp, rel=0.025), row
     assert "Tank 3.5 bar" in out["pumpHud"]
     assert "Tank 2 bar" not in out["pumpHud"]
+
+
+def test_q_sh_mean_cpv_real_gas_texh_thermal_warning_and_mcp_slider():
+    out = run_page(
+        """
+        const badge = fake(), hud = fake(), ctrl = fake();
+        document.getElementById = id => id === 'badge_oil_temp' ? badge : id === 'insp_live_hud' ? hud : id === 'insp_controls' ? ctrl : el;
+        document.querySelector = () => el;
+        const cases = [
+          { name: '8bar', init: { P_evap_bar: 8.0, P_cond_bar: 1.5 } },
+          { name: '14bar', init: { P_evap_bar: 14.0, P_cond_bar: 2.0 } },
+          { name: '22bar', init: { P_evap_bar: 22.0, P_cond_bar: 2.0 } },
+          { name: '32bar', init: { P_evap_bar: 32.0, P_cond_bar: 2.0 } },
+        ];
+        const rows = cases.map(c => {
+          applyInitData(c.init);
+          const r = solvePlant(state, solveDesignPoint());
+          recalculate();
+          const eta_eff = r.dh_is > 0 ? Math.min(1.0, (r.w_turb_mech_kw * 1000.0) / (r.m_cp_actual * r.dh_is)) : r.turb_eta_is;
+          const t_exh = orcTurbineTexh(state.orc_fluid_sel, r.p_evap, r.p_cond_actual, r.t_cp_sup, r.t_sat, r.t_c_sat, eta_eff, r.t_c_sat + 2.0);
+          return { name: c.name, p_evap: r.p_evap, p_cond: r.p_cond_actual, m_cp: r.m_cp_actual, t_cp_sup: r.t_cp_sup, q_sh: r.q_sh / 1000.0, t_exh };
+        });
+        // Hot low-flow scenario exceeding Cyclopentane 280 C thermal limit
+        applyInitData({ m_oil: 5.0, m_flue: 25.0, T_flue_in: 550.0, n_boilers: 2, UA_boilers: 15.0, UA_sh: 25.0 });
+        state.selected_eq = 'superheater';
+        recalculate();
+        const warnBadge = badge.textContent;
+        const shHudWarn = hud.innerHTML;
+        selectEquipment('preheater');
+        const phCtrl = ctrl.innerHTML;
+        console.log(JSON.stringify({ rows, warnBadge, shHudWarn, phCtrl }));
+        """
+    )
+    for row in out["rows"]:
+        pe_pa, pc_pa = row["p_evap"] * 1e5, row["p_cond"] * 1e5
+        hv = CP.PropsSI("H", "P", pe_pa, "Q", 1, "Cyclopentane")
+        h_sup = CP.PropsSI("H", "P", pe_pa, "T", row["t_cp_sup"] + 273.15, "Cyclopentane")
+        s_sup = CP.PropsSI("S", "P", pe_pa, "T", row["t_cp_sup"] + 273.15, "Cyclopentane")
+        h_2s = CP.PropsSI("H", "P", pc_pa, "S", s_sup, "Cyclopentane")
+        h_2 = h_sup - 0.85 * (h_sup - h_2s)
+        q_sh_cp = row["m_cp"] * (h_sup - hv) / 1000.0
+        t_exh_cp = CP.PropsSI("T", "P", pc_pa, "H", h_2, "Cyclopentane") - 273.15
+        assert row["q_sh"] == pytest.approx(q_sh_cp, rel=0.015), row
+        assert row["t_exh"] == pytest.approx(t_exh_cp, abs=2.0), row
+    assert "termal sınır" in out["warnBadge"]
+    assert "Termal sınır" in out["shHudWarn"]
+    assert 'id="rng_m_cp"' in out["phCtrl"] and 'min="0.5"' in out["phCtrl"]
+
+
+def test_recuperator_toggle_and_ormat_botas_preset():
+    out = run_page(
+        """
+        document.querySelector = () => el;
+        applyInitData({});
+        const off = solvePlant(state, solveDesignPoint());
+        state.enable_recuperator = true;
+        const on = solvePlant(state, solveDesignPoint());
+        applyPreset('ormat_botas');
+        const orm = solvePlant(state, solveDesignPoint());
+        recalculate();
+        const t3dRec = window.latestCalcResult.recuperator;
+        const ormSupplyPipe = { dn: state.pipes.supply.dn, di_mm: state.pipes.supply.di_mm };
+        let exportedJson = null;
+        const origCreateObj = URL.createObjectURL;
+        URL.createObjectURL = (blob) => { exportedJson = blob; return 'blob:test'; };
+        URL.revokeObjectURL = () => {};
+        const origBlob = global.Blob;
+        global.Blob = class { constructor(parts) { this.text = parts.join(''); } };
+        const fakeA = { click() {}, style: {} };
+        const origCreateEl = document.createElement;
+        document.createElement = (tag) => tag === 'a' ? fakeA : origCreateEl(tag);
+        document.body.appendChild = () => {};
+        document.body.removeChild = () => {};
+        window.exportSimulationJSON();
+        URL.createObjectURL = origCreateObj;
+        global.Blob = origBlob;
+        document.createElement = origCreateEl;
+        const exportedOrc = JSON.parse(exportedJson.text).plant_configuration.orc_power_cycle;
+        console.log(JSON.stringify({
+          off: { conv: off.converged, q_rec: off.q_recup / 1000.0, t_liq: off.t_cp_liq_in, t_pump: off.t_cp_pump_out, eff: netPowerKw(off) / (off.q_boiler / 1000.0) * 100.0 },
+          on: { conv: on.converged, bal: on.balance_kw, q_rec: on.q_recup / 1000.0, t_liq: on.t_cp_liq_in, t_pump: on.t_cp_pump_out, t_exh: on.t_cp_exh, t_rec_exh: on.t_cp_recup_exh, t_sat: on.t_sat, eff: netPowerKw(on) / (on.q_boiler / 1000.0) * 100.0 },
+          orm: { conv: orm.converged, bal: orm.balance_kw, p_evap: orm.p_evap, p_cond: orm.p_cond_actual, m_cp: orm.m_cp_actual, t_sup: orm.t_cp_sup, t_oil_in: orm.t_oil_sh_in_final, t_oil_out: orm.t_oil_ph_out, q_rec: orm.q_recup / 1000.0, q_orc: orm.q_orc_total / 1000.0, q_boiler: orm.q_boiler / 1000.0, w_net: netPowerKw(orm), eff: netPowerKw(orm) / (orm.q_boiler / 1000.0) * 100.0 },
+          t3dRec,
+          ormSupplyPipe,
+          exportedOrc
+        }));
+        """
+    )
+    assert out["off"]["conv"] and out["off"]["q_rec"] == 0.0
+    on = out["on"]
+    assert on["conv"] and abs(on["bal"]) <= 0.5
+    assert on["q_rec"] > 500.0
+    assert on["t_pump"] < on["t_liq"] < on["t_sat"]
+    assert on["t_rec_exh"] < on["t_exh"]
+    assert on["eff"] > out["off"]["eff"] + 1.0
+
+    orm = out["orm"]
+    assert orm["conv"] and abs(orm["bal"]) <= 0.5
+    assert orm["p_evap"] == pytest.approx(32.3, abs=0.2)
+    assert orm["p_cond"] == pytest.approx(0.8, abs=0.05)
+    assert orm["m_cp"] > 60.0
+    assert orm["q_orc"] <= orm["q_boiler"] + 0.5
+    assert orm["q_rec"] > 4000.0
+    assert 290.0 <= orm["t_oil_in"] <= 330.0
+    assert 100.0 <= orm["t_oil_out"] <= 160.0
+    assert orm["w_net"] > 6000.0
+    assert orm["eff"] > 17.0
+    assert out["t3dRec"]["enabled"] is True
+    assert out["t3dRec"]["Q_kW"] == pytest.approx(orm["q_rec"], abs=1.0)
+    assert out["ormSupplyPipe"] == {"dn": "DN250", "di_mm": 254.5}
+    assert out["exportedOrc"]["subcooling_k"] == pytest.approx(6.0, abs=1e-3)
+    assert out["exportedOrc"]["recuperator"] == {"enabled": True, "effectiveness": 0.61}
+    # High recup_eff must never drop hot exhaust below dew point + 1 K
+    cap_out = run_page(
+        """
+        document.querySelector = () => el;
+        applyInitData({ enable_recuperator: true, recup_eff: 0.90, P_evap_bar: 10.0, P_cond_bar: 2.0 });
+        const r = solvePlant(state, solveDesignPoint());
+        state.selected_eq = 'condenser';
+        recalculate();
+        const condT = window.latestCalcResult.pump_cp.T_liq_C;
+        console.log(JSON.stringify({ conv: r.converged, tRecExh: r.t_cp_recup_exh, tCSat: r.t_c_sat, tPumpOut: r.t_cp_pump_out, tLiqIn: r.t_cp_liq_in, condT }));
+        """
+    )
+    assert cap_out["conv"]
+    assert cap_out["tRecExh"] >= cap_out["tCSat"] + 1.0 - 1e-3
+    assert cap_out["condT"] == pytest.approx(cap_out["tPumpOut"], abs=1e-4)
+    assert cap_out["tLiqIn"] > cap_out["tPumpOut"]
+
+
+def test_cycle1_cpv_smooth_ormat_npsh_tcpin_and_velocity_label():
+    out = run_page(
+        """
+        const hud = fake();
+        const kpiQBoiler = fake();
+        const kpiQOrc = fake();
+        document.getElementById = id => id === 'insp_live_hud' ? hud : (id === 'kpi_q_boiler' ? kpiQBoiler : (id === 'kpi_q_orc' ? kpiQOrc : el));
+        document.querySelector = () => el;
+        applyInitData({});
+        const cpTbl = ORC_TURB_TABLES.Cyclopentane;
+        const hiIdx = cpTbl.pe.findIndex(p => p >= 30.0);
+        const cpv0AtHi = cpTbl.cpv[hiIdx][0];
+        const dtGrid = cpTbl.dt;
+        applyPreset('ormat_botas');
+        const orm = solvePlant(state, solveDesignPoint());
+        recalculate();
+        const stateTCpIn = state.T_cp_in;
+        const qBDisp = Number(kpiQBoiler.textContent.replace(/[^0-9.]/g, ''));
+        const qODisp = Number(kpiQOrc.textContent.replace(/[^0-9.]/g, ''));
+        state.selected_eq = 'cp_pump';
+        updateInspectorLiveHUD(orm);
+        const cpPumpHud = hud.innerHTML;
+        state.selected_eq = 'pump';
+        updateInspectorLiveHUD(orm);
+        const oilPumpHud = hud.innerHTML;
+        state.m_oil = 15.0;
+        state.pipes.supply.dn = 'DN150';
+        state.pipes.supply.di_mm = 154.0;
+        state.bypass_ratio = 0.0;
+        const lowV = solvePlant(state, solveDesignPoint());
+        state.selected_eq = 'pipe_supply';
+        updateInspectorLiveHUD(lowV);
+        const pipeHud = hud.innerHTML;
+        console.log(JSON.stringify({
+          cpv0AtHi, dtLen: dtGrid.length,
+          stateTCpIn, tPumpOut: orm.t_cp_pump_out, tLiqIn: orm.t_cp_liq_in,
+          qBDisp, qODisp, cpPumpHud, oilPumpHud, ormDpHx: orm.dp_hx_bar,
+          vLow: lowV.res_supply.v, pipeHud
+        }));
+        """
+    )
+    assert out["dtLen"] >= 7
+    assert 1.0 < out["cpv0AtHi"] < 5.0
+    assert out["stateTCpIn"] == pytest.approx(out["tPumpOut"], abs=1e-4)
+    assert out["stateTCpIn"] < out["tLiqIn"]
+    assert out["qODisp"] <= out["qBDisp"]
+    assert out["ormDpHx"] == pytest.approx(0.35, abs=0.05)
+    assert "KAVİTASYON" not in out["cpPumpHud"]
+    assert "KAVİTASYON" not in out["oilPumpHud"]
+    assert 1.0 <= out["vLow"] < 1.2
+    assert "Düşük / Çökelme" in out["pipeHud"]
+    assert "Yüksek / Aşınma" not in out["pipeHud"]

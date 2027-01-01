@@ -376,12 +376,14 @@ def _bell_delaware_shell_h(
     Re_shell: float = 5000.0,
     pitch: float | None = None,
     layout: str = "30",
+    shell_passes: int = 1,
 ) -> tuple[float, dict[str, float]]:
     """Bell-Delaware gövde tarafı film katsayısı: h_o = h_id · J_c · J_l · J_b · J_s · J_r.
 
     Geometri alanları Taborek bağıntılarıyla, J katsayıları ht kütüphanesindeki Bell eğrileriyle bulunur.
     Boşluklar TEMA ortalamalarıdır; gerçek imalat boşlukları girilmez.
     """
+    n_sp = max(1, int(shell_passes))
     h_id = Nu_ideal * k_shell / max(D_o, 1e-9)
     bc = max(0.05, min(0.45, baffle_cut))
     pitch = pitch or 1.25 * D_o
@@ -396,16 +398,16 @@ def _bell_delaware_shell_h(
     N_b = max(1, int(L / max(baffle_spacing, 1e-9) - 1))
     J_s = float(ht.unequal_baffle_spacing_Bell(baffles=N_b, baffle_spacing=baffle_spacing))
 
-    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout)
+    S_m = _bell_crossflow_area(D_shell, D_o, pitch, baffle_spacing, layout) / n_sp
     row_pitch = pitch * {"30": 0.866, "45": 0.707, "60": 0.5}.get(str(layout).replace("°", "").strip(), 1.0)
     N_c = max(1, int(D_shell * (1.0 - 2.0 * bc) / row_pitch))
-    bypass = min(0.7, baffle_spacing * (D_shell - D_otl) / S_m)
+    bypass = min(0.7, (baffle_spacing * (D_shell - D_otl) / n_sp) / S_m)
     J_b = float(ht.bundle_bypassing_Bell(bypass_area_fraction=bypass, seal_strips=0, crossflow_rows=N_c))
 
     # Sızıntı alanları: gövde-şaşırtma (çapsal 3.1 mm + 0.004·D_s) ve boru-delik (çapsal 0.8 mm)
     theta_ds = 2.0 * np.arccos(1.0 - 2.0 * bc)
-    S_sb = np.pi * D_shell * (0.0031 + 0.004 * D_shell) / 2.0 * (1.0 - theta_ds / (2.0 * np.pi))
-    S_tb = np.pi / 4.0 * ((D_o + 0.0008) ** 2 - D_o**2) * tube_count * (1.0 - F_w)
+    S_sb = (np.pi * D_shell * (0.0031 + 0.004 * D_shell) / 2.0 * (1.0 - theta_ds / (2.0 * np.pi))) / n_sp
+    S_tb = (np.pi / 4.0 * ((D_o + 0.0008) ** 2 - D_o**2) * tube_count * (1.0 - F_w)) / n_sp
     J_l = float(ht.baffle_leakage_Bell(Ssb=S_sb, Stb=S_tb, Sm=S_m))
 
     J_r = 1.0
@@ -2219,6 +2221,7 @@ class FinTubeHeatExchanger:
                         Re_shell=Re_cross,
                         pitch=pitch,
                         layout=layout_angle,
+                        shell_passes=n_sp,
                     )
                     h_o = h_o_bd
                     bd_j_factors = j_factors

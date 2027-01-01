@@ -435,6 +435,45 @@ class TestOrcSystemModel(unittest.TestCase):
         )
         self.assertAlmostEqual(res["orc"]["Q_total_kW"], q_cp_kw, delta=0.02 * q_cp_kw)
 
+    def test_recuperator_optional_energy_recovery(self):
+        from orc_system_model import solve_orc_system
+
+        off = solve_orc_system({"enable_recuperator": False})
+        on = solve_orc_system({"enable_recuperator": True, "recuperator_eff": 0.61})
+        self.assertFalse(off["recuperator"]["enabled"])
+        self.assertEqual(off["recuperator"]["Q_kW"], 0.0)
+        self.assertTrue(on["recuperator"]["enabled"])
+        self.assertTrue(on["orc"]["converged"])
+        self.assertGreater(on["recuperator"]["Q_kW"], 500.0)
+        self.assertGreater(on["recuperator"]["T_cold_out_C"], on["recuperator"]["T_cold_in_C"])
+        self.assertLess(on["recuperator"]["T_hot_out_C"], on["recuperator"]["T_hot_in_C"])
+        self.assertGreaterEqual(on["recuperator"]["T_hot_out_C"], on["condenser"]["T_sat_C"] + 0.9)
+        self.assertAlmostEqual(on["preheater"]["T_cp_in_C"], on["recuperator"]["T_cold_out_C"], delta=0.2)
+        self.assertGreater(on["orc"]["W_net_kW"], off["orc"]["W_net_kW"])
+        self.assertGreater(on["orc"]["plant_eff_pct"], off["orc"]["plant_eff_pct"])
+        bal = (
+            on["orc"]["Q_total_kW"]
+            + on["feed_pump"]["W_shaft_kW"]
+            - on["orc"]["Q_cond_kW"]
+            - on["orc"]["W_turb_mech_kW"]
+        )
+        self.assertLessEqual(abs(bal), 1.0)
+
+        # Large-scale ORMAT-BOTAŞ oil flow must not inflate HX ΔP via hardcoded 32 kg/s denominator
+        large = solve_orc_system(
+            {
+                "n_boilers": 5,
+                "m_oil": 102.6,
+                "pipe_di_mm": 254.5,
+                "bypass_ratio": 0.0,
+                "enable_recuperator": True,
+                "recuperator_eff": 0.61,
+            }
+        )
+        dp_hx_implied = large["pump"]["dp_bar"] - large["pump"]["dp_pipe_bar"] - large["boiler"]["dp_parallel_bar"]
+        self.assertLess(dp_hx_implied, 0.55)
+        self.assertLess(large["pump"]["NPSH_r_m"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

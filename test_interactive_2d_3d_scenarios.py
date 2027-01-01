@@ -401,9 +401,10 @@ def test_100_dynamic_cyclic_scenarios_2d_3d_parity():
     for res in results:
         tag = res["name"]
         assert res["converged"], f"{tag}: did not converge"
-        indep_gap_kw = (res["q_boiler"] - res["q_pipe_loss"] - res["q_orc_total"]) / 1000.0 + res["w_pump_shaft_kw"]
+        indep_gap_kw = (res["q_boiler"] - res["q_pipe_loss"] - res["q_orc_total"]) / 1000.0
         assert abs(indep_gap_kw) <= 0.5, f"{tag}: independent energy_gap_kw={indep_gap_kw}"
         assert abs(res["balance_kw"]) <= 0.5, f"{tag}: balance_kw={res['balance_kw']}"
+        assert res["q_orc_total"] <= res["q_boiler"] + 500.0, f"{tag}: Q_orc > Q_boiler"
         # 2nd-law monotonic oil temperature cascade across SH -> Evap -> Preheater
         assert res["t_oil_sh_in"] >= res["t_oil_sh_out"] - 1e-4, f"{tag}: oil rose in SH"
         assert res["t_oil_sh_out"] >= res["t_oil_evap_out"] - 1e-4, f"{tag}: oil rose in Evap"

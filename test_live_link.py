@@ -363,3 +363,17 @@ def test_new_design_reports_replaced_manual_ua_and_action_bar_warns_when_stale(a
     # Changing live boiler count reports drift cleanly against design n_boilers
     edit(app, "m3", n_boilers=3)
     assert any("Canlı kazan sayısı **3**" in s.value for s in app.success)
+
+
+def test_apply_event_reset_design_clears_previous_design():
+    import orc_live_link
+
+    ss = {
+        orc_live_link.DESIGN_KEY: {"n_boilers": 2, "m_oil": 32.0},
+        orc_live_link.DESIGN_FOLLOWS_KEY: False,
+        orc_live_link.EVENT_KEY: {"id": "rst-1", "reset_design": True, "edits": {"n_boilers": 5}},
+    }
+    changed = orc_live_link.apply_event(ss, {}, {}, lambda _x: [])
+    assert changed is True
+    assert orc_live_link.DESIGN_KEY not in ss
+    assert ss[orc_live_link.DESIGN_FOLLOWS_KEY] is True

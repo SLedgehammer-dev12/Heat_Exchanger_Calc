@@ -24,7 +24,15 @@ DESIGN_KEY = "design"
 DESIGN_FOLLOWS_KEY = "design_follows_inputs"
 PARTS_KEY = "plant_parts"
 
-PIPE_DI_MM = {"DN80": 82.5, "DN100": 102.3, "DN125": 127.0, "DN150": 154.0, "DN200": 204.9}
+PIPE_DI_MM = {
+    "DN80": 82.5,
+    "DN100": 102.3,
+    "DN125": 127.0,
+    "DN150": 154.0,
+    "DN200": 204.9,
+    "DN250": 254.5,
+    "DN300": 303.2,
+}
 CONDENSER_LABELS = {
     "water": "💧 Su Soğutmalı Kondenser (Su Kulesi / Shell & Tube)",
     "air": "💨 Hava Soğutmalı Kondenser (Air-Cooled Condenser - ACC)",
@@ -111,7 +119,19 @@ _PART_INPUTS = {
     "orc": ("m_cp", "T_cp_in", "orc_fluid_sel"),
 }
 # Raporun ve şemanın aynı adla okuduğu, konfigürasyon sekmesinde karşılığı olmayan tesis değerleri
-_PLANT_KEYS = ("n_boilers", "bypass_ratio", "P_evap_bar", "P_cond_bar", "m_cp", "orc_fluid_sel", "UA_sh", "UA_ph")
+_PLANT_KEYS = (
+    "n_boilers",
+    "bypass_ratio",
+    "P_evap_bar",
+    "P_cond_bar",
+    "m_cp",
+    "orc_fluid_sel",
+    "UA_sh",
+    "UA_ph",
+    "enable_recuperator",
+    "recup_eff",
+    "subcooling_k",
+)
 
 
 def is_oil(label: Any) -> bool:
@@ -187,6 +207,9 @@ def apply_event(ss: Any, defaults: dict[str, Any], choices: dict[str, list[str]]
     if not event or event["id"] == ss.get(ACK_KEY):
         return False
     ss[ACK_KEY] = event["id"]
+    if event.get("reset_design"):
+        ss.pop(DESIGN_KEY, None)
+        ss[DESIGN_FOLLOWS_KEY] = True
     edits = {k: v for k, v in event["edits"].items() if v is not None and _finite(v)}
     if edits.get("m_oil") == 0:
         del edits["m_oil"]

@@ -400,6 +400,19 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("Number.isFinite(bData.T_flue_out_C)", js)
         self.assertIn("const uT =", standalone)
         self.assertIn("const state = { boilers: [] };", standalone)
+        self.assertIn('id: "node_recuperator"', js)
+        self.assertIn('data.type === "recuperator"', js)
+        self.assertIn("recupGroup.visible = showRecup;", js)
+        self.assertIn("recupPipingGroup = new THREE.Group();", js)
+        self.assertIn("if (recupPipingGroup) recupPipingGroup.visible = showRecup;", js)
+        self.assertIn('typeof selectEquipment === "function"', js)
+        self.assertIn('typeof PIPE_OILS !== "undefined"', js)
+        self.assertIn('typeof lineOil === "function"', js)
+        self.assertIn("recupGroup.visible = Boolean(typeof initialData", js)
+        self.assertIn("const recupShellMat =", js)
+        self.assertIn("recupGroup.add(recupPlinth);", js)
+        self.assertIn("recupGroup.add(stub, flange);", js)
+        self.assertNotIn("concreteMat", js)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ from config import (
     ASME_DEFAULT_DESIGN_STRESS,
     ASME_DEFAULT_JOINT_EFFICIENCY,
     ASME_HYDROSTATIC_TEST_FACTOR,
+    MAX_UNSUPPORTED_SPAN_FACTOR,
+    TEMA_RHO_V2_LIMIT_EROSIVE,
+    TEMA_RHO_V2_LIMIT_STANDARD,
     TUBE_MATERIAL_MECHANICAL,
 )
 
@@ -531,23 +534,30 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             D_i_val = float(geom.get("D_i", 0.0) or 0.0)
             span_val = 2.0 * float(geom.get("baffle_spacing", 0.0) or 0.0) or float(geom.get("L", 0.0) or 0.0)
             t_tube_ext = 0.0
-            if D_i_val > 0 and span_val > 0:
+            tube_ext_err: str | None = None
+            if span_val > 0 and D_i_val > 0:
                 try:
                     e_mat, _ = _tube_material_props(geom.get("tube_material"))
                     t_tube_ext = external_pressure_thickness(
                         design_pressure, D_i_val, span_val, design_stress, CA=0.0, E=e_mat
                     )
-                except MechanicalDesignError:
-                    t_tube_ext = 0.0
+                except MechanicalDesignError as exc:
+                    tube_ext_err = str(exc)
             t_req = max(t_tube, t_tube_ext)
             t_actual = (D_o - D_i_val) / 2.0 if D_i_val > 0 else None
-            tube_ok = t_actual is None or t_actual >= t_req
+            tube_ok = tube_ext_err is None and (t_actual is None or t_actual >= t_req)
+            if tube_ext_err is not None:
+                tube_status = f"YETERSİZ: boru dış basınç (UG-28) burkulma sınırı aşıldı ({tube_ext_err})"
+            elif tube_ok:
+                tube_status = "ok"
+            else:
+                tube_status = "YETERSİZ: boru et kalınlığı tasarım basıncını karşılamıyor"
             rows.append(
                 {
                     "label": "Boru min. et kalınlığı (ASME UG-27/UG-28, CA=0)",
                     "value": f"{t_req * 1000:.2f} mm"
                     + (f" (mevcut {t_actual * 1000:.2f} mm)" if t_actual is not None else ""),
-                    "status": "ok" if tube_ok else "YETERSİZ: boru et kalınlığı tasarım basıncını karşılamıyor",
+                    "status": tube_status,
                     "ok": tube_ok,
                 }
             )
@@ -582,11 +592,18 @@ def mechanical_design_report(geom: dict) -> list[dict]:
             vcrit = fiv["v_crit"]
             v_ok = not fiv["vortex_resonance_risk"]
             fei_ok = not fiv["fluidelastic_risk"]
+            freq_ratio = fv / fn if fn > 0 else 0.0
+            if v_ok:
+                v_status = "OK"
+            elif freq_ratio <= 1.2:
+                v_status = "UYARI: Rezonans Riski (0.8 ≤ fv/fn ≤ 1.2)"
+            else:
+                v_status = f"UYARI: Kısmi Yük Rezonans Riski (fv/fn = {freq_ratio:.2f} > 1.2)"
             rows.append(
                 {
                     "label": "TEMA Doğal Frekans (fn, 2B açıklık) / Girdap Frekansı (fv)",
                     "value": f"{fn:.1f} Hz / {fv:.1f} Hz",
-                    "status": "OK" if v_ok else "UYARI: Rezonans Riski (0.8 < fv/fn < 1.2)",
+                    "status": v_status,
                     "ok": v_ok,
                 }
             )
@@ -611,6 +628,40 @@ def mechanical_design_report(geom: dict) -> list[dict]:
                 )
         except Exception as exc:
             rows.append({"label": "TEMA Titreşim Analizi", "value": "—", "status": f"HATA: {exc}", "ok": False})
+
+    # TEMA maksimum desteklenmeyen boru açıklığı (çelik ≤ 60·Do, demir dışı ≤ 52·Do)
+    if L_b > 0 and D_o > 0:
+        span_ratio = (2.0 * L_b) / D_o
+        is_nonferrous = any(
+            k in str(geom.get("tube_material", "") or "").lower()
+            for k in ("alüminyum", "aluminyum", "bakır", "bakir", "titanyum", "pirinç", "pirinc")
+        )
+        max_span = 52.0 if is_nonferrous else MAX_UNSUPPORTED_SPAN_FACTOR
+        span_ok = span_ratio <= max_span
+        rows.append(
+            {
+                "label": "TEMA Desteklenmeyen Boru Açıklığı (2·Lb/Do)",
+                "value": f"{span_ratio:.1f} (limit ≤ {max_span:.0f})",
+                "status": "OK" if span_ok else f"AŞIM: Desteklenmeyen açıklık sınırı aşıldı ({span_ratio:.1f})",
+                "ok": span_ok,
+            }
+        )
+
+    # TEMA RCB-4.62 giriş nozulu çarpma kontrolü (ρ·v²)
+    v_nozzle = float(geom.get("v_nozzle", 0.0) or 0.0)
+    if rho_shell > 0 and v_nozzle > 0:
+        rho_v2 = rho_shell * (v_nozzle**2)
+        is_erosive = bool(geom.get("is_two_phase") or geom.get("is_erosive"))
+        rho_v2_lim = TEMA_RHO_V2_LIMIT_EROSIVE if is_erosive else TEMA_RHO_V2_LIMIT_STANDARD
+        imp_ok = rho_v2 <= rho_v2_lim
+        rows.append(
+            {
+                "label": "TEMA RCB-4.62 Giriş Nozulu Çarpma (ρ·v²)",
+                "value": f"{rho_v2:.0f} kg/(m·s²) (limit ≤ {rho_v2_lim:.0f})",
+                "status": "OK" if imp_ok else "UYARI: Çarpma plakası (impingement plate) gerekli",
+                "ok": imp_ok,
+            }
+        )
 
     # API 661 ACHE — fan / hava soğutmalı kontrolleri
     v_face = float(geom.get("api_face_velocity", 0.0) or 0.0)

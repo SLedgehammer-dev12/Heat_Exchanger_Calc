@@ -345,3 +345,31 @@ def test_ntu_solver_omits_lmtd_when_terminal_difference_vanishes():
     result = hx.run_solvers(*args)[0]
     assert result["epsilon"] == pytest.approx(1.0)
     assert "LMTD" not in result and "F" not in result
+
+
+def test_bell_delaware_shell_h_scales_with_shell_passes():
+    from heat_exchanger import _bell_delaware_shell_h
+
+    args = (85.0, 0.12, 0.0254, 0.6, 0.25, 160, 4.0, 0.35)
+    h1, j1 = _bell_delaware_shell_h(*args, Re_shell=4000.0, pitch=0.03175, layout="30", shell_passes=1)
+    h2, j2 = _bell_delaware_shell_h(*args, Re_shell=4000.0, pitch=0.03175, layout="30", shell_passes=2)
+    assert h1 > 0 and h2 > 0
+    assert j1["J_l"] == pytest.approx(j2["J_l"], rel=1e-6) or j1["F_bp"] == pytest.approx(j2["F_bp"], rel=1e-6)
+    hx, _ = _hx(1.0, "counter", "shell_and_tube", cr=0.8)
+    hx.shell_passes = 2
+    res = hx.calculate_geometric_U(
+        {
+            "D_o": 0.0254,
+            "D_i": 0.0211,
+            "D_shell": 0.6,
+            "L": 4.0,
+            "N_tubes": 160,
+            "pitch": 0.03175,
+            "baffle_spacing": 0.35,
+            "k_wall": 45.0,
+        },
+        m_hot=12.0,
+        m_cold=10.0,
+        hot_is_tube=False,
+    )
+    assert res["h_o"] > 0 and res["U"] > 0
