@@ -31,7 +31,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
 
         # Pipe racks & supports
         self.assertIn("buildPipeRacksAndSupports", js)
-        self.assertIn("pipe shoes", js.lower())
+        self.assertIn("kit.shoe(", js)
 
         # Equipment & Piping
         self.assertIn("buildPlantEquipment", js)
@@ -79,7 +79,7 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertGreater(idx_guard, 0)
         self.assertLess(idx_cache, idx_guard)
         # Verify stainlessMat in buildOrthogonalPipingNetwork
-        self.assertIn("const stainlessMat = new THREE.MeshStandardMaterial", js)
+        self.assertIn("stainlessMat = M.stainless", js)
 
     def test_acc_and_cooling_tower_specialization_in_js(self):
         """3D plant JS must contain distinct models and dynamic toggling for ACC vs Cooling Tower."""
@@ -210,15 +210,15 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         turb_to_water = extract_pts("turbToWaterCondWaypoints")
         cond_to_pump = extract_pts("condToPumpWaypoints")
 
-        # 1. Turbine HP Inlet (x=34.5, y=5.6, z=32.0) and LP Exhaust Hood (x=32.5, y=6.2, z=32.0) are distinct and clash-free
+        # 1. Turbine HP Inlet (x=34.5, y=7.2, z=32.0) and LP Exhaust Hood (x=32.5, y=6.2, z=32.0) are distinct and clash-free
         self.assertIn("turbInletNoz", js)
         self.assertIn("turbExhaustHood", js)
         self.assertIn("turbExhaustNoz", js)
-        self.assertEqual(sh_to_turb[-1], (34.5, 5.6, 32.0))
+        self.assertEqual(sh_to_turb[-1], (34.5, 7.2, 32.0))
         self.assertEqual(turb_to_acc[0], (32.5, 6.2, 32.0))
         self.assertEqual(turb_to_water[0], (32.5, 6.2, 32.0))
         # shToTurb approaches from north (z = 26.0 -> 32.0) at x = 34.5, never sharing z = 32.0 with turbToAcc (x <= 32.5)
-        self.assertIn((34.5, 7.2, 26.0), sh_to_turb)
+        self.assertIn((34.5, 8.4, 26.0), sh_to_turb)
         self.assertEqual(turb_to_acc[-1], (7.0, 12.0, 32.0))  # ACC East Apex Steam Header Nozzle
 
         # 2. ACC Condensate Manifold collects both rear (z=37.8) and front (z=26.2) headers at x=-24.6 (clear of columns at x=-22, -8, 6)
@@ -326,11 +326,8 @@ class TestOrc3DPlantComponent(unittest.TestCase):
         self.assertIn("new THREE.Color(0xe8f0fe)", js)
         self.assertIn("new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 0.95)", js)
         self.assertIn("ACESFilmicToneMapping", js)
-        # Ensure high metalness (>= 0.70) without envMap is eliminated in 3D plant
-        metalness_vals = [float(v) for v in re.findall(r"metalness:\s*([0-9.]+)", js)]
-        self.assertTrue(len(metalness_vals) > 0)
-        for mv in metalness_vals:
-            self.assertLessEqual(mv, 0.45, f"Material metalness {mv} is too high without envMap and darkens 3D scene")
+        # Metallic materials render black without an environment map to reflect
+        self.assertIn("scene3D.environment = sky.light;", js)
 
     def test_3d_light_dark_theme_and_ground_contrast(self):
         js = orc_3d_plant_component.get_orc_3d_plant_js()
